@@ -651,6 +651,52 @@ def accumulate_flow_depth_map(frames: list, full_baseline_m: float,
             mean_radial_px, focal_t)
 
 
+def fast_depth_map(frames: list, full_baseline_m: float,
+                   focal_px: float, out_h: int, out_w: int,
+                   thumb_w: int = 160, thumb_h: int = 90,
+                   min_disp: float = 0.5):
+    """Real-time Farneback depth for the navigation loop.
+
+    Same radial-accumulation approach as accumulate_flow_depth_map but
+    uses Farneback instead of pyramid_affine_flow — takes ~5 ms vs seconds.
+    Used during exploration; pyramid_affine is for offline quality passes.
+    """
+    import cv2
+    if len(frames) < 2:
+        return np.full((out_h, out_w), np.nan, dtype=np.float32)
+
+    scale_x = thumb_w / frames[0].shape[1]
+    focal_t = focal_px * scale_x
+
+    grays = [cv2.cvtColor(cv2.resize(f, (thumb_w, thumb_h),
+                                     interpolation=cv2.INTER_AREA),
+                          cv2.COLOR_BGR2GRAY)
+             for f in frames]
+
+    cx = thumb_w / 2.0;  cy = thumb_h / 2.0
+    xg = (np.arange(thumb_w, dtype=np.float32) - cx)[None, :]
+    yg = (np.arange(thumb_h, dtype=np.float32) - cy)[:, None]
+    rg = np.sqrt(xg ** 2 + yg ** 2) + 1e-3
+
+    accum_x = np.zeros((thumb_h, thumb_w), dtype=np.float32)
+    accum_y = np.zeros((thumb_h, thumb_w), dtype=np.float32)
+    for i in range(len(grays) - 1):
+        flow = cv2.calcOpticalFlowFarneback(
+            grays[i], grays[i + 1], None,
+            pyr_scale=0.5, levels=3, winsize=15,
+            iterations=3, poly_n=5, poly_sigma=1.2, flags=0)
+        accum_x += flow[..., 0]
+        accum_y += flow[..., 1]
+
+    radial = accum_x * xg / rg + accum_y * yg / rg
+    with np.errstate(divide='ignore', invalid='ignore'):
+        depth_t = np.where(radial >= min_disp,
+                           focal_t * full_baseline_m / radial,
+                           np.nan).astype(np.float32)
+
+    return cv2.resize(depth_t, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
+
+
 # ---------------------------------------------------------------------
 # DepthFusion: multi-view consistency filter.
 #
@@ -1903,35 +1949,28 @@ def run(args):
             burst_n += 1
 
             # flow depth for this burst (accurate near-range, synchronous).
-            # Fill FOE dead zone: wiggle depth first, DA as final fallback.
-            if len(burst_frames) >= 2 and burst_actual > 0.02:
+            # Farneback depth for real-time navigation (fast, ~5 ms/burst).
+            # Skip on wall contact — we're backing up immediately after.
+            if len(burst_frames) >= 2 and burst_actual > 0.02 and not burst_wall:
                 import cv2 as _cv2
                 baseline = burst_actual * move_speed
-                depth_flow, _, _ = accumulate_flow_depth_map(
-                    burst_frames, baseline, focal_px, io.H, io.W)
-                if len(wiggle_frames) >= 2:
-                    depth_wiggle = wiggle_depth_map(
-                        wiggle_frames, strafe_spd, wiggle_dt,
-                        focal_px, io.H, io.W)
-                    depth_combined = np.where(
-                        np.isfinite(depth_flow), depth_flow, depth_wiggle)
-                elif da_depth_last is not None:
+                # Forward burst: fast Farneback radial depth.
+                depth_fwd = fast_depth_map(burst_frames, baseline, focal_px, io.H, io.W)
+                # FOE dead zone: fill with DA depth (runs in background, no extra cost).
+                if da_depth_last is not None:
                     da_resized = _cv2.resize(
                         da_depth_last, (io.W, io.H),
                         interpolation=_cv2.INTER_LINEAR)
-                    depth_combined = np.where(
-                        np.isfinite(depth_flow), depth_flow, da_resized)
+                    depth_combined = np.where(np.isfinite(depth_fwd), depth_fwd, da_resized)
                 else:
-                    depth_combined = depth_flow
+                    depth_combined = depth_fwd
                 pts_local = _unproject_depth_fwd(depth_combined, K, yaw, max_d=8.0)
                 if len(pts_local):
-                    # save burst heightmap (bot at centre in local frame)
                     _render_topdown(pts_local,
                                     map_dir / f"burst_{burst_n:04d}.png",
                                     radius=10.0)
                     print(f"  burst {burst_n}: {len(pts_local)} pts  "
                           f"disp≈{baseline:.2f}m", flush=True)
-                    # accumulate in world frame
                     wp = pts_local.copy()
                     wp[:, 0] += pos[0]; wp[:, 2] += pos[2]
                     world_pts.extend(wp.tolist())
@@ -1946,45 +1985,31 @@ def run(args):
                 capture.clear_wall_contact()
                 io.hold("s", True); time.sleep(0.4); io.hold("s", False)
 
-                n_frames, _, flow_radar = do_wall_scan(
+                # 360° radar scan — use best open direction to turn, then continue.
+                _, best_deg, _ = do_wall_scan(
                     io, capture, da_thread,
-                    (yaw, 0.0, pos), motion_cfg, map_dir, 1)
+                    (yaw, 0.0, pos), motion_cfg, map_dir, burst_n)
 
-                print(f"Scan: {n_frames} frames queued. Waiting for DA...")
-                scan_results = []
-                deadline = time.time() + max(60.0, n_frames * 0.8)
-                while len(scan_results) < n_frames and time.time() < deadline:
-                    r = da_thread.poll_scan()
-                    if r is not None:
-                        scan_results.append(r)
-                        print(f"  DA {len(scan_results)}/{n_frames}  ",
-                              end="\r", flush=True)
-                    else:
-                        time.sleep(0.02)
-                print(f"\nGot {len(scan_results)}/{n_frames} results")
+                if best_deg is not None:
+                    turn_rad = math.radians(best_deg)
+                    turn_px  = int(turn_rad / motion_cfg["mouse_rad_per_px"])
+                    io.look(turn_px, 0)
+                    yaw = (yaw + turn_rad) % (2 * math.pi)
+                    print(f"  turning {best_deg:.0f}° → open space", flush=True)
 
-                scan_pts = _project_scan_strips(
-                    scan_results, flow_radar, motion_cfg, K, io.W, io.H)
-                print(f"Scan projected {len(scan_pts)} pts", flush=True)
-
-                # final topdown: walk pts + scan pts, centred on final pos
-                walk_arr = (np.array(world_pts, dtype=np.float32)
-                            if world_pts else np.empty((0, 3), np.float32))
-                if len(walk_arr):
-                    walk_arr[:, 0] -= pos[0]
-                    walk_arr[:, 2] -= pos[2]
-                all_pts = (np.concatenate([walk_arr, scan_pts], axis=0)
-                           if len(walk_arr) else scan_pts)
-                traveled = float(np.linalg.norm(pos[[0, 2]]))
-                _render_topdown(all_pts, map_dir / "topdown_final.png",
-                                radius=max(15.0, traveled + 8.0))
-                break
-
+    except Exception:
+        import traceback as _tb
+        print("\n[walk loop crashed]", flush=True)
+        _tb.print_exc()
     finally:
+        if world_pts:
+            cloud_arr = np.array(world_pts, dtype=np.float32)
+            cloud_path = map_dir / "cloud.npy"
+            np.save(cloud_path, cloud_arr)
+            print(f"saved {len(cloud_arr):,} pts → {cloud_path}", flush=True)
         da_thread.stop()
         capture.stop()
         io.release_all(MOVE_KEYS)
-        return
 
     # ── Exploration loop (commented out) ────────────────────────────────
     if False:

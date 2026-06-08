@@ -29,61 +29,93 @@ BG_COLOUR = np.array([0.10, 0.10, 0.12, 1.0])
 
 def load_cloud(map_dir: Path):
     cloud = np.load(map_dir / "cloud.npy")
-    meta  = json.loads((map_dir / "coverage.json").read_text())
+    cov_path = map_dir / "coverage.json"
+    meta = json.loads(cov_path.read_text()) if cov_path.exists() else {}
     traj_path = map_dir / "trajectory.npy"
     traj = np.load(traj_path) if traj_path.exists() else None
     return cloud, meta, traj
 
 
+PLAYER_H = 1.8   # minimum vertical clearance (metres) to be traversable
+
+
 def build_grid(cloud: np.ndarray):
-    """Build a height map: every XZ cell -> minimum Y of its voxels."""
-    # Crop Y outliers first: keep only voxels near the median floor plane.
-    # Bad-pose artifacts project depth rays to ±30m in Y; real geometry
-    # clusters within a few metres of the spawn floor.
+    """Build floor height map + per-cell clearance from the voxel column.
+
+    Returns (hmap, clearance) where both are dicts keyed by (i, j):
+      hmap[(i,j)]       : floor Y (min voxel Y in cell)
+      clearance[(i,j)]  : largest gap in the Y column above the floor,
+                          within a 4 m search window.  Three regimes:
+                            >= PLAYER_H  → traversable (open floor or door)
+                            [0, PLAYER_H) → blocked (box, low ceiling, wall)
+                          Cells with voxels only below OR only above camera
+                          median are marked as clearance=inf (unconfirmed).
+    """
     y_all = cloud[:, 1]
     y_med = float(np.median(y_all))
     y_lo  = float(np.percentile(y_all, 5))
     y_hi  = float(np.percentile(y_all, 95))
     y_span = max(y_hi - y_lo, 1.0)
-    # Keep voxels within 1.5× the central 90th-pct span around median.
     y_keep = (y_all >= y_med - y_span * 1.5) & (y_all <= y_med + y_span * 1.5)
     cloud = cloud[y_keep]
 
-    ci = np.floor(-cloud[:, 0] / CELL).astype(np.int32)   # negate: world +X = west; -X = east
-    cj = np.floor(cloud[:, 2] / CELL).astype(np.int32)
+    ci = np.floor(-cloud[:, 0] / CELL).astype(np.int32)
+    cj = np.floor(cloud[:, 2]  / CELL).astype(np.int32)
     y  = cloud[:, 1]
 
     by_cell: dict = defaultdict(list)
     for i, j, yv in zip(ci, cj, y):
         by_cell[(i, j)].append(yv)
 
-    hmap = {(i, j): float(np.asarray(ys).min()) for (i, j), ys in by_cell.items()}
+    hmap      = {}
+    clearance = {}
+    for (i, j), ys in by_cell.items():
+        arr      = np.sort(np.asarray(ys, dtype=np.float32))
+        floor_y  = float(arr.min())
+        hmap[(i, j)] = floor_y
 
-    # Density filter — drop isolated cells (outlier depth rays).
-    MIN_NEIGHBORS = 3
+        # Largest gap in Y within [floor_y, floor_y + 4m].
+        # Require at least one voxel below AND one above y_med so we're not
+        # fooled by a cell that only has floor voxels (unknown overhead).
+        has_below = bool((arr < y_med).any())
+        has_above = bool((arr > y_med).any())
+        if not (has_below and has_above):
+            clearance[(i, j)] = float('inf')   # unconfirmed — treat as open
+            continue
+
+        window = arr[(arr >= floor_y) & (arr <= floor_y + 4.0)]
+        if len(window) < 2:
+            clearance[(i, j)] = float('inf')
+        else:
+            clearance[(i, j)] = float(np.diff(window).max())
+
+    # Density filter — drop isolated cells.
+    MIN_NEIGHBORS = 1
     all_cells = set(hmap.keys())
-    hmap = {k: v for k, v in hmap.items()
+    keep = {k for k in hmap
             if sum(1 for di in (-1,0,1) for dj in (-1,0,1)
-                   if (di or dj) and (k[0]+di, k[1]+dj) in all_cells) >= MIN_NEIGHBORS}
+                   if (di or dj) and (k[0]+di, k[1]+dj) in all_cells)
+               >= MIN_NEIGHBORS}
+    hmap      = {k: v for k, v in hmap.items()      if k in keep}
+    clearance = {k: v for k, v in clearance.items() if k in keep}
 
-    # Spatial crop: keep only cells within the IQR of XZ extent.
-    # Depth-ray artifacts shoot far outside the actual play area; the real
-    # geometry is the dense central cluster.
+    # Spatial crop.
     if hmap:
         xs = np.array([k[0] for k in hmap])
         zs = np.array([k[1] for k in hmap])
         x_lo, x_hi = np.percentile(xs, 10), np.percentile(xs, 90)
         z_lo, z_hi = np.percentile(zs, 10), np.percentile(zs, 90)
-        # Expand by 1.5× the IQR to keep real edges, not just median.
         xc = (x_lo + x_hi) / 2; xr = (x_hi - x_lo) * 0.75
         zc = (z_lo + z_hi) / 2; zr = (z_hi - z_lo) * 0.75
-        hmap = {k: v for k, v in hmap.items()
-                if abs(k[0] - xc) <= xr and abs(k[1] - zc) <= zr}
+        keep2 = {k for k in hmap
+                 if abs(k[0] - xc) <= xr and abs(k[1] - zc) <= zr}
+        hmap      = {k: v for k, v in hmap.items()      if k in keep2}
+        clearance = {k: v for k, v in clearance.items() if k in keep2}
 
-    return hmap
+    return hmap, clearance
 
 
-def render(hmap, meta, traj, out_path, xlim=None, zlim=None):
+def render(hmap, clearance, meta, traj, out_path, xlim=None, zlim=None):
     def in_bounds(i, j):
         x, z = i * CELL, j * CELL
         if xlim and not (xlim[0] <= x <= xlim[1]): return False
@@ -112,10 +144,16 @@ def render(hmap, meta, traj, out_path, xlim=None, zlim=None):
         cmap = cm.get_cmap("plasma")
     norm = Normalize(vmin=y_lo, vmax=y_hi)
 
+    BLOCKED_COLOUR = np.array([0.55, 0.10, 0.10, 1.0])   # dark red — clearance < PLAYER_H
+
     img = np.tile(BG_COLOUR, (H, W, 1))
     for (i, j), fy in cells.items():
         row, col = j - min_j, i - min_i
-        img[row, col] = np.array(cmap(norm(fy)))
+        cl = clearance.get((i, j), float('inf'))
+        if cl >= PLAYER_H:
+            img[row, col] = np.array(cmap(norm(fy)))   # plasma by floor elevation
+        else:
+            img[row, col] = BLOCKED_COLOUR              # box / wall / low ceiling
 
     aspect = W / H
     fig_h  = 14
@@ -177,8 +215,8 @@ def render(hmap, meta, traj, out_path, xlim=None, zlim=None):
     n_vox  = meta.get("voxels", "?")
     n_seen = meta.get("seen_cells", "?")
     ax.set_title(
-        f"Kings Row  ·  {n_vox:,} voxels  ·  {len(cells):,} cells  ·  "
-        f"{n_seen:,} seen  ·  elev {y_lo:.1f}–{y_hi:.1f} m",
+        f"Kings Row  ·  {n_vox} voxels  ·  {len(cells):,} cells  ·  "
+        f"{n_seen} seen  ·  elev {y_lo:.1f}–{y_hi:.1f} m",
         color="white", fontsize=10, pad=8)
 
     plt.tight_layout()
@@ -210,9 +248,12 @@ def main():
     print(f"loaded {len(cloud):,} voxels from {map_dir}")
     if traj is not None:
         print(f"trajectory: {len(traj)} poses")
-    hmap = build_grid(cloud)
+    hmap, clearance = build_grid(cloud)
     print(f"cells after density filter: {len(hmap):,}")
-    render(hmap, meta, traj, out_path, xlim=args.xlim, zlim=args.zlim)
+    n_open    = sum(1 for v in clearance.values() if v >= PLAYER_H)
+    n_blocked = sum(1 for v in clearance.values() if v != float('inf') and v < PLAYER_H)
+    print(f"  traversable: {n_open:,}  blocked: {n_blocked:,}")
+    render(hmap, clearance, meta, traj, out_path, xlim=args.xlim, zlim=args.zlim)
 
 
 if __name__ == "__main__":
