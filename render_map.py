@@ -59,8 +59,8 @@ def build_grid(cloud: np.ndarray):
     y_keep = (y_all >= y_med - y_span * 1.5) & (y_all <= y_med + y_span * 1.5)
     cloud = cloud[y_keep]
 
-    ci = np.floor(-cloud[:, 0] / CELL).astype(np.int32)
-    cj = np.floor(cloud[:, 2]  / CELL).astype(np.int32)
+    ci = np.floor(cloud[:, 0] / CELL).astype(np.int32)
+    cj = np.floor(cloud[:, 2] / CELL).astype(np.int32)
     y  = cloud[:, 1]
 
     by_cell: dict = defaultdict(list)
@@ -144,16 +144,10 @@ def render(hmap, clearance, meta, traj, out_path, xlim=None, zlim=None):
         cmap = cm.get_cmap("plasma")
     norm = Normalize(vmin=y_lo, vmax=y_hi)
 
-    BLOCKED_COLOUR = np.array([0.55, 0.10, 0.10, 1.0])   # dark red — clearance < PLAYER_H
-
     img = np.tile(BG_COLOUR, (H, W, 1))
     for (i, j), fy in cells.items():
         row, col = j - min_j, i - min_i
-        cl = clearance.get((i, j), float('inf'))
-        if cl >= PLAYER_H:
-            img[row, col] = np.array(cmap(norm(fy)))   # plasma by floor elevation
-        else:
-            img[row, col] = BLOCKED_COLOUR              # box / wall / low ceiling
+        img[row, col] = np.array(cmap(norm(fy)))
 
     aspect = W / H
     fig_h  = 14
@@ -162,31 +156,41 @@ def render(hmap, clearance, meta, traj, out_path, xlim=None, zlim=None):
     fig.patch.set_facecolor("#181820")
     ax.set_facecolor("#181820")
 
-    # ci was built from -cloud[:,0] so min_i maps to the most-positive original X.
-    # The display X axis now runs east (right) as expected.
+    # Always expand view to include origin (spawn).
+    x0 = min(min_i * CELL, 0.0)
+    x1 = max((max_i + 1) * CELL, 0.0)
+    z0 = min(min_j * CELL, 0.0)
+    z1 = max((max_j + 1) * CELL, 0.0)
     extent = [min_i * CELL, (max_i + 1) * CELL,
               min_j * CELL, (max_j + 1) * CELL]
     ax.imshow(img, origin="lower", extent=extent, interpolation="nearest")
+    ax.set_xlim(x0 - 1, x1 + 1)
+    ax.set_ylim(z0 - 1, z1 + 1)
 
-    # Trajectory path (negate X to match display convention)
+    # Trajectory path
     if traj is not None and len(traj) > 1:
-        ax.plot(-traj[:, 0], traj[:, 1], "-", color="#00aaff",
+        ax.plot(traj[:, 0], traj[:, 1], "-", color="#00aaff",
                 linewidth=1.2, alpha=0.7, zorder=19, label="path")
         step = max(1, len(traj) // 80)
-        ax.plot(-traj[::step, 0], traj[::step, 1], ".",
+        ax.plot(traj[::step, 0], traj[::step, 1], ".",
                 color="#00aaff", markersize=2, alpha=0.5, zorder=19)
+        # Mark start and end
+        ax.plot(traj[0, 0], traj[0, 1], "s", color="#00ff88", markersize=7,
+                markeredgecolor="white", markeredgewidth=0.8, zorder=22)
+        ax.plot(traj[-1, 0], traj[-1, 1], "o", color="#ff8800", markersize=7,
+                markeredgecolor="white", markeredgewidth=0.8, zorder=22)
 
-    # Bot pose (final position)
+    # Bot pose arrow (from coverage.json if available, else last trajectory point)
     pose = meta.get("pose", {})
-    t    = pose.get("t", [0, 0, 0])
-    yaw  = pose.get("yaw", 0.0)
-    if t:
-        bx, bz = -float(t[0]), float(t[2])   # negate X
-        ax.plot(bx, bz, "o", color="#00ff88", markersize=9,
-                markeredgecolor="white", markeredgewidth=0.8, zorder=20)
+    t_pos = pose.get("t", None)
+    yaw   = pose.get("yaw", 0.0)
+    if t_pos is None and traj is not None and len(traj) > 0:
+        t_pos = [traj[-1, 0], 0, traj[-1, 1]]
+    if t_pos is not None:
+        bx, bz = float(t_pos[0]), float(t_pos[2])
         arrow_len = max(W, H) * CELL * 0.025
         ax.annotate("",
-                    xy=(bx - np.sin(yaw)*arrow_len, bz + np.cos(yaw)*arrow_len),
+                    xy=(bx + np.sin(yaw)*arrow_len, bz + np.cos(yaw)*arrow_len),
                     xytext=(bx, bz),
                     arrowprops=dict(arrowstyle="->", color="#00ff88", lw=1.5),
                     zorder=21)
@@ -207,8 +211,27 @@ def render(hmap, clearance, meta, traj, out_path, xlim=None, zlim=None):
     ax.text(sb_x0+sb_len/2, sb_z0+(extent[3]-extent[2])*0.01,
             "10 m", color="white", ha="center", va="bottom", fontsize=9)
 
-    ax.set_xlabel("X  (world east, m)", color="white", fontsize=10)
-    ax.set_ylabel("Z  (world north, m)", color="white", fontsize=10)
+    # Spawn marker
+    ax.plot(0, 0, "*", color="#00ff88", markersize=14,
+            markeredgecolor="white", markeredgewidth=0.8, zorder=25)
+    ax.text(0, 0, "  spawn", color="#00ff88", fontsize=9,
+            va="bottom", zorder=25)
+
+    # Compass rose (top-right corner of data area)
+    cr_x = x1 - (x1 - x0) * 0.06
+    cr_z = z1 - (z1 - z0) * 0.06
+    asz  = max(x1 - x0, z1 - z0) * 0.04
+    ax.annotate("", xy=(cr_x, cr_z + asz), xytext=(cr_x, cr_z),
+                arrowprops=dict(arrowstyle="-|>", color="white", lw=1.5), zorder=25)
+    ax.text(cr_x, cr_z + asz * 1.3, "N", color="white",
+            ha="center", va="bottom", fontsize=10, fontweight="bold", zorder=25)
+    ax.annotate("", xy=(cr_x + asz, cr_z), xytext=(cr_x, cr_z),
+                arrowprops=dict(arrowstyle="-|>", color="white", lw=1.5), zorder=25)
+    ax.text(cr_x + asz * 1.3, cr_z, "E", color="white",
+            ha="left", va="center", fontsize=10, fontweight="bold", zorder=25)
+
+    ax.set_xlabel("X  (east →, m)", color="white", fontsize=10)
+    ax.set_ylabel("Z  (north ↑, m)", color="white", fontsize=10)
     ax.tick_params(colors="white")
     for spine in ax.spines.values(): spine.set_edgecolor("#444")
 

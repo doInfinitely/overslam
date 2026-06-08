@@ -1726,6 +1726,7 @@ def _unproject_depth_fwd(depth_map: np.ndarray, K: np.ndarray,
     R  = G.R_no_roll(yaw, 0.0)
     row_step = max(1, H // 50)
     col_step = max(1, W // 80)
+    CAMERA_H = 1.6   # Mei eye height above floor (metres)
     pts = []
     for row in range(0, H, row_step):
         for col in range(0, W, col_step):
@@ -1734,7 +1735,9 @@ def _unproject_depth_fwd(depth_map: np.ndarray, K: np.ndarray,
                 continue
             ray = np.array([(col - cx) / fx, (row - cy) / fy, 1.0])
             ray /= np.linalg.norm(ray)
-            pts.append(R @ (ray * d))
+            p = R @ (ray * d)
+            p[1] += CAMERA_H   # shift Y so floor ≈ 0
+            pts.append(p)
     return (np.array(pts, dtype=np.float32)
             if pts else np.empty((0, 3), dtype=np.float32))
 
@@ -1905,8 +1908,10 @@ def run(args):
     pos          = np.zeros(3, dtype=np.float32)   # world XYZ; Y assumed flat
     burst_n      = 0
     world_pts: list = []   # all walk pts in world frame for final render
+    trajectory: list = []  # (X, Z) bot positions, one per burst
     da_depth_last = None   # most recent DA result (scaled), fills FOE blind spot
     da_scale_v    = motion_cfg.get("da_scale", 1.0)
+    wall_streak   = 0      # consecutive wall-contact bursts; drives escalating turns
 
     try:
         while True:
@@ -1978,24 +1983,37 @@ def run(args):
             # advance position estimate
             disp = burst_actual * move_speed
             pos  = pos + np.array([math.sin(yaw), 0.0, math.cos(yaw)]) * disp
+            trajectory.append([float(pos[0]), float(pos[2])])
 
             if burst_wall:
+                wall_streak += 1
                 print(f"Wall at pos≈({pos[0]:.1f}, {pos[2]:.1f}) — "
-                      f"backup + scan", flush=True)
+                      f"backup + scan (streak={wall_streak})", flush=True)
                 capture.clear_wall_contact()
-                io.hold("s", True); time.sleep(0.4); io.hold("s", False)
+                # Back up longer when stuck — extra clearance before scanning.
+                backup_t = 0.4 + 0.2 * min(wall_streak - 1, 2)
+                io.hold("s", True); time.sleep(backup_t); io.hold("s", False)
 
                 # 360° radar scan — use best open direction to turn, then continue.
                 _, best_deg, _ = do_wall_scan(
                     io, capture, da_thread,
                     (yaw, 0.0, pos), motion_cfg, map_dir, burst_n)
 
+                # Escalate turn when stuck: radar wins on first contact; on repeat
+                # contacts force 90° R → 90° L → 180° until she breaks free.
+                _STUCK_OVERRIDES = [90.0, -90.0, 180.0]
+                if wall_streak >= 2:
+                    best_deg = _STUCK_OVERRIDES[(wall_streak - 2) % len(_STUCK_OVERRIDES)]
+                    print(f"  stuck escalation → {best_deg:.0f}°", flush=True)
+
                 if best_deg is not None:
                     turn_rad = math.radians(best_deg)
                     turn_px  = int(turn_rad / motion_cfg["mouse_rad_per_px"])
                     io.look(turn_px, 0)
                     yaw = (yaw + turn_rad) % (2 * math.pi)
-                    print(f"  turning {best_deg:.0f}° → open space", flush=True)
+                    print(f"  turning {best_deg:.0f}°", flush=True)
+            else:
+                wall_streak = 0
 
     except Exception:
         import traceback as _tb
@@ -2007,6 +2025,10 @@ def run(args):
             cloud_path = map_dir / "cloud.npy"
             np.save(cloud_path, cloud_arr)
             print(f"saved {len(cloud_arr):,} pts → {cloud_path}", flush=True)
+        if trajectory:
+            traj_arr = np.array(trajectory, dtype=np.float32)
+            np.save(map_dir / "trajectory.npy", traj_arr)
+            print(f"saved {len(traj_arr)} trajectory poses → {map_dir / 'trajectory.npy'}", flush=True)
         da_thread.stop()
         capture.stop()
         io.release_all(MOVE_KEYS)
