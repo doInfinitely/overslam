@@ -224,9 +224,14 @@ def _vp_misfit(d, a, b, m):
     return np.degrees(np.arccos(np.clip(c, 0, 1)))
 
 
-def fit_direction(S, K, thr_deg=1.0, iters=30):
+def fit_direction(S, K, thr_deg=1.0, iters=30, max_segs=300):
     """3-D direction whose vanishing point best explains segments S (N,4),
-    RANSAC-seeded then refined on inliers (ported from potemkin_demo)."""
+    RANSAC-seeded then refined on inliers (ported from potemkin_demo).  Only the
+    max_segs longest segments take part: a facade-rich frame has thousands, and
+    1500 RANSAC rounds over all of them took 11 s on the live mapper."""
+    if len(S) > max_segs:
+        L_ = np.hypot(S[:, 2] - S[:, 0], S[:, 3] - S[:, 1])
+        S = S[np.argsort(L_)[::-1][:max_segs]]
     Ki = np.linalg.inv(K)
     a = (Ki @ np.c_[S[:, :2], np.ones(len(S))].T).T
     b = (Ki @ np.c_[S[:, 2:], np.ones(len(S))].T).T
@@ -236,7 +241,7 @@ def fit_direction(S, K, thr_deg=1.0, iters=30):
     inl = np.ones(len(S), bool)
     if len(S) > 8:
         rng = np.random.default_rng(0); best = -1.0
-        for _ in range(1500):
+        for _ in range(min(1500, 4 * len(S))):
             i, j = rng.choice(len(S), 2, replace=False)
             d0 = np.cross(l[i], l[j]); n0 = np.linalg.norm(d0)
             if n0 < 1e-9:
@@ -256,11 +261,20 @@ def fit_direction(S, K, thr_deg=1.0, iters=30):
     return d, inl
 
 
-def pitch_from_verticals(gray, valid, K, min_len=40, max_tilt=20):
+def pitch_from_verticals(gray, valid, K, min_len=40, max_tilt=20, work_w=640):
     """Camera pitch (rad, up positive) from the vanishing point of the
     near-vertical edges: gravity in the y-down camera frame is
-    (0, cos p, −sin p).  Returns (pitch, n_inliers) or None."""
-    lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_ADV)
+    (0, cos p, −sin p).  Returns (pitch, n_inliers) or None.
+    Runs at work_w pixels wide with the standard LSD refinement: the advanced
+    refinement on a full 1280 px frame of fine texture took 22 s on one spawn
+    frame, which stalled the live odometer."""
+    H0, W0 = gray.shape
+    if W0 > work_w:
+        f = work_w / W0; H1 = int(round(H0 * f))
+        gray = cv2.resize(gray, (work_w, H1), interpolation=cv2.INTER_AREA)
+        valid = cv2.resize(valid.astype(np.uint8), (work_w, H1), interpolation=cv2.INTER_NEAREST) > 0
+        K = K.copy(); K[:2] *= f; min_len = min_len * f
+    lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
     segs = lsd.detect(gray)[0]
     if segs is None:
         return None

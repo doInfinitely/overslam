@@ -386,6 +386,7 @@ class LiveMapper:
         self.poses = []                   # keyframe poses written (x, 0, z, yaw, pitch)
         self.pitch0 = math.radians(args.pitch0) if args.pitch0 is not None else 0.0
         self.pitch_votes = []; self.pitch_locked = args.pitch0 is not None
+        self.pitch_slot = None; self.pitch_busy = False      # the vertical-edge vote runs in its own thread
         self.cx0 = self.cy0 = None; self.t_first = None
         self.n_received = 0; self.n_processed = 0; self.t_latest = None; self.latest_bgr = None; self.latest_idx = -1
         self._jpeg_cache = (-1, None)
@@ -412,6 +413,20 @@ class LiveMapper:
         yaw = (self.k_yaw * (cx - self.cx0)) % (2 * math.pi)
         pitch = float(np.clip(-self.k_pitch * (cy - self.cy0) + self.pitch0, math.radians(-89), math.radians(89)))
         return yaw, pitch
+
+    def pitch_thread(self):
+        """Vertical-edge pitch votes off the odometry thread: a frame full of facades can take
+        a second here, and the odometer must not wait for it."""
+        while not self.finished_odo:
+            slot = self.pitch_slot
+            if slot is None:
+                time.sleep(0.05); continue
+            self.pitch_slot = None; self.pitch_busy = True
+            try:
+                self.vote_pitch(*slot)
+            except Exception:
+                self.errors += 1
+            self.pitch_busy = False
 
     def vote_pitch(self, gray1280, t_ns):
         r = pitch_from_verticals(gray1280, self.valid1280, self.K1280)
@@ -519,8 +534,8 @@ class LiveMapper:
             g = cv2.resize(g1280, (self.Wo, self.Ho), interpolation=cv2.INTER_AREA)
             if self.cx0 is None:
                 self.orientation(t_ns); self.t_first = t_ns
-            if not self.pitch_locked or n_since_vote >= 10:
-                self.vote_pitch(g1280, t_ns); n_since_vote = 0
+            if (not self.pitch_locked or n_since_vote >= 10) and not self.pitch_busy:
+                self.pitch_slot = (g1280, t_ns); n_since_vote = 0
             n_since_vote += 1
             yaw1, pitch1 = self.orientation(t_ns)
             src = "start"; score = 1.0
@@ -869,6 +884,7 @@ class LiveMapper:
         else:
             self.inp.pump()
         odo_t = threading.Thread(target=self.odometry_loop, daemon=True, name="odometry"); odo_t.start()
+        threading.Thread(target=self.pitch_thread, daemon=True, name="pitch").start()
         kf_t = threading.Thread(target=self.keyframe_loop, daemon=True, name="keyframes"); kf_t.start()
         if not wait_key:
             self.source.start(); self.started = True; self.capturing = True; self.t_started = time.time()
