@@ -825,14 +825,27 @@ def wall_basis(n):
     return u, v
 
 
-def match_walls(per_burst, span=3, deg=15.0, reach=2.5, overlap=0.2, gap=0.6, n_samp=1500, same_side=False):
+def burst_pairs_ok(per_burst, span, cam_dist):
+    """Which keyframe pairs may share a surface: within `span` of each other in sequence, or
+    cameras within `cam_dist` metres of each other.  A keyframe that turns on the spot, or
+    comes back down the same street, sees the walls of keyframes far away in sequence; the
+    old sequence-only rule left those as duplicates (34 of kr7's 44 duplicate wall pairs)."""
+    b = np.array([int(pb["burst"]) for pb in per_burst]); cams = np.array([pb["cam"] for pb in per_burst], np.float64)
+    ok = np.abs(b[:, None] - b[None, :]) <= span
+    if cam_dist > 0 and len(cams):
+        ok |= np.linalg.norm(cams[:, None, :] - cams[None, :, :], axis=-1) <= cam_dist
+    np.fill_diagonal(ok, False)
+    return ok
+
+
+def match_walls(per_burst, span=3, deg=15.0, reach=2.5, overlap=0.2, gap=0.6, n_samp=1500, same_side=False, pair_ok=None):
     """Pairs of upright walls from different keyframes that are the same wall.
 
     Two walls match when they are parallel within `deg`, their footprints
     overlap (looked at along either one's normal, at least `overlap` of the
     other's sample points land within `gap` of its sheet) and they stand at
     most `reach` apart along the normal; keyframes at most `span` apart in
-    sequence.  Where a wall has several candidates in one keyframe, only
+    sequence (or any pair `pair_ok` allows, see burst_pairs_ok).  Where a wall has several candidates in one keyframe, only
     those within 0.5 m of its nearest candidate there are kept, so a bus in
     front of a facade pairs with the bus, not the facade.  With `same_side`
     the two normals must point the same way (both cameras on the same side).
@@ -860,7 +873,7 @@ def match_walls(per_burst, span=3, deg=15.0, reach=2.5, overlap=0.2, gap=0.6, n_
     for ia, a in enumerate(recs):
         for ib in range(ia + 1, len(recs)):
             c = recs[ib]
-            if a["b"] == c["b"] or abs(a["b"] - c["b"]) > span:
+            if a["b"] == c["b"] or (not pair_ok[a["k"], c["k"]] if pair_ok is not None else abs(a["b"] - c["b"]) > span):
                 continue
             dot = float(a["n"] @ c["n"])
             if (dot if same_side else abs(dot)) < cos_t:
@@ -1166,29 +1179,42 @@ def merge_across(per_burst, args, log=print, floaters=()):
         trees.append((pts[sel], cKDTree(pts[sel])))
     uf = UF(len(recs))
     cos_t = math.cos(math.radians(args.merge_deg))
-    n_pairs = 0
+    pair_ok = burst_pairs_ok(per_burst, args.merge_span, args.merge_cam)
+    n_pairs = 0; n_absorbed = 0
     for i in range(len(recs)):
         for j in range(i + 1, len(recs)):
             a, c = recs[i], recs[j]
             if a["upright"] and c["upright"]:
                 continue                                    # walls pair below
-            if a["b"] == c["b"] or abs(a["b"] - c["b"]) > args.merge_span:
+            if a["k"] == c["k"] or not pair_ok[a["k"], c["k"]]:
                 continue
-            if abs(float(a["n"] @ c["n"])) < cos_t:
-                continue
+            dot = abs(float(a["n"] @ c["n"]))
+            absorb = False
+            if dot < cos_t:
+                # a depth-placed sheet lying on an exactly placed level surface, tilted the way
+                # DepthAnything tilts a textureless floor (kr7: 43 of 45 floor fragments failed
+                # only the angle test): it is that surface, and gets flattened onto it
+                e, s_ = (a, c) if a["quality"] >= 2 else (c, a)
+                if (e["quality"] >= 2 and s_["quality"] == 0 and not e["upright"] and not s_["upright"] and dot >= 0.5
+                        and abs(float(e["n"] @ s_["c"]) - e["d"]) <= args.merge_dist):
+                    ps = trees[i if s_ is a else j][0]
+                    absorb = bool(np.mean(np.abs(ps @ e["n"] - e["d"]) <= 0.5) >= 0.7)
+                if not absorb:
+                    continue
             both_exact = a["quality"] >= 2 and c["quality"] >= 2
-            md_ = (min(args.merge_dist, args.level_tol) if both_exact else 3 * args.merge_dist)
-            if abs(float(a["n"] @ c["c"]) - a["d"]) > md_ or abs(float(c["n"] @ a["c"]) - c["d"]) > md_:
-                continue
-            if both_exact and np.isfinite(a["level_y"]) and np.isfinite(c["level_y"]) and abs(a["level_y"] - c["level_y"]) > args.level_tol:
-                continue
+            if not absorb:
+                md_ = (min(args.merge_dist, args.level_tol) if both_exact else 3 * args.merge_dist)
+                if abs(float(a["n"] @ c["c"]) - a["d"]) > md_ or abs(float(c["n"] @ a["c"]) - c["d"]) > md_:
+                    continue
+                if both_exact and np.isfinite(a["level_y"]) and np.isfinite(c["level_y"]) and abs(a["level_y"] - c["level_y"]) > args.level_tol:
+                    continue
             pa, ta = trees[i]; pc, tc = trees[j]
             dd, _ = tc.query(pa, k=1, distance_upper_bound=args.merge_gap)
             if not np.isfinite(dd).any():
                 continue
-            uf.union(i, j); n_pairs += 1
+            uf.union(i, j); n_pairs += 1; n_absorbed += absorb
     wrecs, pairs = match_walls(per_burst, span=args.merge_span, deg=args.merge_deg, reach=args.merge_reach,
-                               overlap=args.merge_overlap, gap=args.merge_gap)
+                               overlap=args.merge_overlap, gap=args.merge_gap, pair_ok=pair_ok)
     offs = np.array([pr["off"] for pr in pairs]) if pairs else np.zeros(0)
     for pr in pairs:
         wa, wc = wrecs[pr["ia"]], wrecs[pr["ib"]]
@@ -1203,7 +1229,7 @@ def merge_across(per_burst, args, log=print, floaters=()):
     log(f"levels: {len(lv_)} level planes with a measured height, {np.min(lv_) if len(lv_) else 0:+.2f}..{np.max(lv_) if len(lv_) else 0:+.2f} m")
     log(f"merge: {len(recs)} planes from {len(per_burst)} bursts; {len(pairs)} wall pairs (offsets median "
         f"{np.median(offs) if len(offs) else 0:.2f} m, {int((offs > 0.9).sum())} beyond the old 0.9 m band) and "
-        f"{n_pairs} floor/level pairs -> {len(groups)} surfaces")
+        f"{n_pairs} floor/level pairs ({n_absorbed} depth sheets absorbed by the level they lie on) -> {len(groups)} surfaces")
     # each surface: the best member's plane, the others re-projected onto it along their lines of sight
     quads, cols, gid, bursts = [], [], [], []
     surf = []
@@ -1224,16 +1250,37 @@ def merge_across(per_burst, args, log=print, floaters=()):
                 cam = pb["cam"]
                 rays = q - cam
                 if is_float.get(k, ("project", 1.0))[0] == "push":
-                    pushed_q.append(cam + rays * is_float[k][1]); pushed_c.append(c)
-                    pushed_b.append(np.full(len(q), r["b"], np.int32)); n_moved += len(q)
+                    qp = cam + rays * is_float[k][1]
+                    okp = np.all(np.linalg.norm(qp - cam, axis=-1) < 1.15 * args.d_max, axis=1)
+                    if okp.any():
+                        pushed_q.append(qp[okp]); pushed_c.append(c[okp])
+                        pushed_b.append(np.full(int(okp.sum()), r["b"], np.int32)); n_moved += int(okp.sum())
                     continue
                 den = rays @ n
                 with np.errstate(divide="ignore", invalid="ignore"):
                     t = (d - float(n @ cam)) / den
-                ok = np.all(np.isfinite(t) & (t > 0.1) & (t < args.float_max_back + 1.0), axis=1)
-                if not ok.any():
-                    continue
-                q = cam + rays[ok] * t[ok][..., None]; c = c[ok]
+                if k in is_float:
+                    # a mirage pulled back to the surface behind it: along the rays, up to float_max_back
+                    # times its distance - but never beyond the reach any plane is given (1.15 d_max from
+                    # its camera: kr7's spawn had a 9 m depth sheet pushed into a 28 m tall, 35 m wide one)
+                    ok = np.all(np.isfinite(t) & (t > 0.1) & (t < args.float_max_back + 1.0)
+                                & (np.linalg.norm(rays * np.nan_to_num(t)[..., None], axis=-1) < 1.15 * args.d_max), axis=1)
+                    if not ok.any():
+                        continue
+                    q = cam + rays[ok] * t[ok][..., None]; c = c[ok]
+                else:
+                    # an ordinary member already sits near the surface: along its line of sight only
+                    # while that changes its distance by at most merge_pull (a grazing ray smears a
+                    # 1 m offset into a 10 m streak - kr7's 101 m "wall"), otherwise straight onto
+                    # the plane; a tile that would move more than merge_reach stays out
+                    along = np.all(np.isfinite(t) & (t > 1.0 / args.merge_pull) & (t < args.merge_pull), axis=1)
+                    q_al = cam + rays * np.where(along[:, None], t, 1.0)[..., None]
+                    q_or = q - ((q @ n) - d)[..., None] * n
+                    q_new = np.where(along[:, None, None], q_al, q_or)
+                    ok = np.linalg.norm(q_new - q, axis=-1).max(axis=1) <= args.merge_reach
+                    if not ok.any():
+                        continue
+                    q = q_new[ok]; c = c[ok]
                 n_moved += int(ok.sum())
             member_q.append(q); member_c.append(c)
             member_b.append(np.full(len(q), r["b"], np.int32)); member_p.append(np.full(len(q), pr, np.int64))
@@ -1365,7 +1412,9 @@ def build_parser():
     ap.add_argument("--level-tol", type=float, default=0.15, help="two exactly placed level surfaces merge only when their heights agree within this (m): storeys stay apart")
     ap.add_argument("--contact-vp-deg", type=float, default=30.0, help="a contact line whose heading disagrees with the wall's own vanishing point by more than this is dropped (the region is two walls fused)")
     ap.add_argument("--tracker-y", action="store_true", help="use the recorded camera heights instead of a flat floor")
-    ap.add_argument("--merge-span", type=int, default=3, help="merge planes only between bursts this close in sequence")
+    ap.add_argument("--merge-span", type=int, default=3, help="merge planes only between bursts this close in sequence ...")
+    ap.add_argument("--merge-cam", type=float, default=8.0, help="... or whose cameras are within this (m) of each other, however far apart in sequence (0: sequence only)")
+    ap.add_argument("--merge-pull", type=float, default=1.3, help="a merged member's tiles slide along their line of sight onto the surface when that changes their distance by at most this factor; otherwise they drop straight onto it")
     ap.add_argument("--merge-deg", type=float, default=15.0)
     ap.add_argument("--merge-dist", type=float, default=0.3, help="each centre within this of the other's plane (m)")
     ap.add_argument("--merge-gap", type=float, default=0.6, help="floor/level sheets must come within this of each other (m); also the in-plane distance that counts as footprint overlap for walls")
@@ -1410,7 +1459,7 @@ def load_poses_scales(md, args, log=print):
     pose_file = Path(args.poses) if args.poses else (md / "burst_poses_fixed.npy" if (md / "burst_poses_fixed.npy").exists() else md / "burst_poses.npy")
     poses = np.load(pose_file).astype(np.float64)
     log(f"poses from {pose_file}")
-    scales = np.ones(len(poses))
+    scales = None                                   # build_world then derives them from the keyframes' own hints
     if args.scales or (md / "burst_scales.npy").exists():
         sf = Path(args.scales) if args.scales else md / "burst_scales.npy"
         scales = np.load(sf).astype(np.float64)
@@ -1418,10 +1467,48 @@ def load_poses_scales(md, args, log=print):
     return poses, scales, pose_file
 
 
+def scales_from_hints(md, bursts, reach=10, log=print):
+    """Per-burst DepthAnything scale when fit_walk has not written burst_scales.npy (the live
+    map): the median of the keyframe's own hints (distance of each exactly placed plane over
+    the distance DepthAnything gave the same region), else the nearest keyframe's within
+    `reach` in sequence, else 1."""
+    hint = {}
+    for b in bursts:
+        p = md / "planes_cache" / f"burst_{b:04d}.npz"
+        if not p.exists():
+            continue
+        try:
+            pl = np.load(p, allow_pickle=False)["planes_cam"]
+        except Exception:
+            continue
+        if pl.ndim == 2 and pl.shape[1] > 6 and len(pl):
+            h = pl[(pl[:, 5] >= 2) & np.isfinite(pl[:, 6]), 6]
+            h = h[(h > 0.3) & (h < 3.0)]
+            if len(h):
+                hint[int(b)] = float(np.median(h))
+    scales = np.ones((max(bursts) + 1) if len(bursts) else 0)
+    for b in bursts:
+        if b in hint:
+            scales[b] = hint[b]
+        else:
+            near = [j for j in hint if abs(j - b) <= reach]
+            if near:
+                scales[b] = hint[min(near, key=lambda j: abs(j - b))]
+    scales = np.clip(scales, 0.4, 2.5)
+    if hint:
+        v = list(hint.values())
+        log(f"depth scales from {len(hint)} keyframes' own stereo/contact hints (median {np.median(v):.2f}, {min(v):.2f}..{max(v):.2f}); "
+            f"{len(bursts) - len(hint)} keyframes take a neighbour's")
+    return scales
+
+
 def build_world(md, bursts, poses, scales, args, log=print):
     """The whole chain for the given keyframes: per-keyframe planes (cached) -> closer-view
     veto -> floaters -> merge across keyframes.  Returns the arrays planes_world.npz holds,
-    or None when no keyframe gave planes."""
+    or None when no keyframe gave planes.  scales None: per-burst depth scales from the
+    keyframes' own hints (scales_from_hints)."""
+    if scales is None:
+        scales = scales_from_hints(md, bursts, log=log)
     per_burst = []
     for b in bursts:
         try:

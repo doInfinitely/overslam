@@ -6,6 +6,7 @@ layout, so a remote machine only needs a mirror of the files it touches."""
 from __future__ import annotations
 
 import os
+import math
 import time
 from pathlib import Path
 
@@ -15,6 +16,27 @@ import numpy as np
 import carto_geom as G
 import plane_model as PM
 import stereo_points as SP
+
+
+def choose_partners(k, poses, n=3, min_base=0.6, max_base=5.0, max_turn=45.0, back=80):
+    """Keyframes to triangulate k against: the nearest in sequence, on either side and within
+    `back` (80 keyframes, about 100 m of walking), whose camera stands min_base..max_base from k's and is turned less than max_turn.
+    The old rule (the previous `span` keyframes) gave a keyframe taken while turning on the
+    spot no partner at all - kr7 had stereo for 63% of its keyframes, the offline all-pairs
+    run 95% - so its walls came from DepthAnything alone."""
+    out = []
+    xk, zk, yk = float(poses[k][0]), float(poses[k][2]), float(poses[k][3])
+    for dj in range(1, back + 1):
+        for j in (k - dj, k + dj):
+            if j < 0 or j >= len(poses):
+                continue
+            base = math.hypot(float(poses[j][0]) - xk, float(poses[j][2]) - zk)
+            turn = abs((math.degrees(float(poses[j][3]) - yk) + 180.0) % 360.0 - 180.0)
+            if min_base <= base <= max_base and turn <= max_turn:
+                out.append(int(j))
+                if len(out) >= n:
+                    return out
+    return out
 
 
 class KeyframeWorker:
@@ -44,21 +66,28 @@ class KeyframeWorker:
             self.use_mask = (~SP.load_mask(self.md, H, W)).astype(np.uint8) * 255
         kp, des = self.sift.detectAndCompute(g, self.use_mask)
         self.feats[k] = (np.array([p.pt for p in kp], np.float64).reshape(-1, 2), des)
-        for old in [j for j in self.feats if j < k - self.span - 1]:
-            self.feats.pop(old, None)
+        if len(self.feats) > 60:                      # partners can lie 40 keyframes back (or ahead): keep the nearest
+            for old in sorted(self.feats, key=lambda j: -abs(j - k))[:len(self.feats) - 60]:
+                self.feats.pop(old, None)
         return self.feats[k]
 
-    def run(self, k, poses, log=None):
-        """Stereo + planes for keyframe k (poses: the burst_poses array as written so far).
-        Returns dict(n_planes, n_stereo, seconds, stereo_mtime)."""
+    def partners(self, k, poses):
+        a = self.s_args
+        return choose_partners(int(k), poses, n=self.span, min_base=a.min_base, max_base=a.max_base, max_turn=a.max_turn)
+
+    def run(self, k, poses, log=None, partners=None):
+        """Stereo + planes for keyframe k (poses: the burst_poses array as written so far;
+        partners: the keyframes to triangulate against, default choose_partners).
+        Returns dict(n_planes, n_stereo, seconds, stereo_mtime, partners)."""
         t0 = time.time()
         k = int(k)
         fk = self._features(k)
         if fk is None or k >= len(poses):
             raise RuntimeError(f"keyframe {k} not on disk yet")
-        cams = {j: SP.keyframe_cam(poses[j], self.cam_h, self.K) for j in range(max(0, k - self.span), k + 1) if j < len(poses)}
+        partners = [int(j) for j in (partners if partners is not None else self.partners(k, poses)) if 0 <= int(j) < len(poses) and int(j) != k]
+        cams = {j: SP.keyframe_cam(poses[j], self.cam_h, self.K) for j in [k] + partners}
         pts = []
-        for j in range(max(0, k - self.span), k):
+        for j in partners:
             fj = self._features(j)
             if fj is None or j not in cams:
                 continue

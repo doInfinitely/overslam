@@ -325,7 +325,7 @@ def planes_worker(md, cam_h, fov, span, build_every, map_name, in_q, out_q):
         ks = [k for k in sorted(set(done)) if k < len(poses)]
         t0 = time.time()
         try:
-            world = PM.build_world(md, ks, poses, np.ones(len(poses)), kw.pm_args, log=lambda s_: None)
+            world = PM.build_world(md, ks, poses, None, kw.pm_args, log=lambda s_: None)      # depth scales from the keyframes' own stereo hints
         except Exception as e:
             out_q.put(("error", -1, f"build: {e!r}")); dirty = False; last_build = time.time(); return
         if world is not None:
@@ -401,7 +401,7 @@ class LiveMapper:
         self.kf_q = queue.Queue()
         # odometry state
         self.lock = threading.Lock()
-        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[])
+        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[], proc=[])
         self.tilt_now = 0.0; self.tilt_hist = []; self.n_tilt = 0
         self.counts = dict(floor=0, keys=0, still=0, blocked=0, resume=0)
         self.kf_frames = []               # indices into rec of the keyframes
@@ -423,6 +423,8 @@ class LiveMapper:
         self.jlock = threading.Lock()
         self.jobs_pending = []; self.jobs_claimed = {}; self.jobs_done = set()
         self.remote_seen = {}; self.remote_done = 0; self.local_done = 0; self.job_fails = {}
+        self.kf_stereo = {}; self.refreshes = {}; self.refresh_checked = 0       # stereo point counts; re-runs of keyframes that had none
+        self.kf_counted = set()
         self.kf_written_all = False; self.worker_closed = False; self.started = False
         self.odo = None; self.valid1280 = None; self.K1280 = None; self.Wo = args.odo_width
         self.odo_times = []; self.timing = []; self.t_stall_said = 0.0; self.last_dt = 0.0
@@ -648,7 +650,8 @@ class LiveMapper:
                 self.counts[src] = self.counts.get(src, 0) + 1
             with self.lock:
                 for k, v in (("t_ns", int(t_ns)), ("x", float(pos[0])), ("y", float(hgt)), ("z", float(pos[1])), ("yaw", float(yaw1)), ("pitch", float(pitch1)),
-                             ("source", src), ("score", float(score)), ("frame", int(i)), ("tilt", float(self.tilt_now))):
+                             ("source", src), ("score", float(score)), ("frame", int(i)), ("tilt", float(self.tilt_now)),
+                             ("proc", round(time.time() - t_proc, 4))):
                     self.rec[k].append(v)
                 self.n_processed += 1
                 self.latest_bgr = bgr; self.latest_idx = i
@@ -693,8 +696,12 @@ class LiveMapper:
     def keyframe_loop(self):
         da = None
         if not self.args.no_da:
-            import stream_map as SM
-            da = SM.DA()
+            try:
+                import stream_map as SM
+                da = SM.DA()
+            except Exception as e:                   # a broken torch/transformers install must not kill the keyframes
+                self.errors += 1
+                print(f"DepthAnything unavailable ({e!r}): keyframes are written without depth, so no planes", flush=True)
         k = 0
         while True:
             try:
@@ -741,11 +748,33 @@ class LiveMapper:
         now = time.time()
         return [w for w, t in self.remote_seen.items() if now - t < self.REMOTE_ACTIVE_S]
 
+    def refresh_pump(self):
+        """A keyframe taken while turning on the spot has no stereo partner when its job runs
+        (nothing 0.6 m away yet); once a later keyframe stands far enough from it and looks the
+        same way, it is run again with that partner, so its walls come from stereo instead of
+        DepthAnything alone (the cache is keyed on the stereo file, so the planes rebuild)."""
+        import planes_work as PW
+        with self.lock:
+            P = list(self.poses)
+        if self.refresh_checked >= len(P):
+            return
+        with self.jlock:
+            busy = set(self.jobs_pending) | set(self.jobs_claimed)
+            for k in range(self.refresh_checked, len(P)):
+                for j in range(max(0, k - 80), k):
+                    if self.kf_stereo.get(j) != 0 or j in busy or self.refreshes.get(j, 0) >= 2:
+                        continue
+                    if k in PW.choose_partners(j, P, n=self.args.span):
+                        self.jobs_pending.append(j); busy.add(j); self.refreshes[j] = self.refreshes.get(j, 0) + 1
+                        self.kf_stereo[j] = None; self.jobs_done.discard(j)
+            self.refresh_checked = len(P)
+
     def job_pump(self):
         """Give stale remote claims back; hand jobs to the local worker when no remote worker
         is around; close the worker when everything is done."""
         if self.w_in is None:
             return
+        self.refresh_pump()
         now = time.time()
         with self.jlock:
             for k, (w, t) in list(self.jobs_claimed.items()):
@@ -770,8 +799,9 @@ class LiveMapper:
                 return None
             k = avail[0]; self.jobs_pending.remove(k); self.jobs_claimed[k] = (worker, time.time())
             poses = list(self.poses)
-        prev = [j for j in range(max(0, k - self.args.span), k)]
-        return dict(k=k, pose=[float(v) for v in poses[k]] if k < len(poses) else None, prev=prev, n_poses=len(poses),
+        import planes_work as PW
+        prev = PW.choose_partners(k, poses, n=self.args.span) if k < len(poses) else []
+        return dict(k=k, pose=[float(v) for v in poses[k]] if k < len(poses) else None, prev=prev, partners=prev, n_poses=len(poses),
                     cam_h=self.cam_h, fov=self.args.fov, span=self.args.span, map=self.args.map)
 
     def work_file(self, rel):
@@ -821,7 +851,12 @@ class LiveMapper:
         with self.jlock:
             self.jobs_claimed.pop(k, None); self.jobs_done.add(k); self.remote_done += 1
             self.remote_seen[worker] = time.time()
-        self.kf_done += 1
+        try:
+            self.kf_stereo[k] = int(float(meta.get("n_stereo") or 0))
+        except ValueError:
+            self.kf_stereo[k] = 0
+        if k not in self.kf_counted:
+            self.kf_counted.add(k); self.kf_done += 1
         if self.w_in is not None:
             self.w_in.put(("remote_done", k))
         self.worker_msgs.append(f"keyframe {k} by {worker}: {meta.get('n_planes')} planes, {meta.get('n_stereo')} stereo points ({float(meta.get('seconds', 0)):.0f}s)")
@@ -842,9 +877,11 @@ class LiveMapper:
             except queue.Empty:
                 break
             if m[0] == "done":
-                self.kf_done += 1; self.local_done += 1
+                k_ = int(m[1]); self.local_done += 1; self.kf_stereo[k_] = int(m[3])
+                if k_ not in self.kf_counted:
+                    self.kf_counted.add(k_); self.kf_done += 1
                 with self.jlock:
-                    self.jobs_claimed.pop(int(m[1]), None); self.jobs_done.add(int(m[1]))
+                    self.jobs_claimed.pop(k_, None); self.jobs_done.add(k_)
                 self.worker_msgs.append(f"keyframe {m[1]}: {m[2]} planes, {m[3]} stereo points ({m[4]:.0f}s)")
             elif m[0] == "built":
                 self.builds += 1; self.last_build_t = time.time()
@@ -921,7 +958,7 @@ class LiveMapper:
         x = np.array(r["x"]); z = np.array(r["z"])
         L = float(np.hypot(np.diff(x), np.diff(z)).sum()) if len(x) > 1 else 0.0
         (self.md / "odometry.json").write_text(json.dumps(dict(t_ns=r["t_ns"], x=r["x"], y=r["y"], z=r["z"], tilt=r["tilt"], yaw=r["yaw"], pitch=r["pitch"], source=r["source"],
-                                                                score=r["score"], stream_frame=r["frame"], keyframes=kf, path_m=L, cam_h=self.cam_h,
+                                                                score=r["score"], stream_frame=r["frame"], proc_s=r["proc"], keyframes=kf, path_m=L, cam_h=self.cam_h,
                                                                 pitch0_rad=self.pitch0, live=True, source_dir=str(self.args.source)), indent=0))
         c = self.counts
         print(f"odometry: {len(x) - 1} steps, floor {c['floor']}, keys {c['keys']}, still {c['still']}, blocked {c['blocked']}; path {L:.1f} m; "

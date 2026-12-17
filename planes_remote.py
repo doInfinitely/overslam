@@ -82,7 +82,8 @@ def worker_main(idx, args):
                     if attempt == 2:
                         raise
                     time.sleep(1.0)
-            for j in [k] + list(job["prev"]):
+            partners = [int(j) for j in job.get("partners", job.get("prev", []))]
+            for j in [k] + partners:
                 if j in have:
                     continue
                 d = md / "frames" / f"burst_{j:04d}"; d.mkdir(exist_ok=True)
@@ -91,7 +92,7 @@ def worker_main(idx, args):
                 have.add(j)
             if kw is None:
                 kw = PW.KeyframeWorker(md, job["cam_h"], job["fov"], job["span"], cv_threads=args.cv_threads)
-            r = kw.run(k, poses)
+            r = kw.run(k, poses, partners=partners)
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
                 cp = PW.cache_path(md, k)
