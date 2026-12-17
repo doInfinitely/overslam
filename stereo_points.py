@@ -138,13 +138,14 @@ def pair_points(ca, cb, fa, fb, K, Ki, bf, args):
             n_in, R_est, t_est, pose_inl = cv2.recoverPose(E, xa, xb, K, mask=inl.copy())
         except cv2.error:
             n_in = 0; R_est = t_est = pose_inl = None
-        t_est = t_est.ravel()
-        rd = math.degrees(math.acos(min(1.0, max(-1.0, (np.trace(R_est @ R_rel.T) - 1) / 2))))
-        dir_diff = math.degrees(math.acos(min(1.0, max(-1.0, float(t_est @ t_rel) / max(np.linalg.norm(t_rel), 1e-9)))))
-        if n_in >= 15 and rd < args.max_fix and dir_diff < 30.0:
-            R_rel, t_rel = R_est, t_est * base
-            refined = True; rot_diff = rd
-            ok = pose_inl.ravel() > 0
+        if n_in >= 15:                      # (a failed recoverPose left t_est None and crashed on .ravel below)
+            t_est = t_est.ravel()
+            rd = math.degrees(math.acos(min(1.0, max(-1.0, (np.trace(R_est @ R_rel.T) - 1) / 2))))
+            dir_diff = math.degrees(math.acos(min(1.0, max(-1.0, float(t_est @ t_rel) / max(np.linalg.norm(t_rel), 1e-9)))))
+            if rd < args.max_fix and dir_diff < 30.0:
+                R_rel, t_rel = R_est, t_est * base
+                refined = True; rot_diff = rd
+                ok = pose_inl.ravel() > 0
     if not refined:
         tx = np.array([[0, -t_rel[2], t_rel[1]], [t_rel[2], 0, -t_rel[0]], [-t_rel[1], t_rel[0], 0]])
         F = Ki.T @ (tx @ R_rel) @ Ki

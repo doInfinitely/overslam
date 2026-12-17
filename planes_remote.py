@@ -6,7 +6,8 @@ takes the per-keyframe load off the gaming PC.
   ~/overslam-venv/bin/python planes_remote.py --server http://192.168.4.70:8765 --workers 14
 
 Needs numpy, scipy and OpenCV (with SIFT) and the overslam sources next to it; no GPU, no
-torch.  Each worker process keeps a mirror of the files it touched under --cache/<map>.
+torch.  Each worker process keeps its own mirror of the files it touched under --cache/<map>/<worker>
+(its own: with one shared mirror, a worker's cleanup deleted frames a neighbour was still reading).
 Stops with Ctrl-C, or on its own when the server says the mapping finished."""
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ def worker_main(idx, args):
     name = f"{args.name or socket.gethostname()}-{idx}"
     base = args.server.rstrip("/")
     cache_root = Path(os.path.expanduser(args.cache))
-    kw = None; md = None; have = set(); n_done = 0; unreachable_since = None
+    kw = None; md = None; cur_map = None; have = set(); n_done = 0; unreachable_since = None
     while True:
         try:
             st, body = http(f"{base}/api/work/claim?worker={urllib.parse.quote(name)}", timeout=20)
@@ -65,15 +66,16 @@ def worker_main(idx, args):
         job = json.loads(body)
         k = int(job["k"]); t0 = time.time()
         try:
-            if md is None or md.name != job["map"]:
-                md = cache_root / job["map"]; (md / "frames").mkdir(parents=True, exist_ok=True); (md / "planes_cache").mkdir(exist_ok=True)
+            if md is None or cur_map != job["map"]:
+                cur_map = job["map"]; md = cache_root / cur_map / name
+                (md / "frames").mkdir(parents=True, exist_ok=True); (md / "planes_cache").mkdir(exist_ok=True)
                 have = set(); kw = None
                 for f in ("masks.npz", "calibration.json", "floor_speed.json"):
                     try:
                         _, data = http(f"{base}/api/work/file?path={f}"); (md / f).write_bytes(data)
                     except urllib.error.HTTPError:
                         pass
-            # fresh poses every job (the file grows), the keyframe and the previous ones it is matched with
+            # fresh poses every job (the file grows), the keyframe and the partners it is matched with
             for attempt in range(3):          # the server serves the poses from memory now; an older server could hand out a half-written file
                 _, data = http(f"{base}/api/work/file?path=burst_poses.npy"); (md / "burst_poses.npy").write_bytes(data)
                 try:
@@ -84,10 +86,10 @@ def worker_main(idx, args):
                     time.sleep(1.0)
             partners = [int(j) for j in job.get("partners", job.get("prev", []))]
             for j in [k] + partners:
-                if j in have:
-                    continue
                 d = md / "frames" / f"burst_{j:04d}"; d.mkdir(exist_ok=True)
                 for f in ("f00.jpg", "depth.npz") if j == k else ("f00.jpg",):
+                    if (d / f).exists():          # per file: a keyframe fetched as a partner has its image but not its depth
+                        continue
                     _, data = http(f"{base}/api/work/file?path=frames/burst_{j:04d}/{f}", timeout=120); (d / f).write_bytes(data)
                 have.add(j)
             if kw is None:
@@ -107,9 +109,9 @@ def worker_main(idx, args):
             n_done += 1
             print(f"[{name}] keyframe {k}: {r['n_planes']} planes, {r['n_stereo']} stereo points, {r['seconds']:.0f}s work, {time.time() - t0 - r['seconds']:.1f}s transfer"
                   + ("" if st2 == 200 else f"  (server said {st2}: {rb[:80]!r})"), flush=True)
-            # keep the mirror small: drop images older than the span window
+            # keep the mirror small: partners are picked by place up to 80 keyframes back, so keep that window
             for j in sorted(have):
-                if j < k - job["span"] - 2:
+                if j < k - 90:
                     for f in ("f00.jpg", "depth.npz"):
                         try:
                             (md / "frames" / f"burst_{j:04d}" / f).unlink()
