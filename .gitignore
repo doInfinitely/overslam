@@ -15,3 +15,5 @@ saliency_poses/
 *.pt
 *.pth
 calibration.json
+.venv/
+* - Copy.bat

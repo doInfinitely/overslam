@@ -50,6 +50,7 @@ echo [2/7] PyTorch + torchvision (CPU build)...
 echo.
 echo [3/7] OpenCV...
 %PY% -m pip install --user --upgrade opencv-python-headless
+%PY% -m pip install --user --upgrade pygame
 
 :: -------------------------------------------------------------------
 :: 4. Depth-Anything-V2 via HuggingFace transformers (self-contained,

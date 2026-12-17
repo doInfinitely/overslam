@@ -5,13 +5,16 @@ Usage:
     python render_map.py --map kingsrow [--maps-dir maps] [--out floorplan.png]
     python render_map.py --map kingsrow --xlim -40 40 --zlim -40 40  # zoom to spawn
 
-Colours:
+Colours (map with a floor fit — floor_clouds.npy present):
     dark background  — unmapped / void
-    plasma gradient  — navigable floor, coloured by elevation (low=dark, high=bright)
-    dim mid-tone     — 1-cell clearance buffer around walls (where A* won't go)
-    white            — wall / impassable geometry
-    lime circle      — last known bot pose
-    red ×            — hazard markers (fell off map)
+    plasma gradient  — confirmed floor (v-disparity inliers), by elevation
+    white            — other geometry (walls, props, ledges)
+    cyan line        — trajectory, green square = start, orange dot = end
+
+Colours (legacy map without floor_clouds.npy):
+    plasma gradient  — lowest observed point per cell, by elevation
+
+World frame: X east, Y up, Z north, spawn floor at y = 0.
 """
 import argparse
 import json
@@ -23,7 +26,7 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import Normalize
 from matplotlib import cm
 
-CELL      = 0.5
+CELL      = 0.05
 BG_COLOUR = np.array([0.10, 0.10, 0.12, 1.0])
 
 
@@ -33,7 +36,11 @@ def load_cloud(map_dir: Path):
     meta = json.loads(cov_path.read_text()) if cov_path.exists() else {}
     traj_path = map_dir / "trajectory.npy"
     traj = np.load(traj_path) if traj_path.exists() else None
-    return cloud, meta, traj
+    floor_path = map_dir / "floor_clouds.npy"
+    floor = np.load(floor_path) if floor_path.exists() else None
+    if floor is not None and len(floor) == 0:
+        floor = None
+    return cloud, meta, traj, floor
 
 
 PLAYER_H = 1.8   # minimum vertical clearance (metres) to be traversable
@@ -90,7 +97,7 @@ def build_grid(cloud: np.ndarray):
             clearance[(i, j)] = float(np.diff(window).max())
 
     # Density filter — drop isolated cells.
-    MIN_NEIGHBORS = 1
+    MIN_NEIGHBORS = 2
     all_cells = set(hmap.keys())
     keep = {k for k in hmap
             if sum(1 for di in (-1,0,1) for dj in (-1,0,1)
@@ -115,7 +122,21 @@ def build_grid(cloud: np.ndarray):
     return hmap, clearance
 
 
-def render(hmap, clearance, meta, traj, out_path, xlim=None, zlim=None):
+WALL_COLOUR = np.array([0.92, 0.92, 0.95, 1.0])
+
+
+def floor_cells_from_cloud(floor: np.ndarray) -> dict:
+    """(i, j) → median floor Y over the floor-fit inlier points."""
+    fi = np.floor(floor[:, 0] / CELL).astype(np.int32)
+    fj = np.floor(floor[:, 2] / CELL).astype(np.int32)
+    acc: dict = defaultdict(list)
+    for i, j, y in zip(fi, fj, floor[:, 1]):
+        acc[(int(i), int(j))].append(float(y))
+    return {k: float(np.median(v)) for k, v in acc.items()}
+
+
+def render(hmap, clearance, meta, traj, out_path, xlim=None, zlim=None,
+           floor=None, map_name="map"):
     def in_bounds(i, j):
         x, z = i * CELL, j * CELL
         if xlim and not (xlim[0] <= x <= xlim[1]): return False
@@ -123,17 +144,20 @@ def render(hmap, clearance, meta, traj, out_path, xlim=None, zlim=None):
         return True
 
     cells = {k: v for k, v in hmap.items() if in_bounds(*k)}
-    if not cells:
+    fcells = ({k: v for k, v in floor_cells_from_cloud(floor).items()
+               if in_bounds(*k)} if floor is not None else {})
+    if not cells and not fcells:
         print("No cells in the requested region.")
         return
 
-    min_i = min(k[0] for k in cells); max_i = max(k[0] for k in cells)
-    min_j = min(k[1] for k in cells); max_j = max(k[1] for k in cells)
+    all_keys = list(cells) + list(fcells)
+    min_i = min(k[0] for k in all_keys); max_i = max(k[0] for k in all_keys)
+    min_j = min(k[1] for k in all_keys); max_j = max(k[1] for k in all_keys)
     W = max_i - min_i + 1
     H = max_j - min_j + 1
     print(f"grid {W}×{H} cells  ({W*CELL:.0f}×{H*CELL:.0f} m)  {len(cells):,} filled")
 
-    ys = list(cells.values())
+    ys = list(fcells.values()) if fcells else list(cells.values())
     y_lo = float(np.percentile(ys, 2))
     y_hi = float(np.percentile(ys, 98))
     if y_hi - y_lo < 0.5: y_hi = y_lo + 1.0
@@ -145,9 +169,21 @@ def render(hmap, clearance, meta, traj, out_path, xlim=None, zlim=None):
     norm = Normalize(vmin=y_lo, vmax=y_hi)
 
     img = np.tile(BG_COLOUR, (H, W, 1))
-    for (i, j), fy in cells.items():
-        row, col = j - min_j, i - min_i
-        img[row, col] = np.array(cmap(norm(fy)))
+    if cells:
+        cell_keys = np.array(list(cells.keys()), dtype=np.int32)    # (N, 2)
+        cell_ys   = np.array(list(cells.values()), dtype=np.float32)
+        rows_idx  = cell_keys[:, 1] - min_j
+        cols_idx  = cell_keys[:, 0] - min_i
+        if fcells:
+            # Floor-fit map: geometry cells are walls/props (white) and the
+            # confirmed floor is painted over them by elevation.
+            img[rows_idx, cols_idx] = WALL_COLOUR
+        else:
+            img[rows_idx, cols_idx] = cmap(norm(cell_ys))
+    if fcells:
+        f_keys = np.array(list(fcells.keys()), dtype=np.int32)
+        f_ys   = np.array(list(fcells.values()), dtype=np.float32)
+        img[f_keys[:, 1] - min_j, f_keys[:, 0] - min_i] = cmap(norm(f_ys))
 
     aspect = W / H
     fig_h  = 14
@@ -235,11 +271,11 @@ def render(hmap, clearance, meta, traj, out_path, xlim=None, zlim=None):
     ax.tick_params(colors="white")
     for spine in ax.spines.values(): spine.set_edgecolor("#444")
 
-    n_vox  = meta.get("voxels", "?")
-    n_seen = meta.get("seen_cells", "?")
+    floor_txt = (f"{len(fcells):,} floor cells (white = walls/props)" if fcells
+                 else "no floor fit — colour = lowest point per cell")
     ax.set_title(
-        f"Kings Row  ·  {n_vox} voxels  ·  {len(cells):,} cells  ·  "
-        f"{n_seen} seen  ·  elev {y_lo:.1f}–{y_hi:.1f} m",
+        f"{map_name}  ·  {len(cells):,} geometry cells  ·  {floor_txt}  ·  "
+        f"elev {y_lo:.1f}–{y_hi:.1f} m",
         color="white", fontsize=10, pad=8)
 
     plt.tight_layout()
@@ -267,16 +303,21 @@ def main():
     map_dir  = Path(args.maps_dir) / args.map
     out_path = args.out or str(map_dir / "floorplan.png")
 
-    cloud, meta, traj = load_cloud(map_dir)
+    cloud, meta, traj, floor = load_cloud(map_dir)
     print(f"loaded {len(cloud):,} voxels from {map_dir}")
     if traj is not None:
         print(f"trajectory: {len(traj)} poses")
+    if floor is not None:
+        print(f"floor fit: {len(floor):,} floor points")
+    else:
+        print("no floor_clouds.npy — run fit_floor.py (new captures only)")
     hmap, clearance = build_grid(cloud)
     print(f"cells after density filter: {len(hmap):,}")
     n_open    = sum(1 for v in clearance.values() if v >= PLAYER_H)
     n_blocked = sum(1 for v in clearance.values() if v != float('inf') and v < PLAYER_H)
     print(f"  traversable: {n_open:,}  blocked: {n_blocked:,}")
-    render(hmap, clearance, meta, traj, out_path, xlim=args.xlim, zlim=args.zlim)
+    render(hmap, clearance, meta, traj, out_path, xlim=args.xlim, zlim=args.zlim,
+           floor=floor, map_name=args.map)
 
 
 if __name__ == "__main__":

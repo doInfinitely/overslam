@@ -25,6 +25,33 @@ extend a saved base map.
 
 Windows-only at runtime (mss + pydirectinput). On Linux it imports for
 syntax/analysis; heavy bits are guarded.
+
+Passive capture (you drive, the bot records) — see _run_passive_loop:
+  1. start the input logger from WSL:   ./log-input.sh -o /mnt/d/caps/input.jsonl
+  2. in OW2 stand in spawn (Mei), then from the project dir on Windows:
+       cartographer.bat --map <name> --passive --input-log D:\\caps\\input.jsonl --save-frames --save-stream 6
+  3. place an Ice Wall (E) in front of you: that is the start signal.  The
+     bot fits the DA scale to the wall, walks at it, strafes, spins 360
+     for mouse sensitivity, then goes silent.  Walk the map with W/A/D
+     and look around freely: yaw and pitch come from the mouse log and
+     every flow pair is de-rotated.  Start roughly level, or pass
+     --pitch0 DEG; the floor line locks the exact starting pitch.
+     While standing still, an idle line shows "derot A→B px": B must be
+     far below A, otherwise the mouse sign convention is inverted.
+  4. Ctrl-C saves maps/<name>/{cloud,burst_*,floor_*,solid_*,trajectory}.npy
+     and burst_floor.json; then  python refine_map.py / fit_floor.py /
+     render_map.py / render_ground.py --map <name>, and for the plane world
+     fix_poses.py (path from the key log), fit_walk.py, plane_model.py,
+     fly_planes.py.  Positions are dead-reckoned from the key log over all
+     time (W/S/A/D x calibrated speeds along the mouse yaw), not only inside
+     burst windows.  --save-stream keeps frames between bursts.  solid_* holds the
+     textured samples of things standing above the floor (walls, props)
+     that render_ground.py turns into the solid-object layer; with
+     --save-frames, fit_solids.py can rebuild them offline.
+  Map files are Y-up with the spawn floor at y = 0 (camera at 1.6 m);
+  depth maps are z-depth; DepthAnything output is inverse depth and is
+  converted through carto_geom.da_to_metric, per-frame calibrated from
+  the floor line (v-disparity) when one is visible.
 """
 from __future__ import annotations
 
@@ -444,9 +471,11 @@ class DepthThread(threading.Thread):
     def run(self):
         while not self._stop.is_set():
             # Drain scan frames first (priority); fall back to regular frame.
+            from_scan = True
             try:
                 item = self._scan_inbox.get_nowait()
             except _queue.Empty:
+                from_scan = False
                 try:
                     item = self._inbox.get(timeout=0.1)
                 except _queue.Empty:
@@ -458,17 +487,20 @@ class DepthThread(threading.Thread):
             d = self._src.relative(frame)
             if d is None:
                 continue
-            if tag is None:
+            if from_scan:
+                self._scan_outbox.put((d, tag))
+            else:
                 try: self._outbox.get_nowait()
                 except _queue.Empty: pass
-                self._outbox.put(d)
-            else:
-                self._scan_outbox.put((d, tag))
+                # Tagged regular requests come back as (depth, tag) so the
+                # caller can unproject with the pose the frame was taken at.
+                self._outbox.put(d if tag is None else (d, tag))
 
-    def request(self, frame: np.ndarray):
-        """Add frame for inference if queue has space."""
+    def request(self, frame: np.ndarray, tag=None):
+        """Add frame for inference if queue has space.  With a tag the
+        result from poll() is (depth, tag) instead of a bare depth map."""
         try:
-            self._inbox.put_nowait(frame)
+            self._inbox.put_nowait(frame if tag is None else (frame, tag))
         except _queue.Full:
             pass
 
@@ -494,7 +526,11 @@ class DepthThread(threading.Thread):
 # ---------------------------------------------------------------------
 # Flow-based metric depth triangulation.
 # Two frames separated by a known forward translation → depth via
-# d = focal * baseline / radial_disparity (inverse disparity).
+#   Z = r_px * baseline / radial_flow
+# where r_px is the pixel's distance from the image centre: for pure
+# forward motion a point at depth Z moves radially by r_px * T / Z.
+# (focal * baseline / flow is the LATERAL-motion formula — see the strafe
+# depth in the passive loop — and must not be used here.)
 # Reliable range: ~0.5–10m at Mei's 5.5m/s with a 0.5s burst baseline.
 # Returns NaN where flow is too small (far walls → use DA instead).
 # ---------------------------------------------------------------------
@@ -540,7 +576,7 @@ def flow_depth_map(frame_a: np.ndarray, frame_b: np.ndarray,
 
     with np.errstate(divide='ignore', invalid='ignore'):
         depth_t = np.where(radial >= min_disp,
-                           focal_t * baseline_m / radial,
+                           rg * baseline_m / radial,
                            np.nan).astype(np.float32)
 
     return (cv2.resize(depth_t, (out_w, out_h),
@@ -643,7 +679,7 @@ def accumulate_flow_depth_map(frames: list, full_baseline_m: float,
 
     with np.errstate(divide='ignore', invalid='ignore'):
         depth_t = np.where(radial >= min_disp,
-                           focal_t * full_baseline_m / radial,
+                           rg * full_baseline_m / radial,
                            np.nan).astype(np.float32)
 
     return (cv2.resize(depth_t, (out_w, out_h),
@@ -653,7 +689,7 @@ def accumulate_flow_depth_map(frames: list, full_baseline_m: float,
 
 def fast_depth_map(frames: list, full_baseline_m: float,
                    focal_px: float, out_h: int, out_w: int,
-                   thumb_w: int = 160, thumb_h: int = 90,
+                   thumb_w: int = 320, thumb_h: int = 180,
                    min_disp: float = 0.5):
     """Real-time Farneback depth for the navigation loop.
 
@@ -665,8 +701,8 @@ def fast_depth_map(frames: list, full_baseline_m: float,
     if len(frames) < 2:
         return np.full((out_h, out_w), np.nan, dtype=np.float32)
 
-    scale_x = thumb_w / frames[0].shape[1]
-    focal_t = focal_px * scale_x
+    # focal_px is kept in the signature for callers; forward-motion depth
+    # depends on the pixel radius, not the focal length (see flow_depth_map).
 
     grays = [cv2.cvtColor(cv2.resize(f, (thumb_w, thumb_h),
                                      interpolation=cv2.INTER_AREA),
@@ -691,7 +727,7 @@ def fast_depth_map(frames: list, full_baseline_m: float,
     radial = accum_x * xg / rg + accum_y * yg / rg
     with np.errstate(divide='ignore', invalid='ignore'):
         depth_t = np.where(radial >= min_disp,
-                           focal_t * full_baseline_m / radial,
+                           rg * full_baseline_m / radial,
                            np.nan).astype(np.float32)
 
     return cv2.resize(depth_t, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
@@ -957,7 +993,7 @@ class GeometryMapper:
             depth_m = depth_override
         else:
             da = self.depth.relative(frame)
-            depth_m = da * self.scale if da is not None else None
+            depth_m = G.da_to_metric(da, self.scale) if da is not None else None
 
         added = 0
         n_newfeat = 0
@@ -1121,9 +1157,16 @@ def _calibrate_flow_velocity(io, depth_src, K, da_post, da_scale, frame_a):
         return 1.0
     print(f"  wall dist start: {d_a:.2f}m")
 
-    # Walk straight at the wall for 0.6s.
+    # Walk straight at the wall, collecting frames every ~33ms (matches passive
+    # accumulation).  Per-frame Farneback avoids the large-displacement saturation
+    # that a single frame_a→frame_b flow would suffer.
+    CAL_WALK_T = 0.4
+    walk_frames = [frame_a]
     io.hold("w", True)
-    time.sleep(0.6)
+    t_walk_start = time.time()
+    while time.time() - t_walk_start < CAL_WALK_T:
+        walk_frames.append(io.grab())
+        time.sleep(0.033)
     io.hold("w", False)
     time.sleep(0.1)
 
@@ -1143,35 +1186,42 @@ def _calibrate_flow_velocity(io, depth_src, K, da_post, da_scale, frame_a):
         return _cv2.cvtColor(
             _cv2.resize(f, (thumb_w, thumb_h), interpolation=_cv2.INTER_AREA),
             _cv2.COLOR_BGR2GRAY)
-    fl = _cv2.calcOpticalFlowFarneback(
-        _gray(frame_a), _gray(frame_b), None,
-        pyr_scale=0.5, levels=3, winsize=15,
-        iterations=3, poly_n=5, poly_sigma=1.2, flags=0)
+
+    # Accumulate per-frame radial flow (same as passive mode).
     cx, cy = thumb_w / 2.0, thumb_h / 2.0
     xg = (np.arange(thumb_w, dtype=np.float32) - cx)[None, :]
     yg = (np.arange(thumb_h, dtype=np.float32) - cy)[:, None]
     rg = np.sqrt(xg**2 + yg**2) + 1e-3
-    mean_rad = float(np.clip(fl[..., 0]*xg/rg + fl[..., 1]*yg/rg, 0, None).mean())
+    accum_rad = np.zeros((thumb_h, thumb_w), dtype=np.float32)
+    grays_walk = [_gray(f) for f in walk_frames]
+    for i in range(len(grays_walk) - 1):
+        fl = _cv2.calcOpticalFlowFarneback(
+            grays_walk[i], grays_walk[i + 1], None,
+            pyr_scale=0.5, levels=3, winsize=15,
+            iterations=3, poly_n=5, poly_sigma=1.2, flags=0)
+        accum_rad += fl[..., 0] * xg / rg + fl[..., 1] * yg / rg
+    mean_rad = float(np.clip(accum_rad, 0, None).mean())
 
     if mean_rad < 0.3:
         print(f"  flow vel cal skipped (mean_rad={mean_rad:.2f}px too small) — using 1.0")
         return 1.0, 5.5, 5.5
 
-    # avg_depth from DA (scaled) — matches what da_depth_last is at runtime.
-    # flow_vel_cal absorbs any da_scale error.
+    # avg_depth from DA (scaled) at 60th percentile — matches passive mode.
+    # flow_vel_cal absorbs da_scale error; with per-frame accumulation the
+    # Farneback efficiency is ~1.0, so flow_vel_cal ≈ pure da_scale correction.
     if da_post is not None:
         da_b_raw = depth_src.relative(frame_b)
         if da_b_raw is not None:
-            avg_depth = float(np.nanpercentile(
-                np.stack([da_post, da_b_raw]).ravel() * da_scale, 75))
+            avg_depth = float(np.nanpercentile(G.da_to_metric(
+                np.stack([da_post, da_b_raw]).ravel(), da_scale), 40))
         else:
-            avg_depth = float(np.nanpercentile(da_post * da_scale, 75))
+            avg_depth = float(np.nanpercentile(
+                G.da_to_metric(da_post, da_scale), 40))
     else:
-        # Fall back: use wall distances as proxy for scene depth.
         avg_depth = (d_a + d_b) / 2.0
 
     flow_vel_cal = float(mean_rad * avg_depth / THUMB_MEAN_R / true_disp)
-    move_speed_m  = true_disp / 0.6   # actual m/s from calibration walk
+    move_speed_m  = true_disp / CAL_WALK_T   # actual m/s from calibration walk
     print(f"  flow vel: Δd={true_disp:.3f}m  rad={mean_rad:.2f}px  "
           f"avg_depth={avg_depth:.2f}m  flow_vel_cal={flow_vel_cal:.4f}  "
           f"move_speed={move_speed_m:.2f}m/s")
@@ -1179,17 +1229,36 @@ def _calibrate_flow_velocity(io, depth_src, K, da_post, da_scale, frame_a):
     # Strafe calibration — wall still visible at d_b.
     # Strafe right for 0.5s collecting frames, then restore.
     focal_thumb = float(K[0, 0]) * thumb_w / io.W
+    # Diagonal phase (W+D, 0.2s): short enough that the wall stays visible
+    # and centred.  Grab the end frame immediately for diag_k measurement.
+    DIAG_T  = 0.20
+    PURE_DT = 0.30
     strafe_frames = [frame_b]
-    strafe_t0 = time.time()
+    io.hold("w", True); io.hold("d", True)
+    t_diag = time.time()
+    while time.time() - t_diag < DIAG_T:
+        strafe_frames.append(io.grab())
+        time.sleep(0.033)
+    io.hold("d", False); io.hold("w", False)
+    time.sleep(0.05)
+    frame_diag_end = io.grab()          # wall still visible and close to centre
+    d_diag_end = _mei_wall_metric_dist(frame_diag_end)
+
+    # Pure-D phase (0.3s): more frames for a robust strafe_speed estimate.
     io.hold("d", True)
-    while time.time() - strafe_t0 < 0.5:
+    t_pure = time.time()
+    while time.time() - t_pure < PURE_DT:
         strafe_frames.append(io.grab())
         time.sleep(0.033)
     io.hold("d", False)
-    strafe_actual = time.time() - strafe_t0
+    strafe_actual = DIAG_T + PURE_DT
+
+    # Restore: undo pure-D first, then undo the diagonal W+D.
     io.hold("a", True)
-    time.sleep(strafe_actual)
-    io.hold("a", False)
+    time.sleep(PURE_DT)
+    io.hold("s", True)
+    time.sleep(DIAG_T)
+    io.hold("a", False); io.hold("s", False)
 
     total_horiz_px = 0.0
     for i in range(len(strafe_frames) - 1):
@@ -1200,13 +1269,23 @@ def _calibrate_flow_velocity(io, depth_src, K, da_post, da_scale, frame_a):
         total_horiz_px += float(np.abs(fl_s[..., 0]).mean())
 
     if total_horiz_px > 0.3:
-        # total_horiz_px = focal_thumb × V_strafe × strafe_actual / d_b
         strafe_speed = total_horiz_px * d_b / (focal_thumb * strafe_actual)
     else:
         strafe_speed = move_speed_m
+
+    # Diagonal forward ratio: how much forward progress per second at W+D
+    # vs pure W. k = 1/√2 ≈ 0.707 for perfect normalization; may differ.
+    diag_k = 1.0 / math.sqrt(2)   # fallback
+    if d_diag_end is not None:
+        diag_fwd = d_b - d_diag_end   # positive = moved toward wall
+        if diag_fwd > 0.02 and move_speed_m > 0:
+            diag_k = float(diag_fwd / (move_speed_m * strafe_actual))
+            diag_k = float(np.clip(diag_k, 0.4, 1.0))
+
     print(f"  strafe: horiz={total_horiz_px:.1f}px  D={d_b:.2f}m  "
-          f"focal_t={focal_thumb:.1f}  strafe_speed={strafe_speed:.2f}m/s")
-    return flow_vel_cal, move_speed_m, strafe_speed
+          f"focal_t={focal_thumb:.1f}  strafe_speed={strafe_speed:.2f}m/s"
+          f"  diag_k={diag_k:.3f}")
+    return flow_vel_cal, move_speed_m, strafe_speed, diag_k
 
 
 def wait_for_mei_wall(io: "ScreenIO", depth_src: "DepthSource", K,
@@ -1278,13 +1357,13 @@ def wait_for_mei_wall(io: "ScreenIO", depth_src: "DepthSource", K,
                 # Use DA depth change as ground truth to fit flow→velocity.
                 result = _calibrate_flow_velocity(
                     io, depth_src, K, da, da_scale, post)
-                flow_vel_cal, move_speed, strafe_speed = result
+                flow_vel_cal, move_speed, strafe_speed, diag_k = result
 
                 print("  ready to calibrate and explore")
-                return post, da_scale, flow_vel_cal, move_speed, strafe_speed
+                return post, da_scale, flow_vel_cal, move_speed, strafe_speed, diag_k
 
     print("  timed out -- starting without wall anchor")
-    return io.grab(), 1.0, 1.0, 5.5, 5.5
+    return io.grab(), 1.0, 1.0, 5.5, 5.5, round(1.0/math.sqrt(2), 4)
 
 
 # ---------------------------------------------------------------------
@@ -1304,7 +1383,8 @@ THUMB_MEAN_R = 97.925   # px — precomputed for thumb_w=320 thumb_h=180
 def auto_calibrate(io: "ScreenIO", depth_src: "DepthSource", K,
                    calib_path: Path, da_scale: float = 1.0,
                    flow_vel_cal: float = 1.0, move_speed: float = 5.5,
-                   strafe_speed: float = 5.5):
+                   strafe_speed: float = 5.5,
+                   diag_k: float = 0.7071):
     """Spin right a full 360° to measure mouse_rad_per_px.
 
     flow_vel_cal should be pre-measured by _calibrate_flow_velocity (called
@@ -1320,11 +1400,14 @@ def auto_calibrate(io: "ScreenIO", depth_src: "DepthSource", K,
             cfg["move_speed"] = 5.5
         if "strafe_speed" not in cfg:
             cfg["strafe_speed"] = cfg["move_speed"]
+        if "diag_k" not in cfg:
+            cfg["diag_k"] = round(1.0 / math.sqrt(2), 4)
         print(f"calibration loaded: mouse_rad/px={cfg['mouse_rad_per_px']:.5f} "
               f"da_scale={cfg['da_scale']:.3f}  "
               f"flow_vel_cal={cfg['flow_vel_cal']:.3f}  "
               f"move_speed={cfg['move_speed']:.2f}m/s  "
-              f"strafe_speed={cfg['strafe_speed']:.2f}m/s")
+              f"strafe_speed={cfg['strafe_speed']:.2f}m/s  "
+              f"diag_k={cfg['diag_k']:.3f}")
         return cfg
 
     import cv2
@@ -1373,7 +1456,9 @@ def auto_calibrate(io: "ScreenIO", depth_src: "DepthSource", K,
 
     cfg = {"mouse_rad_per_px": mouse_rad, "pitch_rad_per_px": mouse_rad,
            "da_scale": da_scale, "flow_vel_cal": flow_vel_cal,
-           "move_speed": move_speed, "strafe_speed": strafe_speed}
+           "move_speed": move_speed, "strafe_speed": strafe_speed,
+           "diag_k": diag_k,
+           "da_inverse": True}   # da_scale is for depth = da_scale / raw
     calib_path.parent.mkdir(parents=True, exist_ok=True)
     calib_path.write_text(json.dumps(cfg, indent=2))
     print(f"  saved -> {calib_path}")
@@ -1613,7 +1698,8 @@ def _save_scan_heightmap(strips: list, map_dir: "Path",
 
 def do_wall_scan(io: "ScreenIO", capture: "CaptureThread",
                  da_thread: "DepthThread", base_pose: tuple,
-                 motion_cfg: dict, map_dir: "Path", spin_n: int
+                 motion_cfg: dict, map_dir: "Path", spin_n: int,
+                 exclude_forward: bool = False,
                  ) -> "tuple[int, float | None, np.ndarray]":
     """360° horizontal sweep triggered on wall contact.
 
@@ -1702,8 +1788,18 @@ def do_wall_scan(io: "ScreenIO", capture: "CaptureThread",
     _save_radar_png(flow_radar, map_dir, spin_n, math.degrees(base_yaw))
 
     # ── Best reorientation direction: lowest-flow arc ──────────────────
+    # After a wall contact (exclude_forward=True), bin 0 is the forward
+    # direction the bot just backed away from — exclude ±30° around it so
+    # radar never points her back at the obstacle she hit.
+    if exclude_forward:
+        excl_half = N_RADAR_BINS // 12          # 3 bins ≈ 30°
+        excluded  = {db % N_RADAR_BINS
+                     for db in range(-excl_half, excl_half + 1)}
+    else:
+        excluded = set()
+
     valid = [(b, flow_radar[b]) for b in range(N_RADAR_BINS)
-             if np.isfinite(flow_radar[b])]
+             if np.isfinite(flow_radar[b]) and b not in excluded]
     best_deg = None
     if valid and any(m < float("inf") for _, m in valid):
         best_b   = min(valid, key=lambda x: x[1])[0]
@@ -1715,31 +1811,53 @@ def do_wall_scan(io: "ScreenIO", capture: "CaptureThread",
     return len(tagged_frames), best_deg, flow_radar
 
 
+CAMERA_H = 1.6   # Mei eye height above floor (metres)
+
+
 def _unproject_depth_fwd(depth_map: np.ndarray, K: np.ndarray,
-                          yaw: float, max_d: float = 8.0) -> np.ndarray:
-    """Unproject a forward-facing full-res depth map to local-frame 3D points.
-    Camera at origin, pointing in direction yaw (world north = yaw=0).
+                          yaw: float, max_d: float = 8.0,
+                          camera_y: float = 0.0,
+                          step: int = 6, pitch: float = 0.0) -> np.ndarray:
+    """Unproject a full-res depth map to local-frame 3D points.
+    Camera at (0, CAMERA_H + camera_y, 0), yawed to `yaw` (world north =
+    0, right turn positive) and pitched by `pitch` (up positive).  World
+    frame is Y-UP with the spawn floor at y = 0; camera_y is how far the
+    eye has risen/dropped since spawn.  depth_map holds z-depth (distance
+    along the optical axis).
     """
     H, W = depth_map.shape
     fx = float(K[0, 0]); fy = float(K[1, 1])
     cx = float(K[0, 2]); cy = float(K[1, 2])
     R  = G.R_no_roll(yaw, 0.0)
-    row_step = max(1, H // 50)
-    col_step = max(1, W // 80)
-    CAMERA_H = 1.6   # Mei eye height above floor (metres)
-    pts = []
-    for row in range(0, H, row_step):
-        for col in range(0, W, col_step):
-            d = float(depth_map[row, col])
-            if not (np.isfinite(d) and 0.3 < d <= max_d):
-                continue
-            ray = np.array([(col - cx) / fx, (row - cy) / fy, 1.0])
-            ray /= np.linalg.norm(ray)
-            p = R @ (ray * d)
-            p[1] += CAMERA_H   # shift Y so floor ≈ 0
-            pts.append(p)
-    return (np.array(pts, dtype=np.float32)
-            if pts else np.empty((0, 3), dtype=np.float32))
+
+    rows = np.arange(0, H, step, dtype=np.float32)
+    cols = np.arange(0, W, step, dtype=np.float32)
+    rr, cc = np.meshgrid(rows, cols, indexing='ij')   # (Nr, Nc)
+
+    d = depth_map[rr.astype(np.int32), cc.astype(np.int32)]
+    valid = np.isfinite(d) & (d > 0.3) & (d <= max_d)
+    if not valid.any():
+        return np.empty((0, 3), dtype=np.float32)
+
+    d_v  = d[valid]
+    r_v  = rr[valid]
+    c_v  = cc[valid]
+
+    rx = (c_v - cx) / fx
+    ry = (r_v - cy) / fy
+    # Depth is z-depth (the flow formulas solve for Z, DA predicts z-depth),
+    # so a pixel maps to (rx*d, ry*d, d) — not to a unit ray scaled by d.
+    # Image rows grow downward while world Y grows upward → negate ry.
+    pts_cam = np.stack([rx * d_v, -ry * d_v, d_v], axis=-1)   # (N, 3)
+    if pitch:
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        y_c = pts_cam[:, 1] * cp + pts_cam[:, 2] * sp
+        z_c = -pts_cam[:, 1] * sp + pts_cam[:, 2] * cp
+        pts_cam[:, 1] = y_c
+        pts_cam[:, 2] = z_c
+    pts = pts_cam @ R.T                                       # yaw
+    pts[:, 1] += CAMERA_H + camera_y
+    return pts.astype(np.float32)
 
 
 def _project_scan_strips(scan_results: list, flow_radar: np.ndarray,
@@ -1756,7 +1874,7 @@ def _project_scan_strips(scan_results: list, flow_radar: np.ndarray,
     pts_list = []
     for scan_depth, pose_tag in scan_results:
         s_yaw, s_pitch, s_t, _ = pose_tag
-        scan_depth_m = scan_depth * da_scale_v
+        scan_depth_m = G.da_to_metric(scan_depth, da_scale_v)
 
         bin_rel  = int((s_yaw % (2 * math.pi)) / (2 * math.pi) * N_RADAR_BINS) % N_RADAR_BINS
         flow_mag = float(flow_radar[bin_rel]) if np.isfinite(flow_radar[bin_rel]) else 0.0
@@ -1864,6 +1982,849 @@ def _render_topdown(pts: np.ndarray, out_path, radius: float = 15.0,
 MOVE_KEYS = ("w", "a", "s", "d")
 
 
+class _InputLogReader:
+    """Tail-reads a live input-logger JSONL file.
+
+    Seeks to EOF on open so only events that arrive after construction
+    are returned.  drain() returns all new complete lines as parsed dicts.
+    """
+    def __init__(self, path: str):
+        self._f = open(path, "r", encoding="utf-8")
+        self._f.seek(0, 2)   # start from EOF — only new events
+
+    def drain(self) -> list:
+        events = []
+        while True:
+            line = self._f.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+        return events
+
+    def close(self):
+        self._f.close()
+
+
+class _DeadReckoner:
+    """Position from the key log alone, over ALL time: W/S forward/back at
+    move_speed, A/D sideways at strafe_speed (diagonals normalised to
+    move_speed), heading from the mouse at k_yaw.  Feed every event in time
+    order; advance(t) integrates up to t and returns (dx, dz) since the last
+    call.  Before this the loop counted W only inside burst windows and only
+    when radial flow confirmed it, which lost the walking between bursts
+    (the recorded path came out 3x too short on kingsrow2)."""
+
+    def __init__(self, move_speed, strafe_speed, k_yaw, yaw0=0.0):
+        self.vf, self.vs, self.k = float(move_speed), float(strafe_speed), float(k_yaw)
+        self.yaw = float(yaw0); self.t = None
+        self.down = {"W": False, "A": False, "S": False, "D": False}
+        self.acc = np.zeros(2)
+
+    def _step(self, to_ns):
+        if self.t is None:
+            self.t = to_ns; return
+        dt = (to_ns - self.t) * 1e-9
+        if dt > 0:
+            f = (1 if self.down["W"] else 0) - (1 if self.down["S"] else 0)
+            sd = (1 if self.down["D"] else 0) - (1 if self.down["A"] else 0)
+            if f or sd:
+                v = (f * self.vf * np.array([math.sin(self.yaw), math.cos(self.yaw)])
+                     + sd * self.vs * np.array([math.cos(self.yaw), -math.sin(self.yaw)]))
+                if f and sd:
+                    v *= self.vf / max(float(np.linalg.norm(v)), 1e-9)
+                self.acc += v * dt
+            self.t = to_ns
+
+    def key(self, t_ns, name, is_down):
+        if name in self.down:
+            self._step(t_ns); self.down[name] = bool(is_down)
+
+    def mouse(self, t_ns, dx):
+        self._step(t_ns); self.yaw = (self.yaw + dx * self.k) % (2 * math.pi)
+
+    def advance(self, to_ns):
+        self._step(to_ns)
+        out = self.acc.copy(); self.acc[:] = 0.0
+        return out
+
+
+class _StreamSaver(threading.Thread):
+    """Saves the screen continuously at a modest rate, independent of the
+    burst loop, so offline work has frames between bursts too.  Writes
+    maps/<map>/stream/sNNNNNN.jpg (width px wide) and stream.jsonl with the
+    wall-clock time of every frame (yaw/pitch at that time come from the
+    input log, see fix_poses.py)."""
+
+    def __init__(self, out_dir: Path, fps: float = 6.0, width: int = 1280, jpeg_q: int = 85):
+        super().__init__(daemon=True)
+        self.out_dir = Path(out_dir); self.fps = float(fps); self.width = int(width); self.jpeg_q = int(jpeg_q)
+        self._stop_evt = threading.Event(); self.n = 0
+
+    def run(self):
+        import cv2, mss
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        idx = open(self.out_dir / "stream.jsonl", "a")
+        factory = getattr(mss, "MSS", None) or mss.mss
+        with factory() as sct:
+            mon = sct.monitors[1]
+            period = 1.0 / max(self.fps, 0.1); nxt = time.time()
+            while not self._stop_evt.is_set():
+                now = time.time()
+                if now < nxt:
+                    time.sleep(min(0.01, nxt - now)); continue
+                nxt += period
+                t_a = time.time()
+                shot = sct.grab(mon)
+                t_ns = int((t_a + time.time()) * 0.5e9)      # the grab takes 10-60 ms: stamp its middle
+                img = cv2.cvtColor(np.asarray(shot), cv2.COLOR_BGRA2BGR)
+                h = int(round(img.shape[0] * self.width / img.shape[1]))
+                img = cv2.resize(img, (self.width, h), interpolation=cv2.INTER_AREA)
+                name = f"s{self.n:06d}.jpg"
+                cv2.imwrite(str(self.out_dir / name), img, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_q])
+                idx.write(json.dumps({"i": self.n, "t_wall_ns": t_ns, "file": name}) + "\n"); idx.flush()
+                self.n += 1
+        idx.close()
+
+    def stop(self, timeout: float = 10.0):
+        self._stop_evt.set(); self.join(timeout)
+
+
+class _FrameSaver(threading.Thread):
+    """Background writer for --save-frames: per GO burst, the raw frames
+    as JPEG plus the depth maps, so depth and floor can be recomputed
+    offline without another capture.
+        <map>/frames/burst_0007/f00.jpg ... fNN.jpg
+        <map>/frames/burst_0007/depth.npz   (depth, da_raw float16; pose x y z yaw pitch)
+    """
+    def __init__(self, out_dir: Path, jpeg_q: int = 85, maxsize: int = 6):
+        super().__init__(daemon=True)
+        self.out_dir = out_dir
+        self.q       = _queue.Queue(maxsize=maxsize)
+        self.jpeg_q  = jpeg_q
+        self.dropped = 0
+        self._stop_evt = threading.Event()
+        self.start()
+
+    def put(self, burst_idx, frames, depth, da_raw, pose=None, frame_meta=None):
+        """frame_meta: (grab times ns, yaw per frame, pitch per frame) so the
+        rotation inside the burst can be replayed offline."""
+        try:
+            self.q.put_nowait((burst_idx, list(frames), depth, da_raw, pose, frame_meta))
+        except _queue.Full:
+            self.dropped += 1
+
+    def run(self):
+        import cv2
+        while not (self._stop_evt.is_set() and self.q.empty()):
+            try:
+                burst_idx, frames, depth, da_raw, pose, frame_meta = self.q.get(timeout=0.2)
+            except _queue.Empty:
+                continue
+            d = self.out_dir / f"burst_{burst_idx:04d}"
+            d.mkdir(parents=True, exist_ok=True)
+            for i, f in enumerate(frames):
+                cv2.imwrite(str(d / f"f{i:02d}.jpg"), f,
+                            [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_q])
+            arrs = {"depth": depth.astype(np.float16)}
+            if da_raw is not None:
+                arrs["da_raw"] = da_raw.astype(np.float16)
+            if pose is not None:
+                arrs["pose"] = np.asarray(pose, dtype=np.float32)   # x y z yaw pitch
+            if frame_meta is not None:
+                t_ns, yaws, pitches = frame_meta
+                arrs["frame_t_ns"] = np.asarray(t_ns, dtype=np.int64)
+                arrs["frame_yaw"] = np.asarray(yaws, dtype=np.float64)
+                arrs["frame_pitch"] = np.asarray(pitches, dtype=np.float64)
+            np.savez_compressed(d / "depth.npz", **arrs)
+
+    def stop(self, timeout: float = 60.0):
+        self._stop_evt.set()
+        self.join(timeout=timeout)
+        if self.dropped:
+            print(f"frame saver: dropped {self.dropped} bursts (disk too slow)",
+                  flush=True)
+
+
+def _run_passive_loop(args, io, K, focal_px, motion_cfg,
+                      da_thread, capture, map_dir,
+                      yaw, pos, world_pts, trajectory, da_scale_v):
+    """Passive observation mode: no keys pressed, human drives.
+
+    Yaw   ← mouse dx events from input log × mouse_rad_per_px (calibrated).
+    Pitch ← mouse dy events × pitch_rad_per_px, clamped at ±89° like the
+            game.  The starting pitch is unknown: it is taken from --pitch0,
+            or locked from the floor line (v-disparity intercept) over the
+            first confident bursts.
+    Move  ← W-held time from input log × move_speed (calibrated), GATED by
+            radial flow confirming actual camera motion.  If W is held but
+            she's pressed against a wall, radial ≈ 0 and position does not
+            advance.
+    Flow  ← every Farneback pair is de-rotated with the per-frame yaw/pitch
+            (exact rotation homography), so looking around while walking
+            leaves translational flow only.  Bursts with > PAN_LIMIT of
+            rotation skip flow depth.
+    """
+    import cv2 as _cv2
+
+    mouse_rad_per_px = float(motion_cfg["mouse_rad_per_px"])
+    pitch_rad_per_px = float(motion_cfg.get("pitch_rad_per_px", mouse_rad_per_px))
+    move_speed       = float(motion_cfg.get("move_speed", 5.5))
+    strafe_speed     = float(motion_cfg.get("strafe_speed", move_speed))
+    # The Ice Wall bootstrap measures the speed in the wall's own units and
+    # has disagreed with itself by 1.7x between sessions; --move-speed pins
+    # it (OW2 run speed is 5.5 m/s for Mei, strafing included).
+    # Positions are dead-reckoned at the calibrated speeds unless --move-speed
+    # pins them (e.g. the value floor_speed.py measured from a previous walk).
+    reckon_speed = float(getattr(args, "move_speed", None) or move_speed)
+    reckon_strafe = float(getattr(args, "strafe_speed", None) or (strafe_speed if not getattr(args, "move_speed", None) else reckon_speed))
+    print(f"  dead reckoning at {reckon_speed:.2f} m/s forward / {reckon_strafe:.2f} m/s strafe", flush=True)
+    diag_k           = float(motion_cfg.get("diag_k", round(1.0 / math.sqrt(2), 4)))
+
+    BURST_DT  = float(getattr(args, "walk_burst", 0.5))
+    MIN_RADIAL  = 0.6   # px — radial flow threshold to confirm forward motion
+    MIN_FLOW_PX = 0.6   # px — minimum accumulated flow for a depth estimate
+    MIN_DISP    = 0.02  # m  — ignore sub-2 cm bursts
+    PAN_LIMIT   = math.radians(8.0)   # max rotation inside a burst for flow depth
+    DA_MATCH    = math.radians(4.0)   # DA map must face the burst this closely
+    PITCH_LIM   = math.radians(89.0)  # game's pitch clamp
+
+    THUMB_W, THUMB_H = 320, 180
+    scale_t = THUMB_W / io.W                     # full-res px → thumbnail px
+    K_t = K.astype(np.float64).copy(); K_t[:2] *= scale_t
+    focal_t = float(K_t[0, 0])
+    cx = float(K_t[0, 2]);  cy = float(K_t[1, 2])
+    xg = (np.arange(THUMB_W, dtype=np.float32) - cx)[None, :]
+
+    da_depth_last = None
+    da_tag        = None           # (yaw, pitch, pos, t_ns) of the DA frame
+    burst_count   = 0
+
+    # Pitch state (radians, up positive).
+    pitch0_arg   = getattr(args, "pitch0", None)
+    pitch        = math.radians(float(pitch0_arg)) if pitch0_arg is not None else 0.0
+    pitch_locked = pitch0_arg is not None
+    pitch_track  = bool(getattr(args, "pitch_track_floor", False))
+    pitch_votes: list = []
+    da_look      = bool(getattr(args, "da_look", False))
+
+    def _wrap(a):
+        return (a + math.pi) % (2 * math.pi) - math.pi
+
+    # Per-burst clouds for offline loop closure refinement.
+    burst_clouds_flat: list = []   # world-frame (N,3) arrays, one per GO burst
+    burst_poses_list:  list = []   # [x, y, z, yaw] per GO burst
+
+    # Floor fit (v-disparity) state — see carto_geom.fit_floor_*.
+    da_raw_last    = None          # last raw (inverse-depth) DA map
+    da_floor       = None          # per-frame DA (a, b) from the floor line
+    floor_scale_on = bool(getattr(args, "floor_scale", False))
+    floor_clouds: list = []        # world-frame floor inliers, one per GO burst
+    solid_clouds: list = []        # world-frame standing samples, one per GO burst
+    floor_stats:  list = []        # per GO burst fit numbers → burst_floor.json
+    frame_saver = (_FrameSaver(map_dir / "frames")
+                   if getattr(args, "save_frames", False) else None)
+    stream_saver = None
+    if float(getattr(args, "save_stream", 0.0) or 0.0) > 0:
+        stream_saver = _StreamSaver(map_dir / "stream", fps=float(args.save_stream))
+        stream_saver.start()
+        print(f"  stream: saving the screen at {float(args.save_stream):g} fps to {map_dir / 'stream'}", flush=True)
+    dr = None                      # dead reckoner from the key log (created at the first burst)
+
+    input_log_path = getattr(args, "input_log", None)
+    reader = _InputLogReader(input_log_path) if input_log_path else None
+    # Ending the capture from inside the game: the logger's low-level hook sees
+    # every key, so a tap on the stop key (F10) saves and exits without the
+    # terminal and taskbar ever appearing in the recorded frames.
+    stop_key = (getattr(args, "stop_key", None) or "F10").strip()
+    if reader:
+        print(f"passive: tap {stop_key} in the game to save and stop", flush=True)
+
+    if reader:
+        print("passive mode — human drives, input log active.  Ctrl-C to save.",
+              flush=True)
+    else:
+        print("passive mode — no input log; yaw from flow only.  Ctrl-C to save.",
+              flush=True)
+
+    def _gray(f):
+        s = _cv2.resize(f, (THUMB_W, THUMB_H), interpolation=_cv2.INTER_AREA)
+        return _cv2.cvtColor(s, _cv2.COLOR_BGR2GRAY)
+
+    def _save_all(final: bool):
+        """Write every map file from the per-burst arrays.  Called on exit
+        and as a periodic checkpoint so a crash or a second Ctrl-C never
+        loses the session.  Fast: no Python-list conversion."""
+        if not burst_clouds_flat:
+            return
+        t_s = time.time()
+        offsets = np.zeros(len(burst_clouds_flat) + 1, dtype=np.int64)
+        for k, c in enumerate(burst_clouds_flat):
+            offsets[k + 1] = offsets[k] + len(c)
+        all_flat = np.concatenate(burst_clouds_flat, axis=0)
+        np.save(map_dir / "burst_clouds.npy",  all_flat)
+        np.save(map_dir / "burst_offsets.npy", offsets)
+        np.save(map_dir / "burst_poses.npy",
+                np.array(burst_poses_list, dtype=np.float32))
+        np.save(map_dir / "cloud.npy", all_flat)   # refine_map.py rewrites this
+        if trajectory:
+            np.save(map_dir / "trajectory.npy",
+                    np.array(trajectory, dtype=np.float32))
+        n_ok = 0
+        if floor_clouds:
+            f_off = np.zeros(len(floor_clouds) + 1, dtype=np.int64)
+            for k, c in enumerate(floor_clouds):
+                f_off[k + 1] = f_off[k] + len(c)
+            f_flat = (np.concatenate(floor_clouds, axis=0) if f_off[-1]
+                      else np.empty((0, 3), np.float32))
+            np.save(map_dir / "floor_clouds.npy",  f_flat)
+            np.save(map_dir / "floor_offsets.npy", f_off)
+            (map_dir / "burst_floor.json").write_text(
+                json.dumps(floor_stats, indent=1))
+            n_ok = sum(1 for st in floor_stats if st.get("floor"))
+        if solid_clouds:
+            s_off = np.zeros(len(solid_clouds) + 1, dtype=np.int64)
+            for k, c in enumerate(solid_clouds):
+                s_off[k + 1] = s_off[k] + len(c)
+            s_flat = (np.concatenate(solid_clouds, axis=0) if s_off[-1]
+                      else np.empty((0, 3), np.float32))
+            np.save(map_dir / "solid_clouds.npy",  s_flat)
+            np.save(map_dir / "solid_offsets.npy", s_off)
+        print(f"  {'saved' if final else 'checkpoint'}: {len(burst_clouds_flat)} bursts, "
+              f"{len(all_flat):,} pts, floor ok {n_ok}/{len(floor_stats)} → {map_dir}  "
+              f"({time.time() - t_s:.1f}s)", flush=True)
+
+    CHECKPOINT_S = 90.0
+    t_last_save  = time.time()
+
+    # Key state tracked across burst boundaries.
+    w_is_down        = False
+    w_down_wall_ns   = 0
+    a_is_down        = False
+    a_down_wall_ns   = 0
+    d_is_down        = False
+    d_down_wall_ns   = 0
+    # Simultaneous-press start times (0 = not currently simultaneous).
+    wd_sim_start_ns  = 0   # W+D both down
+    wa_sim_start_ns  = 0   # W+A both down
+
+    try:
+        while True:
+            burst_start_ns = int(time.time() * 1e9)
+            t0 = time.time()
+            if reader and dr is None:
+                dr = _DeadReckoner(reckon_speed, reckon_strafe, mouse_rad_per_px, yaw0=yaw)
+
+            raw_frames: list = []
+            grays: list      = []
+            frame_t: list    = []   # wall-clock ns of each grab
+            mouse_ev: list   = []   # (t_wall_ns, dx, dy) this burst, in order
+            run_dx, run_dy   = 0, 0 # mouse deltas drained so far this burst
+            total_mouse_dx   = 0    # summed raw mouse pixel deltas this burst
+            w_held_ns        = 0    # nanoseconds W held this burst
+            a_held_ns        = 0    # nanoseconds A held this burst
+            d_held_ns        = 0    # nanoseconds D held this burst
+            wd_overlap_ns    = 0    # nanoseconds W+D simultaneously held this burst
+            wa_overlap_ns    = 0    # nanoseconds W+A simultaneously held this burst
+
+            while time.time() - t0 < BURST_DT:
+                f = io.grab()
+                t_grab_ns = int(time.time() * 1e9)
+                raw_frames.append(f)
+                grays.append(_gray(f))
+                frame_t.append(t_grab_ns)
+
+                if reader:
+                    for evt in reader.drain():
+                        etype = evt.get("type")
+                        if (etype == "key" and evt.get("name") == stop_key
+                                and evt.get("event") == "down" and not evt.get("repeat")):
+                            print(f"\n[{stop_key}] stop requested from the game", flush=True)
+                            raise KeyboardInterrupt
+                        if dr is not None:
+                            if etype == "mouse_move":
+                                dr.mouse(int(evt.get("t_wall_ns", t_grab_ns)), int(evt.get("dx", 0)))
+                            elif (etype == "key" and evt.get("name") in ("W", "A", "S", "D")
+                                  and not evt.get("repeat")):
+                                dr.key(int(evt.get("t_wall_ns", t_grab_ns)), evt["name"], evt["event"] == "down")
+                        if etype == "mouse_move":
+                            dx_e = int(evt.get("dx", 0)); dy_e = int(evt.get("dy", 0))
+                            total_mouse_dx += dx_e
+                            run_dx += dx_e; run_dy += dy_e
+                            mouse_ev.append((int(evt.get("t_wall_ns", t_grab_ns)),
+                                             dx_e, dy_e))
+                        elif etype == "key" and evt.get("name") in ("W", "A", "D"):
+                            kn = evt["name"]
+                            is_down = (w_is_down if kn=="W" else
+                                       a_is_down if kn=="A" else d_is_down)
+                            dn_ns   = (w_down_wall_ns if kn=="W" else
+                                       a_down_wall_ns if kn=="A" else d_down_wall_ns)
+                            if evt["event"] == "down" and not evt.get("repeat"):
+                                if not is_down:
+                                    t_ev = evt["t_wall_ns"]
+                                    if kn == "W":
+                                        w_is_down=True; w_down_wall_ns=t_ev
+                                        if d_is_down and wd_sim_start_ns==0: wd_sim_start_ns=t_ev
+                                        if a_is_down and wa_sim_start_ns==0: wa_sim_start_ns=t_ev
+                                    elif kn == "A":
+                                        a_is_down=True; a_down_wall_ns=t_ev
+                                        if w_is_down and wa_sim_start_ns==0: wa_sim_start_ns=t_ev
+                                    else:
+                                        d_is_down=True; d_down_wall_ns=t_ev
+                                        if w_is_down and wd_sim_start_ns==0: wd_sim_start_ns=t_ev
+                            elif evt["event"] == "up" and is_down:
+                                t_ev = evt["t_wall_ns"]
+                                held = t_ev - max(dn_ns, burst_start_ns)
+                                if kn == "W":
+                                    w_held_ns += max(0, held); w_is_down=False
+                                    if wd_sim_start_ns > 0:
+                                        wd_overlap_ns += max(0, t_ev - max(wd_sim_start_ns, burst_start_ns))
+                                        wd_sim_start_ns = 0
+                                    if wa_sim_start_ns > 0:
+                                        wa_overlap_ns += max(0, t_ev - max(wa_sim_start_ns, burst_start_ns))
+                                        wa_sim_start_ns = 0
+                                elif kn == "A":
+                                    a_held_ns += max(0, held); a_is_down=False
+                                    if wa_sim_start_ns > 0:
+                                        wa_overlap_ns += max(0, t_ev - max(wa_sim_start_ns, burst_start_ns))
+                                        wa_sim_start_ns = 0
+                                else:
+                                    d_held_ns += max(0, held); d_is_down=False
+                                    if wd_sim_start_ns > 0:
+                                        wd_overlap_ns += max(0, t_ev - max(wd_sim_start_ns, burst_start_ns))
+                                        wd_sim_start_ns = 0
+
+                # DA request tagged with this frame's pose (mouse deltas so
+                # far applied) so the result is unprojected where it looked.
+                yaw_f   = (yaw + run_dx * mouse_rad_per_px) % (2 * math.pi)
+                pitch_f = min(PITCH_LIM, max(-PITCH_LIM, pitch - run_dy * pitch_rad_per_px))
+                da_thread.request(f, tag=(yaw_f, pitch_f, pos.copy(), t_grab_ns))
+
+                time.sleep(1.0 / 30.0)
+
+            burst_end_ns = int(time.time() * 1e9)
+            if dr is not None:
+                # position from the key log over the whole interval since the last
+                # burst end, gaps included; the flow-gated in-burst displacement
+                # below stays the depth baseline only
+                dxz = dr.advance(burst_end_ns)
+                pos[0] += dxz[0]; pos[2] += dxz[1]
+
+            # Keys still held at burst end: count from max(key-down, burst-start).
+            if w_is_down:
+                w_held_ns += max(0, burst_end_ns - max(w_down_wall_ns, burst_start_ns))
+            if a_is_down:
+                a_held_ns += max(0, burst_end_ns - max(a_down_wall_ns, burst_start_ns))
+            if d_is_down:
+                d_held_ns += max(0, burst_end_ns - max(d_down_wall_ns, burst_start_ns))
+            # Finalize diagonal-overlap for this burst (sim_start persists to next burst).
+            if wd_sim_start_ns > 0 and w_is_down and d_is_down:
+                wd_overlap_ns += max(0, burst_end_ns - max(wd_sim_start_ns, burst_start_ns))
+            if wa_sim_start_ns > 0 and w_is_down and a_is_down:
+                wa_overlap_ns += max(0, burst_end_ns - max(wa_sim_start_ns, burst_start_ns))
+
+            # Diagonal normalization: W+D/W+A diagonal speed measured by calibration.
+            _diag_fwd_spd    = diag_k * move_speed   # fwd component during W+lateral
+            _diag_strafe_spd = diag_k * move_speed   # lateral component during W+lateral
+            _wd_s  = wd_overlap_ns / 1e9
+            _wa_s  = wa_overlap_ns / 1e9
+            strafe_dist = (
+                max(0.0, d_held_ns/1e9 - _wd_s) * strafe_speed + _wd_s * _diag_strafe_spd
+              - max(0.0, a_held_ns/1e9 - _wa_s) * strafe_speed - _wa_s * _diag_strafe_spd
+            )
+
+            da_result = da_thread.poll()
+            da_new = da_result is not None
+            if da_new:
+                if isinstance(da_result, tuple):
+                    da_result, da_tag = da_result
+                da_pitch = float(da_tag[1]) if da_tag is not None else pitch
+                # DA relative output is inverse depth up to an affine map
+                # (raw = a/z + b).  Fit the floor line (v-disparity) at the
+                # DA frame's pitch to recover a AND b; fall back to the
+                # global wall-height scale (b = 0) when no floor is found.
+                da_floor = G.fit_floor_disparity(da_result, K, CAMERA_H, step=8,
+                                                 pitch=da_pitch)
+                if da_floor is not None:
+                    da_depth_last = G.da_to_metric(da_result, da_floor["a"],
+                                                   da_floor["b"])
+                else:
+                    da_depth_last = G.da_to_metric(da_result, da_scale_v)
+                da_raw_last = da_result
+
+            burst_count += 1
+
+            if len(grays) < 2:
+                continue
+
+            # ── Orientation per frame from the mouse log ───────────────────
+            # Yaw from dx, pitch from dy (both × calibrated rad/px); pitch is
+            # clamped like the game.  Per-frame orientations let every
+            # Farneback pair be de-rotated so only translation remains.
+            n_fr = len(grays)
+            yaw_frames   = np.empty(n_fr, dtype=np.float64)
+            pitch_frames = np.empty(n_fr, dtype=np.float64)
+            if reader:
+                yaw_run, pitch_run, ev_i = float(yaw), float(pitch), 0
+                for i, t_f in enumerate(frame_t):
+                    while ev_i < len(mouse_ev) and mouse_ev[ev_i][0] <= t_f:
+                        _, dx_e, dy_e = mouse_ev[ev_i]
+                        yaw_run   += dx_e * mouse_rad_per_px
+                        pitch_run  = min(PITCH_LIM, max(-PITCH_LIM,
+                                         pitch_run - dy_e * pitch_rad_per_px))
+                        ev_i += 1
+                    yaw_frames[i] = yaw_run; pitch_frames[i] = pitch_run
+                for _, dx_e, dy_e in mouse_ev[ev_i:]:        # after the last grab
+                    yaw_run   += dx_e * mouse_rad_per_px
+                    pitch_run  = min(PITCH_LIM, max(-PITCH_LIM,
+                                     pitch_run - dy_e * pitch_rad_per_px))
+                yaw   = yaw_run % (2 * math.pi)
+                pitch = pitch_run
+                if dr is not None:
+                    dr.yaw = yaw
+            else:
+                # No input log: yaw from median horizontal flow, pitch fixed.
+                accum_omega = 0.0
+                yaw_frames[0] = yaw
+                for i in range(n_fr - 1):
+                    flow = _cv2.calcOpticalFlowFarneback(
+                        grays[i], grays[i + 1], None,
+                        pyr_scale=0.5, levels=3, winsize=15,
+                        iterations=3, poly_n=5, poly_sigma=1.2, flags=0)
+                    accum_omega += float(np.median(flow[..., 0])) / focal_t
+                    yaw_frames[i + 1] = yaw + accum_omega
+                pitch_frames[:] = pitch
+                yaw = (yaw + accum_omega) % (2 * math.pi)
+
+            # Burst orientation = mean over its frames; rotation inside the
+            # burst decides whether flow depth is trustworthy.
+            yaw_b   = float(np.angle(np.exp(1j * yaw_frames).mean())) % (2 * math.pi)
+            pitch_b = float(pitch_frames.mean())
+            rot_in_burst = max(float(np.abs(yaw_frames - yaw_frames[0]).max()),
+                               float(np.abs(pitch_frames - pitch_frames[0]).max()))
+            pan = rot_in_burst > PAN_LIMIT
+
+            # ── Translational flow: rotation cancelled per frame pair ─────
+            accum_x = np.zeros((THUMB_H, THUMB_W), dtype=np.float32)
+            accum_y = np.zeros((THUMB_H, THUMB_W), dtype=np.float32)
+            rot_px  = 0.0   # summed median rotation flow (diagnostic)
+            for i in range(n_fr - 1):
+                flow = _cv2.calcOpticalFlowFarneback(
+                    grays[i], grays[i + 1], None,
+                    pyr_scale=0.5, levels=3, winsize=15,
+                    iterations=3, poly_n=5, poly_sigma=1.2, flags=0)
+                if reader:
+                    R_img = G.rel_rotation_img(yaw_frames[i], pitch_frames[i],
+                                               yaw_frames[i + 1], pitch_frames[i + 1])
+                    du, dv = G.rotation_flow(K_t, R_img, THUMB_W, THUMB_H)
+                    flow[..., 0] -= du
+                    flow[..., 1] -= dv
+                    rot_px += float(np.median(np.hypot(du, dv)))
+                else:
+                    omega = float(np.median(flow[..., 0])) / focal_t
+                    flow[..., 0] -= omega * focal_t
+                accum_x += flow[..., 0]
+                accum_y += flow[..., 1]
+
+            # Focus of expansion for horizontal walking with a pitched
+            # camera: tan(pitch) below the image centre.
+            foe_y = cy + focal_t * math.tan(pitch_b)
+            yg_f  = (np.arange(THUMB_H, dtype=np.float32) - foe_y)[:, None]
+            rg_f  = np.sqrt(xg ** 2 + yg_f ** 2) + 1e-3
+            radial_map  = accum_x * xg / rg_f + accum_y * yg_f / rg_f
+            mean_radial = float(np.mean(radial_map))
+            # De-rotation check, meaningful when standing still: the residual
+            # translational flow should be far below the cancelled rotation.
+            # If it is ~2x the rotation, the mouse→yaw/pitch sign is inverted.
+            derot_tag = (f"  derot {rot_px:.1f}px→"
+                         f"{float(np.median(np.hypot(accum_x, accum_y))):.1f}px"
+                         if rot_px > 1.0 else "")
+
+            # ── Motion decision ───────────────────────────────────────────
+            MIN_STRAFE_DISP = 0.05   # m — minimum strafe to trigger a scan
+            strafe_moving   = abs(strafe_dist) >= MIN_STRAFE_DISP
+
+            # Yaw from mouse dx (accurate). Forward/strafe from dead-reckoning with
+            # calibrated speeds, diagonal-normalized. Radial flow gates motion only.
+
+            if reader:
+                w_held_s   = w_held_ns / 1e9
+                fwd_intent = w_held_s > 0.0
+                fwd_confirm = mean_radial >= MIN_RADIAL
+                fwd_moving  = fwd_intent and fwd_confirm
+                if fwd_moving:
+                    w_pure_s = max(0.0, w_held_s - _wd_s - _wa_s)
+                    displacement = w_pure_s * move_speed + (_wd_s + _wa_s) * _diag_fwd_spd
+                else:
+                    displacement = 0.0
+                # Strafe position from hold-time × speed (mean horiz flow is
+                # too noisy for lateral position — forward motion + depth
+                # variation swamp the lateral signal).
+                moving = fwd_moving or strafe_moving
+                fwd_lbl = ("GO" if fwd_moving else
+                           ("WALL" if fwd_intent else "idle"))
+                status = (f"W={w_held_s*1000:.0f}ms  "
+                          f"radial={mean_radial:.2f}px  {fwd_lbl}"
+                          + (f"  {'D' if strafe_dist>0 else 'A'}={abs(strafe_dist):.2f}m SCAN"
+                             if strafe_moving else ""))
+            else:
+                fwd_moving   = mean_radial >= MIN_RADIAL
+                burst_dur_s  = (burst_end_ns - burst_start_ns) / 1e9
+                displacement = burst_dur_s * move_speed if fwd_moving else 0.0
+                moving = fwd_moving or strafe_moving
+                status = f"radial={mean_radial:.2f}px"
+
+            displacement = float(np.clip(displacement, 0.0, 2.0))
+
+            # ── Vertical (Y) tracking from median translational flow_y ────
+            # Forward motion's vertical perspective term is antisymmetric
+            # about the FOE row and cancels in the median, except the part
+            # due to walking horizontally while pitched: the walk direction
+            # sits tan(pitch) off the optical axis and adds −f·D·sin(p)/Z of
+            # uniform vertical flow.  Remove it; the residual is camera
+            # vertical translation (drops, steps, ramps).  Skipped on pans.
+            delta_y = 0.0
+            if da_depth_last is not None and not pan:
+                depth_for_vy = float(np.nanpercentile(da_depth_last, 50))
+                if np.isfinite(depth_for_vy) and depth_for_vy > 0.3:
+                    median_vy_t = float(np.median(accum_y))
+                    walk_term   = displacement * math.sin(pitch_b)
+                    # content moving down (flow_y > 0) ⇔ camera moving up
+                    delta_y = (median_vy_t * depth_for_vy / focal_t + walk_term) \
+                              * math.cos(pitch_b)
+                    delta_y = float(np.clip(delta_y, -3.0, 3.0))
+                    pos[1] += delta_y
+
+            if not moving or (displacement < MIN_DISP and not strafe_moving):
+                if (da_look and da_new and da_floor is not None
+                        and da_tag is not None and da_depth_last is not None):
+                    # Standing still, looking around: add DA-only geometry
+                    # (floor-calibrated → metric) at the DA frame's own pose.
+                    yaw_d, pitch_d, pos_d, _ = da_tag
+                    pts_d = _unproject_depth_fwd(da_depth_last, K, yaw_d, max_d=6.0,
+                                                 camera_y=float(pos_d[1]),
+                                                 step=8, pitch=pitch_d)
+                    if len(pts_d):
+                        pts_d[:, 0] += pos_d[0]; pts_d[:, 2] += pos_d[2]
+                        burst_clouds_flat.append(pts_d)
+                        burst_poses_list.append([float(pos_d[0]), float(pos_d[1]),
+                                                 float(pos_d[2]), float(yaw_d),
+                                                 float(pitch_d)])
+                        r_in = da_floor["rows"][da_floor["inlier"]]
+                        c_in = da_floor["cols"][da_floor["inlier"]]
+                        fd = np.full_like(da_depth_last, np.nan)
+                        fd[r_in, c_in] = da_depth_last[r_in, c_in]
+                        fw = _unproject_depth_fwd(fd, K, yaw_d, max_d=6.0,
+                                                  camera_y=float(pos_d[1]),
+                                                  step=8, pitch=pitch_d)
+                        fw[:, 0] += pos_d[0]; fw[:, 2] += pos_d[2]
+                        floor_clouds.append(fw)
+                        solid_clouds.append(np.empty((0, 3), np.float32))
+                        floor_stats.append({
+                            "burst": len(burst_poses_list) - 1, "source": "da",
+                            "n": int(len(pts_d)), "pitch": float(pitch_d),
+                            "floor": None,
+                            "da_floor": {"a": da_floor["a"], "b": da_floor["b"],
+                                         "frac": da_floor["frac"]}})
+                        print(f"  passive {burst_count}: look  {len(pts_d)} DA pts  "
+                              f"da{da_floor['frac']*100:.0f}%  "
+                              f"yaw={math.degrees(yaw_d):.0f}° "
+                              f"pitch={math.degrees(pitch_d):+.0f}°", flush=True)
+                        continue
+                print(f"  passive {burst_count}: idle  {status}{derot_tag}  "
+                      f"yaw={math.degrees(yaw):.0f}° pitch={math.degrees(pitch):+.0f}°",
+                      flush=True)
+                continue
+
+            # ── Depth + cloud accumulation ─────────────────────────────────
+            depth_strafe = None
+            depth_fwd    = None
+            if not pan:
+                # Strafe depth: lateral translation along the camera x axis
+                # (horizontal — no roll) → d = f·|S| / |flow_x|.
+                if strafe_moving:
+                    with np.errstate(divide='ignore', invalid='ignore'):
+                        d_t = np.where(
+                            np.abs(accum_x) > MIN_FLOW_PX,
+                            -focal_t * strafe_dist / accum_x,
+                            np.nan).astype(np.float32)
+                    d_t = np.where((d_t > 0.3) & (d_t < 8.0), d_t, np.nan)
+                    depth_strafe = _cv2.resize(d_t, (io.W, io.H),
+                                               interpolation=_cv2.INTER_NEAREST)
+                # Forward depth: radial expansion about the FOE (tan(pitch)
+                # below centre), baseline along the optical axis D·cos(pitch).
+                if fwd_moving and displacement >= MIN_DISP:
+                    d_t = G.radial_depth(accum_x, accum_y,
+                                         displacement * math.cos(pitch_b),
+                                         (cx, foe_y), min_disp=MIN_FLOW_PX)
+                    depth_fwd = _cv2.resize(d_t, (io.W, io.H),
+                                            interpolation=_cv2.INTER_NEAREST)
+
+            # DA fill only when the DA frame looked where this burst looks.
+            da_rs = None
+            if da_depth_last is not None and da_tag is not None:
+                if (abs(_wrap(float(da_tag[0]) - yaw_b)) < DA_MATCH
+                        and abs(float(da_tag[1]) - pitch_b) < DA_MATCH):
+                    da_rs = da_depth_last
+            elif da_depth_last is not None:
+                da_rs = da_depth_last
+
+            # Priority: strafe > forward > DA; fill gaps with DA.
+            depth_primary = (depth_strafe if depth_strafe is not None
+                             else depth_fwd)
+            if depth_primary is None and da_rs is not None and not pan:
+                depth_primary = da_rs
+            if depth_primary is None:
+                print(f"  passive {burst_count}: "
+                      f"{'pan' if pan else 'no depth source'}  "
+                      f"rot={math.degrees(rot_in_burst):.0f}°  "
+                      f"yaw={math.degrees(yaw):.0f}° pitch={math.degrees(pitch):+.0f}°",
+                      flush=True)
+                continue
+            if da_rs is not None:
+                depth_combined = np.where(np.isfinite(depth_primary),
+                                          depth_primary, da_rs)
+            else:
+                depth_combined = depth_primary
+
+            # ── Floor fit (v-disparity) on the metric depth ───────────────
+            # Floor pixels satisfy  z * tan(angle below horizon) = CAMERA_H.
+            # Gives the floor cells for the map and the effective camera
+            # height c; CAMERA_H / c is this burst's depth-scale error
+            # (applied only with --floor-scale).
+            UNPROJ_STEP = 6
+            ffit = G.fit_floor_metric(depth_combined, K, CAMERA_H,
+                                      step=UNPROJ_STEP, pitch=pitch_b)
+            floor_tag = "floor --"
+            if ffit is not None:
+                floor_tag = f"floor {ffit['frac']*100:.0f}% h={ffit['c']:.2f}"
+                if floor_scale_on:
+                    depth_combined = depth_combined * ffit["scale"]
+                    floor_tag += f" x{ffit['scale']:.2f}"
+                # The floor line's intercept measures the true pitch when the
+                # floor spans enough rows.  It sets the unknown starting pitch
+                # (median of the first confident bursts) and is then frozen,
+                # because a ramp would otherwise read as a pitch error; with
+                # --pitch-track-floor it keeps nudging the pitch instead.
+                p_est = ffit.get("pitch_est")
+                if p_est is not None and ffit["frac"] >= 0.4 and ffit["n"] >= 500:
+                    floor_tag += f" p{math.degrees(p_est):+.0f}°"
+                    p_err = p_est - pitch_b
+                    if not pitch_locked:
+                        pitch_votes.append(p_err)
+                        if len(pitch_votes) >= 5:
+                            v = np.array(pitch_votes[-5:])
+                            spread = float(np.percentile(v, 75) - np.percentile(v, 25))
+                            if spread < math.radians(2.0):
+                                corr = float(np.median(v))
+                                pitch += corr; pitch_b += corr; pitch_locked = True
+                                print(f"  pitch offset locked from floor: "
+                                      f"{math.degrees(corr):+.1f}°", flush=True)
+                            elif len(pitch_votes) >= 15:
+                                pitch_locked = True
+                                print(f"  pitch votes inconsistent (spread "
+                                      f"{math.degrees(spread):.1f}°); keeping "
+                                      f"pitch0={math.degrees(pitch):+.1f}°", flush=True)
+                    elif pitch_track:
+                        pitch += 0.3 * p_err; pitch_b += 0.3 * p_err
+            if da_floor is not None:
+                floor_tag += f" da{da_floor['frac']*100:.0f}%"
+
+            pts_local = _unproject_depth_fwd(depth_combined, K, yaw_b,
+                                             max_d=6.0, camera_y=float(pos[1]),
+                                             step=UNPROJ_STEP, pitch=pitch_b)
+            if len(pts_local):
+                wp = pts_local.copy()
+                wp[:, 0] += pos[0]; wp[:, 2] += pos[2]
+                # Y already encoded in pts_local via camera_y; pos[1] handled there
+                burst_clouds_flat.append(wp)
+                burst_poses_list.append([float(pos[0]), float(pos[1]),
+                                         float(pos[2]), float(yaw_b),
+                                         float(pitch_b)])
+
+                # Floor inliers → separate cloud, same step grid as above.
+                fw = np.empty((0, 3), np.float32)
+                if ffit is not None:
+                    r_in = ffit["rows"][ffit["inlier"]]
+                    c_in = ffit["cols"][ffit["inlier"]]
+                    floor_depth = np.full_like(depth_combined, np.nan)
+                    floor_depth[r_in, c_in] = depth_combined[r_in, c_in]
+                    fw = _unproject_depth_fwd(floor_depth, K, yaw_b, max_d=6.0,
+                                              camera_y=float(pos[1]),
+                                              step=UNPROJ_STEP, pitch=pitch_b)
+                    fw[:, 0] += pos[0]; fw[:, 2] += pos[2]
+                floor_clouds.append(fw)
+                # Standing things (walls, props, the hover bus): textured
+                # samples above the floor band, kept only when this burst's
+                # depth passed the floor test so its scale can be trusted.
+                sw = np.empty((0, 3), np.float32)
+                if ffit is not None and grays:
+                    su, sv, sd = G.standing_samples(depth_combined, grays[-1], K,
+                                                    pitch_b, CAMERA_H,
+                                                    step=UNPROJ_STEP)
+                    if len(su):
+                        sw = G.unproject_uvd(su, sv, sd, K, yaw_b, pitch_b,
+                                             (pos[0], CAMERA_H + pos[1], pos[2])
+                                             ).astype(np.float32)
+                solid_clouds.append(sw)
+                floor_stats.append({
+                    "burst": len(burst_poses_list) - 1, "source": "flow",
+                    "n": int(len(pts_local)), "pitch": float(pitch_b),
+                    "rot_in_burst": float(rot_in_burst),
+                    "floor": ({"c": ffit["c"], "scale": ffit["scale"],
+                               "frac": ffit["frac"], "n": ffit["n"],
+                               "pitch_est": ffit.get("pitch_est")}
+                              if ffit is not None else None),
+                    "da_floor": ({"a": da_floor["a"], "b": da_floor["b"],
+                                  "frac": da_floor["frac"]}
+                                 if da_floor is not None else None),
+                })
+                if frame_saver is not None:
+                    frame_saver.put(len(burst_poses_list) - 1, raw_frames,
+                                    depth_combined, da_raw_last,
+                                    pose=burst_poses_list[-1],
+                                    frame_meta=(list(frame_t), yaw_frames.copy(),
+                                                pitch_frames.copy()))
+
+            fwd_dir = np.array([math.sin(yaw_b), 0.0,  math.cos(yaw_b)])
+            rgt_dir = np.array([math.cos(yaw_b), 0.0, -math.sin(yaw_b)])
+            if dr is None:                       # no key log: the old in-burst estimate
+                pos = pos + fwd_dir * displacement + rgt_dir * strafe_dist
+            trajectory.append([float(pos[0]), float(pos[2])])
+            print(f"  passive {burst_count}: {len(pts_local)} pts  "
+                  f"disp≈{displacement:.2f}m  {status}  {floor_tag}  "
+                  f"yaw={math.degrees(yaw):.0f}° pitch={math.degrees(pitch):+.0f}°  "
+                  f"pos=({pos[0]:.1f},{pos[2]:.1f})",
+                  flush=True)
+            if time.time() - t_last_save > CHECKPOINT_S:
+                _save_all(final=False)
+                t_last_save = time.time()
+
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        import traceback as _tb
+        print("\n[passive loop crashed]", flush=True)
+        _tb.print_exc()
+    finally:
+        print("saving (do not press Ctrl-C again)...", flush=True)
+        if reader:
+            reader.close()
+        _save_all(final=True)
+        if frame_saver is not None:
+            frame_saver.stop()
+        if stream_saver is not None:
+            stream_saver.stop()
+            print(f"  stream: {stream_saver.n} frames saved", flush=True)
+        da_thread.stop()
+        capture.stop()
+
+
 def run(args):
     io = ScreenIO()
     death = DeathDetector()
@@ -1881,15 +2842,24 @@ def run(args):
     flow_vel_cal   = 1.0
     move_speed_cal = 5.5
     strafe_speed_cal = 5.5
+    diag_k_cal = round(1.0 / math.sqrt(2), 4)
+    if calib_path.exists():
+        try:
+            _old = json.loads(calib_path.read_text())
+        except Exception:
+            _old = {}
+        if not _old.get("da_inverse"):
+            # Saved before DA output was treated as inverse depth: its
+            # da_scale means the wrong thing.  Keep a copy and re-bootstrap.
+            bak = calib_path.with_name("calibration.v1.json")
+            calib_path.rename(bak)
+            print(f"calibration.json predates the inverse-depth fix → moved to "
+                  f"{bak.name}; place the Mei wall to recalibrate", flush=True)
     if not calib_path.exists():
-        _, da_scale, flow_vel_cal, move_speed_cal, strafe_speed_cal = wait_for_mei_wall(io, depth, K)
+        _, da_scale, flow_vel_cal, move_speed_cal, strafe_speed_cal, diag_k_cal = wait_for_mei_wall(io, depth, K)
 
-    motion_cfg = auto_calibrate(io, depth, K, calib_path, da_scale, flow_vel_cal, move_speed_cal, strafe_speed_cal)
+    motion_cfg = auto_calibrate(io, depth, K, calib_path, da_scale, flow_vel_cal, move_speed_cal, strafe_speed_cal, diag_k_cal)
     motion_cfg["da_scale"] = da_scale
-
-    # ── Walk-then-scan mode ──────────────────────────────────────────────
-    # Walk forward in bursts, render a flow-depth heightmap per burst.
-    # On wall contact: backup 0.4 s → 360° scan → final topdown → exit.
 
     focal_px   = float(K[0, 0])
     move_speed  = float(motion_cfg.get("move_speed", 5.5))
@@ -1897,7 +2867,6 @@ def run(args):
 
     print("warming up depth model...", flush=True)
     _wf = io.grab(); depth.relative(_wf); del _wf
-    print("ready.", flush=True)
 
     da_thread = DepthThread(depth)
     da_thread.start()
@@ -1905,13 +2874,23 @@ def run(args):
     capture.start()
 
     yaw          = 0.0
-    pos          = np.zeros(3, dtype=np.float32)   # world XYZ; Y assumed flat
+    pos          = np.zeros(3, dtype=np.float32)
     burst_n      = 0
-    world_pts: list = []   # all walk pts in world frame for final render
-    trajectory: list = []  # (X, Z) bot positions, one per burst
-    da_depth_last = None   # most recent DA result (scaled), fills FOE blind spot
+    world_pts: list = []
+    trajectory: list = []
+    da_depth_last = None
     da_scale_v    = motion_cfg.get("da_scale", 1.0)
-    wall_streak   = 0      # consecutive wall-contact bursts; drives escalating turns
+
+    if getattr(args, "passive", False):
+        _run_passive_loop(args, io, K, focal_px, motion_cfg,
+                          da_thread, capture, map_dir,
+                          yaw, pos, world_pts, trajectory, da_scale_v)
+        return
+
+    # ── Active walk-then-scan mode ───────────────────────────────────────
+    print("ready.", flush=True)
+    wall_streak   = 0
+    wall_history: list = []
 
     try:
         while True:
@@ -1948,15 +2927,15 @@ def run(args):
             # pick up any DA result that arrived during the burst + wiggle
             da_result = da_thread.poll()
             if da_result is not None:
-                da_depth_last = da_result * da_scale_v
+                da_depth_last = G.da_to_metric(da_result, da_scale_v)
 
             burst_frames = capture.burst_frames()
             burst_n += 1
 
             # flow depth for this burst (accurate near-range, synchronous).
             # Farneback depth for real-time navigation (fast, ~5 ms/burst).
-            # Skip on wall contact — we're backing up immediately after.
-            if len(burst_frames) >= 2 and burst_actual > 0.02 and not burst_wall:
+            # Skip on wall contact and the burst immediately after (still near wall).
+            if len(burst_frames) >= 2 and burst_actual > 0.02 and not burst_wall and wall_streak == 0:
                 import cv2 as _cv2
                 baseline = burst_actual * move_speed
                 # Forward burst: fast Farneback radial depth.
@@ -1980,31 +2959,47 @@ def run(args):
                     wp[:, 0] += pos[0]; wp[:, 2] += pos[2]
                     world_pts.extend(wp.tolist())
 
-            # advance position estimate
-            disp = burst_actual * move_speed
+            # advance position estimate.
+            # On wall contact, STUCK_FRAMES detection adds ~0.2 s of lag after
+            # actual contact, so actual movement = max(0, burst_actual - 0.2s).
+            STUCK_LAG = 0.2
+            effective_t = max(0.0, burst_actual - STUCK_LAG) if burst_wall else burst_actual
+            disp = effective_t * move_speed
             pos  = pos + np.array([math.sin(yaw), 0.0, math.cos(yaw)]) * disp
             trajectory.append([float(pos[0]), float(pos[2])])
 
             if burst_wall:
                 wall_streak += 1
+                wall_history.append((float(pos[0]), float(pos[2])))
+                if len(wall_history) > 20:
+                    wall_history = wall_history[-20:]
+                # Count how many of the last 19 contacts are within 4 m of here.
+                nearby = sum(
+                    1 for wx, wz in wall_history[:-1]
+                    if math.sqrt((pos[0] - wx) ** 2 + (pos[2] - wz) ** 2) < 4.0)
                 print(f"Wall at pos≈({pos[0]:.1f}, {pos[2]:.1f}) — "
-                      f"backup + scan (streak={wall_streak})", flush=True)
+                      f"backup + scan (streak={wall_streak}, nearby={nearby})", flush=True)
                 capture.clear_wall_contact()
                 # Back up longer when stuck — extra clearance before scanning.
                 backup_t = 0.4 + 0.2 * min(wall_streak - 1, 2)
                 io.hold("s", True); time.sleep(backup_t); io.hold("s", False)
 
-                # 360° radar scan — use best open direction to turn, then continue.
+                # 360° radar scan — exclude forward sector so she never turns
+                # back into the wall she just backed away from.
                 _, best_deg, _ = do_wall_scan(
                     io, capture, da_thread,
-                    (yaw, 0.0, pos), motion_cfg, map_dir, burst_n)
+                    (yaw, 0.0, pos), motion_cfg, map_dir, burst_n,
+                    exclude_forward=True)
 
-                # Escalate turn when stuck: radar wins on first contact; on repeat
-                # contacts force 90° R → 90° L → 180° until she breaks free.
+                # Escalate turn when spatially stuck (nearby contacts) OR streak.
+                # Spatial clustering catches the "one clean burst then wall again"
+                # pattern that resets wall_streak to 0 between contacts.
                 _STUCK_OVERRIDES = [90.0, -90.0, 180.0]
-                if wall_streak >= 2:
-                    best_deg = _STUCK_OVERRIDES[(wall_streak - 2) % len(_STUCK_OVERRIDES)]
-                    print(f"  stuck escalation → {best_deg:.0f}°", flush=True)
+                if nearby >= 2 or wall_streak >= 2:
+                    override_idx = max(nearby, wall_streak) - 2
+                    best_deg = _STUCK_OVERRIDES[override_idx % len(_STUCK_OVERRIDES)]
+                    print(f"  area/streak stuck (nearby={nearby}, streak={wall_streak})"
+                          f" → {best_deg:.0f}°", flush=True)
 
                 if best_deg is not None:
                     turn_rad = math.radians(best_deg)
@@ -2270,7 +3265,7 @@ def run(args):
                     break
                 scan_depth, pose_tag = scan_result
                 s_yaw, s_pitch, s_t, s_scan_n = pose_tag   # 4-tuple from do_wall_scan
-                scan_depth_m = scan_depth * mapper.scale
+                scan_depth_m = G.da_to_metric(scan_depth, mapper.scale)
 
                 sH, sW = scan_depth_m.shape
                 sy = sH / io.H
@@ -2336,7 +3331,7 @@ def run(args):
             # Merge depth sources: flow (near) + DA (far) + fallback.
             da_result = da_thread.poll()
             if da_result is not None:
-                da_scaled     = da_result * mapper.scale
+                da_scaled     = G.da_to_metric(da_result, mapper.scale)
                 da_depth_last = da_scaled   # DA-only; used for flow displacement
             else:
                 da_scaled = None
@@ -2439,6 +3434,37 @@ def main():
                     help="ResNet feature peak threshold")
     ap.add_argument("--walk-burst", type=float, default=0.5,
                     help="seconds to hold W per tick (default 0.5)")
+    ap.add_argument("--passive", action="store_true",
+                    help="passive mode: no keys sent, human drives, "
+                         "bot records depth from optical flow")
+    ap.add_argument("--input-log", default=None, metavar="PATH",
+                    help="live input-logger JSONL (for accurate yaw + W-hold timing)")
+    ap.add_argument("--stop-key", default="F10", metavar="NAME",
+                    help="key (as the input logger names it) that saves and stops the passive capture from inside the game (default F10)")
+    ap.add_argument("--move-speed", type=float, default=None, metavar="M_S",
+                    help="walking speed to dead-reckon with (default: the calibrated one; floor_speed.py measures it)")
+    ap.add_argument("--strafe-speed", type=float, default=None, metavar="M_S",
+                    help="strafe speed (default: same as --move-speed)")
+    ap.add_argument("--save-stream", type=float, default=0.0, metavar="FPS",
+                    help="also save the screen continuously at this rate (1280 px wide "
+                         "JPEGs in maps/<map>/stream/ with stream.jsonl times); 6 is plenty")
+    ap.add_argument("--save-frames", action="store_true",
+                    help="passive: save each GO burst's frames (JPEG) + depth maps "
+                         "under maps/<map>/frames/ so depth and floor can be "
+                         "recomputed offline (~10-15 MB per burst)")
+    ap.add_argument("--floor-scale", action="store_true",
+                    help="passive: rescale each burst's depth so the fitted floor "
+                         "sits exactly CAMERA_H below the camera")
+    ap.add_argument("--pitch0", type=float, default=None, metavar="DEG",
+                    help="passive: camera pitch when the loop starts (up +). "
+                         "Default: locked from the floor line over the first "
+                         "confident bursts")
+    ap.add_argument("--pitch-track-floor", action="store_true",
+                    help="passive: keep correcting pitch from the floor line "
+                         "after the initial lock (only on flat floors)")
+    ap.add_argument("--da-look", action="store_true",
+                    help="passive: while standing still, add DepthAnything-only "
+                         "geometry from wherever you look (floor-calibrated)")
     # offline localizer query
     ap.add_argument("--localize", default=None,
                     help="PNG to localize within --map, then exit")

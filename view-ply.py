@@ -20,17 +20,42 @@ Controls:
   [ / ]        fewer / more cameras shown
   O            toggle boundary-shell-only (cull interior voxels)
   H            toggle floor/wall/ceiling recolor (by per-cell outward normal)
+  M            toggle solid mesh / points (PLYs that carry faces, e.g.
+               maps/<map>/ground.ply from render_ground.py)
+  P            toggle the walked path (cartographer maps: burst_poses.npy
+               next to the ply, or --poses FILE)
+  S            toggle the solid-object layer (solids.ply next to the ply,
+               from render_ground.py, or --solids FILE)
   Esc          quit
+
+Meshes from render_ground.py are drawn as solid faces, back to front, and
+their header comment ("comment overslam y_up rgb") switches the viewer to
+Y-up and true RGB automatically; use --y-up / --rgb for other files.
+--screenshot out.png renders one frame off-screen and exits.
+
+The walked path is drawn as an overlay (never hidden by terrain): an amber
+line through the burst positions 5 cm above the floor under each camera,
+a short tick per burst in its view heading, burst numbers, a green square
+at the start and a red dot at the end.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
+
+# Windows pipes default to cp1252 and choke on arrows/superscripts in the
+# progress lines; keep printing, replacing what the console cannot show.
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except Exception:
+        pass
 
 try:
     import pygame
@@ -52,10 +77,14 @@ def rotation_world_to_cam(yaw, pitch):
 
 
 def read_ply(path: Path):
+    """Read an ascii PLY. Returns (pts, cols, faces, flags). faces is an
+    (m, 3) int array of triangles (polygons are fan-split) or None when the
+    file has no face element. flags is the set of words found in header
+    comments; render_ground.py writes "comment overslam y_up rgb"."""
     with open(path, "r") as f:
         if not f.readline().startswith("ply"):
             raise SystemExit(f"{path} not a ply")
-        n = 0; props = []; in_vertex = False
+        n = 0; n_face = 0; props = []; in_vertex = False; flags = set()
         while True:
             line = f.readline()
             if not line:
@@ -65,8 +94,12 @@ def read_ply(path: Path):
                 in_vertex = (tok[1] == "vertex")
                 if in_vertex:
                     n = int(tok[2])
+                elif tok[1] == "face":
+                    n_face = int(tok[2])
             elif tok and tok[0] == "property" and in_vertex:
                 props.append(tok[-1])
+            elif tok and tok[0] == "comment":
+                flags.update(tok[1:])
             if line.startswith("end_header"):
                 break
         idx = {name: i for i, name in enumerate(props)}
@@ -82,7 +115,94 @@ def read_ply(path: Path):
                            int(parts[idx["blue"]]))
         if cols is None:
             cols = np.full((n, 3), 200, dtype=np.uint8)
-        return pts, cols
+        faces = None
+        if n_face:
+            tris = []
+            for _ in range(n_face):
+                parts = f.readline().split()
+                if not parts:
+                    break
+                k = int(parts[0]); poly = [int(v) for v in parts[1:1 + k]]
+                for j in range(1, k - 1):          # fan-triangulate
+                    tris.append((poly[0], poly[j], poly[j + 1]))
+            if tris:
+                faces = np.array(tris, dtype=np.int64)
+        return pts, cols, faces, flags
+
+
+def draw_mesh(screen, pts, faces, face_cols, pos, R, fproj, cx, cy, WIN):
+    """Painter's-algorithm fill of a triangle mesh: project every vertex,
+    drop triangles behind the camera or fully off-screen, sort far-to-near
+    by mean depth and fill each with its (pre-shaded) colour."""
+    uv, z = project(pts, pos, R, fproj, cx, cy)
+    fz = z[faces]                                  # (m, 3)
+    fuv = uv[faces]                                # (m, 3, 2)
+    ok = (fz > 0.05).all(axis=1)
+    ok &= (fuv[:, :, 0].max(axis=1) >= 0) & (fuv[:, :, 0].min(axis=1) < WIN)
+    ok &= (fuv[:, :, 1].max(axis=1) >= 0) & (fuv[:, :, 1].min(axis=1) < WIN)
+    sel = np.nonzero(ok)[0]
+    if len(sel) == 0:
+        return 0
+    sel = sel[np.argsort(-fz[sel].mean(axis=1))]
+    tri = fuv[sel].astype(np.int32).tolist()
+    col = face_cols[sel].tolist()
+    poly = pygame.draw.polygon
+    for t, c in zip(tri, col):
+        poly(screen, c, t)
+    return len(sel)
+
+
+PATH_COL = (255, 176, 48)     # amber: walked path
+START_COL = (70, 230, 120)    # green square: first burst
+END_COL = (255, 90, 70)       # red dot: last burst
+HUD_COL = (235, 235, 235)
+
+
+def load_path(path: Path):
+    """burst_poses.npy rows are [x, y, z, yaw, pitch] in the cartographer's
+    world frame (y = floor height under the camera, yaw = heading, Y up);
+    trajectory.npy rows are just [x, z]. Returns (xyz (n,3) float32 lifted
+    5 cm above the floor, yaw (n,) or None)."""
+    a = np.load(path).astype(np.float32)
+    if a.ndim != 2 or len(a) == 0 or a.shape[1] < 2:
+        raise SystemExit(f"{path}: expected rows of [x, z] or [x, y, z, yaw, pitch]")
+    if a.shape[1] == 2:
+        xyz = np.stack([a[:, 0], np.zeros(len(a), np.float32), a[:, 1]], axis=1)
+        yaw = None
+    else:
+        xyz = a[:, :3].copy()
+        yaw = a[:, 3].copy() if a.shape[1] >= 4 else None
+    xyz[:, 1] += 0.05
+    return xyz, yaw
+
+
+def draw_path(screen, font, xyz, yaw, pos, R, fproj, cx, cy):
+    """Overlay the walked path: polyline, per-burst heading ticks (0.6 m),
+    burst numbers, start square, end dot. Points behind the camera are
+    skipped. Drawn after the geometry, so terrain never hides it."""
+    uv, z = project(xyz, pos, R, fproj, cx, cy)
+    ok = z > 0.05
+    pix = [(int(u), int(v)) for u, v in uv]
+    for i in range(len(xyz) - 1):
+        if ok[i] and ok[i + 1]:
+            pygame.draw.line(screen, PATH_COL, pix[i], pix[i + 1], 2)
+    if yaw is not None:
+        head = np.stack([np.sin(yaw), np.zeros_like(yaw), np.cos(yaw)], axis=1)
+        tuv, tz = project(xyz + head * 0.6, pos, R, fproj, cx, cy)
+        for i in range(len(xyz)):
+            if ok[i] and tz[i] > 0.05:
+                pygame.draw.line(screen, PATH_COL, pix[i],
+                                 (int(tuv[i, 0]), int(tuv[i, 1])), 1)
+    for i in range(len(xyz)):
+        if ok[i]:
+            pygame.draw.circle(screen, PATH_COL, pix[i], 3)
+            screen.blit(font.render(str(i), True, HUD_COL),
+                        (pix[i][0] + 6, pix[i][1] - 8))
+    if ok[0]:
+        pygame.draw.rect(screen, START_COL,
+                         pygame.Rect(pix[0][0] - 5, pix[0][1] - 5, 10, 10))
+    if ok[-1]:
+        pygame.draw.circle(screen, END_COL, pix[-1], 6)
 
 
 def load_cameras(event_dir: Path, max_load=400):
@@ -176,7 +296,28 @@ def main():
                          "pointcloud.ply + poses + clip for camera planes")
     ap.add_argument("--events-dir", default="./mei_walls/events")
     ap.add_argument("--window", type=int, default=1000)
-    ap.add_argument("--rgb", action="store_true")
+    ap.add_argument("--rgb", action="store_true",
+                    help="colours in the file are RGB (default assumes the "
+                         "BGR order reconstruct-scene wrote; auto for "
+                         "PLYs flagged 'rgb' in a header comment)")
+    ap.add_argument("--y-up", action="store_true",
+                    help="file uses +Y up (auto for PLYs flagged 'y_up'); "
+                         "the viewer's own world is +Y down")
+    ap.add_argument("--points", action="store_true",
+                    help="start in point mode even if the PLY has faces")
+    ap.add_argument("--screenshot", default=None, metavar="PNG",
+                    help="render one frame off-screen to PNG and exit")
+    ap.add_argument("--poses", default=None, metavar="NPY",
+                    help="walked path to overlay: burst_poses.npy "
+                         "[x,y,z,yaw,pitch] or trajectory.npy [x,z] (default: "
+                         "whichever sits next to the ply)")
+    ap.add_argument("--no-path", action="store_true",
+                    help="start with the path hidden (P toggles)")
+    ap.add_argument("--solids", default=None, metavar="PLY",
+                    help="solid-object mesh to draw with the main ply "
+                         "(default: solids.ply next to it)")
+    ap.add_argument("--no-solids", action="store_true",
+                    help="start with the solids hidden (S toggles)")
     ap.add_argument("--plane-dist", type=float, default=1.0,
                     help="distance (ow-m) to place camera image planes")
     ap.add_argument("--plane-alpha", type=float, default=0.45)
@@ -202,10 +343,60 @@ def main():
         sys.exit("give a .ply path or --event")
 
     p = Path(args.path)
-    pts, cols = read_ply(p)
-    print(f"loaded {len(pts):,} points from {p}")
-    if not args.rgb:
+    pts, cols, faces, flags = read_ply(p)
+    print(f"loaded {len(pts):,} points"
+          + (f", {len(faces):,} triangles" if faces is not None else "")
+          + f" from {p}")
+    y_flip = bool(args.y_up or "y_up" in flags)
+    if y_flip:
+        # The viewer's world is +Y down (reconstruct-scene convention);
+        # render_ground.py and the cartographer write +Y up, so flip.
+        pts = pts.copy(); pts[:, 1] *= -1
+        print("y-up PLY: flipped Y to the viewer's Y-down convention")
+    if not (args.rgb or "rgb" in flags):
         cols = cols[:, ::-1].copy()
+
+    # Solid-object layer (render_ground.py writes solids.ply beside
+    # ground.ply): appended to the same vertex/face arrays, toggled by
+    # slicing them back to the main part.
+    n_main_pts, n_main_faces = len(pts), (0 if faces is None else len(faces))
+    solids_src = (Path(args.solids) if args.solids
+                  else (p.parent / "solids.ply" if p.name != "solids.ply" else None))
+    has_solids = False
+    if solids_src is not None and solids_src.exists():
+        p2, c2, f2, fl2 = read_ply(solids_src)
+        if args.y_up or "y_up" in fl2:
+            p2 = p2.copy(); p2[:, 1] *= -1
+        if not (args.rgb or "rgb" in fl2):
+            c2 = c2[:, ::-1].copy()
+        if f2 is not None:
+            f2 = f2 + len(pts)
+            faces = f2 if faces is None else np.concatenate([faces, f2])
+        pts = np.concatenate([pts, p2]); cols = np.concatenate([cols, c2])
+        has_solids = True
+        print(f"solids: {len(p2):,} points"
+              + (f", {len(f2):,} triangles" if f2 is not None else "")
+              + f" from {solids_src} (S toggles)")
+    show_solids = has_solids and not args.no_solids
+    mesh_mode = faces is not None and not args.points
+
+    # Walked path: cartographer maps keep burst_poses.npy (and the older
+    # trajectory.npy) beside cloud/ground files. Same Y flip as the cloud.
+    path_xyz = path_yaw = None
+    path_src = Path(args.poses) if args.poses else None
+    if path_src is None:
+        for cand in ("burst_poses.npy", "trajectory.npy"):
+            if (p.parent / cand).exists():
+                path_src = p.parent / cand
+                break
+    if path_src is not None:
+        path_xyz, path_yaw = load_path(path_src)
+        if y_flip:
+            path_xyz[:, 1] *= -1
+        print(f"path: {len(path_xyz)} bursts from {path_src} (P toggles)")
+    show_path = path_xyz is not None and not args.no_path
+    face_cols = (cols[faces].mean(axis=1).astype(np.uint8)
+                 if faces is not None else None)
 
     # Boundary-shell mask: bin points into a coarser grid (shell_voxel) so
     # dense regions group into solid cells, then mark a point as "boundary"
@@ -288,8 +479,10 @@ def main():
         print("no event context -- image planes disabled "
               "(use --event or point at a ply inside an event dir)")
 
+    if args.screenshot:
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
     pygame.init()
-    pygame.display.set_caption(f"{p.name}  I/F=cams O=shell H=normal drag=orbit Esc=quit")
+    pygame.display.set_caption(f"{p.name}  I/F=cams O=shell H=normal M=mesh P=path S=solids drag=orbit Esc=quit")
     WIN = args.window
     screen = pygame.display.set_mode((WIN, WIN))
     font = pygame.font.SysFont("monospace", 14)
@@ -331,6 +524,9 @@ def main():
                 elif ev.key == pygame.K_RIGHTBRACKET: n_cams = n_cams + 2
                 elif ev.key == pygame.K_o: boundary_only = not boundary_only
                 elif ev.key == pygame.K_h: normal_mode = not normal_mode
+                elif ev.key == pygame.K_m and faces is not None: mesh_mode = not mesh_mode
+                elif ev.key == pygame.K_p and path_xyz is not None: show_path = not show_path
+                elif ev.key == pygame.K_s and has_solids: show_solids = not show_solids
             elif ev.type == pygame.MOUSEBUTTONDOWN:
                 if ev.button == 1:
                     if pygame.key.get_mods() & pygame.KMOD_SHIFT: panning = True
@@ -357,17 +553,23 @@ def main():
         # --- point selection: O hollows out the interior, H recolors by
         # floor/wall/ceiling normal class. They compose freely.
         active_cols = normal_cols if normal_mode else cols
+        n_show = len(pts) if show_solids else n_main_pts
         if boundary_only:
-            draw_pts = pts[boundary_mask]
-            draw_cols = active_cols[boundary_mask]
+            sel_mask = boundary_mask[:n_show]
+            draw_pts = pts[:n_show][sel_mask]
+            draw_cols = active_cols[:n_show][sel_mask]
         else:
-            draw_pts = pts
-            draw_cols = active_cols
-        if draw_pts is not None:
+            draw_pts = pts[:n_show]
+            draw_cols = active_cols[:n_show]
+        n_tri_drawn = 0
+        if mesh_mode:
+            n_f = len(faces) if show_solids else n_main_faces
+            n_tri_drawn = draw_mesh(screen, pts, faces[:n_f], face_cols[:n_f], pos, R,
+                                    fproj, cx, cy, WIN)
+            vis = np.zeros(0, dtype=bool)
+        else:
             uv, z = project(draw_pts, pos, R, fproj, cx, cy)
             vis = (z > 0.05) & (uv[:, 0] >= 0) & (uv[:, 0] < WIN) & (uv[:, 1] >= 0) & (uv[:, 1] < WIN)
-        else:
-            vis = np.zeros(0, dtype=bool)
         if vis.any():
             order = np.argsort(-z[vis])
             px = uv[vis, 0][order].astype(np.int32)
@@ -425,8 +627,13 @@ def main():
                     arr[m_t] = (arr[m_t] * (1 - a) + warp_t[m_t] * a).astype(np.uint8)
                     del arr
 
+        if show_path:
+            draw_path(screen, font, path_xyz, path_yaw, pos, R, fproj, cx, cy)
+
         hud = [
-            f"{p.name}  {len(pts):,} pts" + (f"  | {len(cams)} cams" if cams else ""),
+            f"{p.name}  {len(pts):,} pts"
+            + (f"  | {n_tri_drawn:,}/{len(faces):,} tris" if mesh_mode else "")
+            + (f"  | {len(cams)} cams" if cams else ""),
             f"dist={cam.distance:.2f} yaw={math.degrees(cam.yaw):.0f} pitch={math.degrees(cam.pitch):.0f}",
         ]
         if cams:
@@ -434,12 +641,22 @@ def main():
                        f"F=frustums:{'on' if show_frustums else 'off'}  "
                        f"J=nearest:{'on' if nearest_mode else 'off'}  "
                        f"[/]=cams:{n_cams}")
-        hud.append(f"O=shell:{'on' if boundary_only else 'off'}  "
+        if path_xyz is not None:
+            hud.append(f"P=path:{'on' if show_path else 'off'}  "
+                       f"{len(path_xyz)} bursts: amber=walked path, tick=view "
+                       "heading, green square=start, red dot=end")
+        hud.append((f"M=mesh:{'on' if mesh_mode else 'off'}  " if faces is not None else "")
+                   + (f"S=solids:{'on' if show_solids else 'off'}  " if has_solids else "")
+                   + f"O=shell:{'on' if boundary_only else 'off'}  "
                    f"H=normal:{'on' if normal_mode else 'off'}  "
                    "drag=orbit shift+drag=pan scroll=zoom R=recenter B=bg Esc=quit")
         for i, t in enumerate(hud):
-            screen.blit(font.render(t, True, (235, 235, 235)), (8, 6 + i * 16))
+            screen.blit(font.render(t, True, HUD_COL), (8, 6 + i * 16))
         pygame.display.flip()
+        if args.screenshot:
+            pygame.image.save(screen, args.screenshot)
+            print(f"wrote {args.screenshot}")
+            running = False
         clock.tick(60)
 
     pygame.quit()

@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Web viewer for the plane world: fly through the map from any computer on
+the network, watch it grow while a capture runs, snap to Mei.
+
+  py -3.12 map_server.py --map kingsrow3_stream --maps-dir D:\\maps             # a finished map
+  py -3.12 map_server.py --map kingsrow3_stream --maps-dir D:\\maps --replay    # Mei walks the recorded path again
+  (live_map.py starts this server itself while it maps, with the live pose)
+
+Then open  http://<this machine>:8765/  on the other computer (Windows: allow
+python through the firewall once, or
+  netsh advfirewall firewall add rule name="overslam map" dir=in action=allow protocol=TCP localport=8765).
+
+The page is web/index.html + web/app.js (three.js, vendored in web/).  The
+server reloads planes_world.npz whenever plane_model.py (or live_map.py)
+rewrites it, and the page picks the new version up on its next poll.
+
+  GET /                 the viewer
+  GET /api/state        pose of Mei, model version, counters, waypoints (polled 3x per second)
+  GET /api/model        the tiles: gzip'd binary (header json + int16 cm corners, colours, shade, surface, keyframe)
+  GET /api/path         the walked path (x, z per frame) and the keyframe cameras
+  GET /api/frame.jpg    what Mei sees (the newest stream frame live; the nearest keyframe otherwise)
+  GET /api/waypoints    maps/<map>/waypoints.json when present (the planner's queue, later)
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import math
+import os
+import socket
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+import numpy as np
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except Exception:
+        pass
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+PALETTE = [(230, 25, 75), (60, 180, 75), (255, 225, 25), (0, 130, 200), (245, 130, 48), (145, 30, 180),
+           (70, 240, 240), (240, 50, 230), (210, 245, 60), (250, 190, 212), (0, 128, 128), (220, 190, 255),
+           (170, 110, 40), (255, 250, 200), (128, 0, 0), (170, 255, 195), (128, 128, 0), (255, 215, 180),
+           (0, 0, 128), (128, 128, 128)]
+
+
+def shade_factor(quads):
+    """The same little directional light fly_planes.py bakes in, as a factor per tile."""
+    e1 = quads[:, 1] - quads[:, 0]; e2 = quads[:, 3] - quads[:, 0]
+    n = np.cross(e1, e2); n /= (np.linalg.norm(n, axis=1, keepdims=True) + 1e-9)
+    light = np.array([0.3, 0.8, -0.5]); light /= np.linalg.norm(light)
+    return 0.65 + 0.35 * np.abs(n @ light)
+
+
+def pack_world(z, version):
+    """planes_world arrays -> (meta, gzip'd blob).  Blob: u32 header length, header json, then
+    the arrays back to back: corners int16 cm (n,4,3), colours u8 (n,3), shade u8 (n),
+    surface u32 (n), keyframe u16 (n)."""
+    quads = np.asarray(z["quads"], np.float32); n = len(quads)
+    cols = np.asarray(z["cols"], np.uint8).reshape(n, 3)
+    gid = np.asarray(z["gid"]).astype(np.uint32); burst = np.asarray(z["burst"]).astype(np.uint16)
+    q16 = np.clip(np.round(quads * 100.0), -32767, 32767).astype("<i2")
+    sh = np.clip(np.round(shade_factor(quads.astype(np.float64)) * 255), 0, 255).astype(np.uint8)
+    parts = [q16.tobytes(), cols.tobytes(), sh.tobytes(), gid.astype("<u4").tobytes(), burst.astype("<u2").tobytes()]
+    surf = np.asarray(z["surfaces"]) if "surfaces" in z.files else np.zeros((0, 6))
+    cams = np.asarray(z["cams"], np.float64) if "cams" in z.files else np.zeros((0, 3))
+    meta = dict(version=version, n=int(n), n_surfaces=int(len(surf)), n_keyframes=int(len(cams)),
+                area_m2=float(surf[:, 4].sum()) if len(surf) else 0.0,
+                cams=np.round(cams, 3).tolist(),
+                yaws=np.round(np.asarray(z["yaws"], np.float64), 4).tolist() if "yaws" in z.files else [],
+                pitches=np.round(np.asarray(z["pitches"], np.float64), 4).tolist() if "pitches" in z.files else [],
+                bursts=np.asarray(z["bursts"]).astype(int).tolist() if "bursts" in z.files else [],
+                palette=PALETTE, layout=["q_i16cm", "col_u8", "shade_u8", "gid_u32", "kf_u16"])
+    hdr = json.dumps(meta).encode()
+    raw = np.array([len(hdr)], "<u4").tobytes() + hdr + b"".join(parts)
+    return meta, gzip.compress(raw, compresslevel=3)
+
+
+class WorldFile:
+    """planes_world.npz of a map, re-read when it changes on disk."""
+
+    def __init__(self, md: Path):
+        self.md = Path(md); self.path = self.md / "planes_world.npz"
+        self.lock = threading.Lock(); self.version = 0; self.meta = None; self.blob = b""
+        self._mtime = None; self._checked = 0.0
+        self.refresh()
+
+    def refresh(self, force=False):
+        now = time.time()
+        if not force and now - self._checked < 1.5:
+            return
+        self._checked = now
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            return
+        if not force and self._mtime is not None and st.st_mtime == self._mtime and st.st_size == self._size:
+            return
+        # the writer may still be mid-write: wait for the size to settle
+        for _ in range(20):
+            time.sleep(0.2)
+            st2 = self.path.stat()
+            if st2.st_mtime == st.st_mtime and st2.st_size == st.st_size:
+                break
+            st = st2
+        try:
+            z = np.load(self.path, allow_pickle=False)
+            version = int(st.st_mtime * 10) % 2_000_000_000
+            meta, blob = pack_world(z, version)
+        except Exception as e:                       # half-written file: try again on the next poll
+            print(f"map_server: could not read {self.path.name}: {e}", flush=True); return
+        with self.lock:
+            self.meta, self.blob, self.version = meta, blob, version
+            self._mtime, self._size = st.st_mtime, st.st_size
+        print(f"map_server: model v{version}: {meta['n']:,} tiles, {meta['n_surfaces']} surfaces, {meta['n_keyframes']} keyframes, "
+              f"{len(blob) / 1e6:.1f} MB gzip'd", flush=True)
+
+
+class ReplayState:
+    """Pose provider for a finished map: Mei stands at the last keyframe, or (replay) walks
+    odometry.json again in real time, looping."""
+
+    def __init__(self, md: Path, replay=False, cam_h=None):
+        self.md = Path(md); self.replay = replay
+        self.odo = None
+        p = self.md / "odometry.json"
+        if p.exists():
+            self.odo = json.loads(p.read_text())
+        import carto_geom as G
+        self.cam_h = float(cam_h) if cam_h else G.camera_height(self.md)
+        self.t0 = time.time()
+        self._frame_cache = {}
+
+    def _poses(self):
+        """(t_s, x, z, yaw, pitch, source, score) arrays of the walk."""
+        if self.odo is None:
+            return None
+        o = self.odo
+        t = (np.asarray(o["t_ns"], np.float64) - o["t_ns"][0]) * 1e-9
+        return t, np.asarray(o["x"]), np.asarray(o["z"]), np.asarray(o["yaw"]), np.asarray(o["pitch"]), o.get("source"), o.get("score")
+
+    def pose(self, world: WorldFile):
+        P = self._poses()
+        if P is not None and self.replay:
+            t, x, z, yaw, pitch, src, sc = P
+            tt = (time.time() - self.t0) % (t[-1] + 3.0)
+            i = int(np.searchsorted(t, tt, side="right") - 1); i = max(0, min(i, len(t) - 1))
+            return dict(x=float(x[i]), y=self.cam_h, z=float(z[i]), yaw=float(yaw[i]), pitch=float(pitch[i]),
+                        source=(src[i] if src else "replay"), score=(float(sc[i]) if sc else 1.0), frame=i, replay=True)
+        if P is not None:
+            t, x, z, yaw, pitch, src, sc = P
+            return dict(x=float(x[-1]), y=self.cam_h, z=float(z[-1]), yaw=float(yaw[-1]), pitch=float(pitch[-1]), source="end", score=1.0, frame=len(t) - 1, replay=False)
+        m = world.meta
+        if m and m["cams"]:
+            c = m["cams"][-1]
+            return dict(x=c[0], y=c[1], z=c[2], yaw=m["yaws"][-1] if m["yaws"] else 0.0, pitch=m["pitches"][-1] if m["pitches"] else 0.0, source="end", score=1.0, frame=0, replay=False)
+        return dict(x=0.0, y=self.cam_h, z=0.0, yaw=0.0, pitch=0.0, source="none", score=0.0, frame=0, replay=False)
+
+    def status(self):
+        return dict(mode="replay" if self.replay else "static", keyframes_done=None, backlog=0, note="")
+
+    def path(self):
+        P = self._poses()
+        if P is None:
+            return dict(x=[], z=[], source=[])
+        t, x, z, yaw, pitch, src, sc = P
+        return dict(x=np.round(x, 3).tolist(), z=np.round(z, 3).tolist(), source=src or [])
+
+    def frame_jpeg(self, world: WorldFile):
+        """The keyframe nearest Mei's current position."""
+        m = world.meta
+        if not m or not m["cams"]:
+            return None
+        p = self.pose(world)
+        cams = np.asarray(m["cams"]); i = int(np.argmin(np.hypot(cams[:, 0] - p["x"], cams[:, 2] - p["z"])))
+        b = m["bursts"][i] if m["bursts"] else i
+        if b not in self._frame_cache:
+            f = self.md / "frames" / f"burst_{b:04d}" / "f00.jpg"
+            self._frame_cache[b] = f.read_bytes() if f.exists() else None
+        return self._frame_cache[b]
+
+
+def waypoints_of(md: Path):
+    p = Path(md) / "waypoints.json"
+    if p.exists():
+        try:
+            return json.loads(p.read_text())
+        except Exception:
+            return []
+    return []
+
+
+class MapHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, addr, world: WorldFile, state, map_name: str):
+        super().__init__(addr, Handler)
+        self.world = world; self.state = state; self.map_name = map_name; self.started = time.time()
+
+
+MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+        ".png": "image/png", ".jpg": "image/jpeg", ".ico": "image/x-icon", ".json": "application/json"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: MapHTTPServer
+
+    def log_message(self, fmt, *a):          # quiet: the page polls 3x per second
+        if "/api/" not in (a[0] if a else ""):
+            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % a))
+
+    def _send(self, code, body, ctype, extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store"); self.send_header("Access-Control-Allow-Origin", "*")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj).encode(), "application/json")
+
+    def do_GET(self):
+        u = urlparse(self.path); q = parse_qs(u.query); srv = self.server
+        path = u.path
+        if path in ("/", "/index.html"):
+            path = "/web/index.html"
+        if path.startswith("/web/"):
+            f = (WEB_DIR / path[5:]).resolve()
+            if WEB_DIR.resolve() not in f.parents or not f.is_file():
+                return self._send(404, b"not found", "text/plain")
+            return self._send(200, f.read_bytes(), MIME.get(f.suffix.lower(), "application/octet-stream"))
+        if path == "/api/state":
+            srv.world.refresh()
+            st = srv.state
+            try:
+                pose = st.pose(srv.world); status = st.status()
+            except Exception as e:
+                pose = dict(x=0, y=0, z=0, yaw=0, pitch=0, source="error", score=0); status = dict(mode="error", note=str(e))
+            m = srv.world.meta or {}
+            return self._json(dict(t=time.time(), map=srv.map_name, pose=pose, status=status,
+                                   model=dict(version=srv.world.version, n=m.get("n", 0), n_surfaces=m.get("n_surfaces", 0),
+                                              n_keyframes=m.get("n_keyframes", 0), area_m2=m.get("area_m2", 0.0)),
+                                   path_len=len(st.path()["x"]) if hasattr(st, "path") else 0,
+                                   waypoints=(st.waypoints() if hasattr(st, "waypoints") else waypoints_of(srv.world.md)),
+                                   uptime=time.time() - srv.started))
+        if path == "/api/model":
+            srv.world.refresh()
+            with srv.world.lock:
+                blob, ver = srv.world.blob, srv.world.version
+            if not blob:
+                return self._send(404, b"no model yet", "text/plain")
+            return self._send(200, blob, "application/octet-stream", {"Content-Encoding": "gzip", "X-Model-Version": str(ver)})
+        if path == "/api/path":
+            p = srv.state.path() if hasattr(srv.state, "path") else dict(x=[], z=[], source=[])
+            m = srv.world.meta or {}
+            p["cams"] = m.get("cams", []); p["yaws"] = m.get("yaws", []); p["bursts"] = m.get("bursts", [])
+            return self._json(p)
+        if path == "/api/frame.jpg":
+            jpg = srv.state.frame_jpeg(srv.world) if hasattr(srv.state, "frame_jpeg") else None
+            if not jpg:
+                return self._send(404, b"no frame", "text/plain")
+            return self._send(200, jpg, "image/jpeg")
+        if path == "/api/waypoints":
+            return self._json(srv.state.waypoints() if hasattr(srv.state, "waypoints") else waypoints_of(srv.world.md))
+        return self._send(404, b"not found", "text/plain")
+
+
+def lan_addresses():
+    out = []
+    try:
+        host = socket.gethostname()
+        for info in socket.getaddrinfo(host, None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and ip not in out:
+                out.append(ip)
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("10.255.255.255", 1)); ip = s.getsockname()[0]; s.close()
+        if ip not in out:
+            out.insert(0, ip)
+    except Exception:
+        pass
+    return out
+
+
+def serve(md: Path, state, map_name: str, port: int = 8765, host: str = "0.0.0.0", background=False):
+    world = WorldFile(md)
+    srv = MapHTTPServer((host, port), world, state, map_name)
+    addrs = lan_addresses()
+    print(f"map_server: http://localhost:{port}/" + "".join(f"   http://{a}:{port}/" for a in addrs), flush=True)
+    if background:
+        th = threading.Thread(target=srv.serve_forever, daemon=True, name="map_server"); th.start()
+        return srv
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return srv
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--map", default="kingsrow3_stream"); ap.add_argument("--maps-dir", default="maps")
+    ap.add_argument("--port", type=int, default=8765); ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--replay", action="store_true", help="Mei walks odometry.json again in real time (looping) instead of standing at the end")
+    ap.add_argument("--cam-h", type=float, default=None)
+    args = ap.parse_args()
+    md = Path(args.maps_dir) / args.map
+    if not (md / "planes_world.npz").exists():
+        print(f"warning: {md / 'planes_world.npz'} does not exist yet; serving an empty map until it appears", flush=True)
+    serve(md, ReplayState(md, replay=args.replay, cam_h=args.cam_h), args.map, args.port, args.host)
+
+
+if __name__ == "__main__":
+    main()
