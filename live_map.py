@@ -230,9 +230,9 @@ class StreamSource(threading.Thread):
     """Reads a stream.jsonl (a recorded one, or one the cartographer is writing) and queues its frames.
     speed 0 = as fast as the consumer takes them, 1 = real time."""
 
-    def __init__(self, src_dir: Path, q, speed=0.0, tail=False, max_frames=None):
+    def __init__(self, src_dir: Path, q, speed=0.0, tail=False, max_frames=None, skip=1):
         super().__init__(daemon=True, name="stream")
-        self.src = Path(src_dir); self.q = q; self.speed = speed; self.tail = tail; self.max_frames = max_frames
+        self.src = Path(src_dir); self.q = q; self.speed = speed; self.tail = tail; self.max_frames = max_frames; self.skip = max(1, int(skip))
         self.stop_evt = threading.Event(); self.n = 0; self.done = False
 
     def run(self):
@@ -250,6 +250,8 @@ class StreamSource(threading.Thread):
             try:
                 e = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            if int(e.get("i", self.n)) % self.skip:
                 continue
             img = cv2.imread(str(self.src / e["file"]))
             if img is None:
@@ -370,6 +372,7 @@ class LiveMapper:
                 (self.md / stale).unlink()
         self.speed = float(args.speed)
         self.replay = args.source != "screen"
+        self.skip_old = (not self.replay) or args.realtime        # live: always take the newest frame
         self.inp = InputTail(args.log, from_start=self.replay, hotkeys=(args.toggle_key, args.save_key))
         self.capturing = False
         self.frames_q = queue.Queue(maxsize=8)
@@ -399,7 +402,7 @@ class LiveMapper:
         self.remote_seen = {}; self.remote_done = 0; self.local_done = 0; self.job_fails = {}
         self.kf_written_all = False; self.worker_closed = False; self.started = False
         self.odo = None; self.valid1280 = None; self.K1280 = None; self.Wo = args.odo_width
-        self.odo_times = []
+        self.odo_times = []; self.last_dt = 0.0
 
     # ---- orientation
     def orientation(self, t_ns):
@@ -447,7 +450,7 @@ class LiveMapper:
         if masks is None:
             print("warning: no masks.npz (HUD/weapon); the odometry will be worse - run make_masks.py on an earlier map and --from it", flush=True)
 
-    def measure_step(self, g0, g1, yaw0, pitch0, yaw1, pitch1, fr, lr, coarse=0.06, fine=0.01):
+    def measure_step(self, g0, g1, yaw0, pitch0, yaw1, pitch1, fr, lr, coarse=0.06, fine=0.01, zero_test=False):
         """Odometer.step, cheaper: a forward sweep when only W/S is held (as offline); when A/D is
         held too, a joint grid at twice the coarse spacing over the side the key allows, then the
         neighbourhood at the coarse spacing, then fine steps - about 250 warps instead of the
@@ -484,6 +487,10 @@ class LiveMapper:
                 s = odo.score(P, bf, l)
                 if np.isfinite(s) and s > best:
                     best, bl = float(s), float(l)
+        if zero_test and not (fr[0] <= 0.0 <= fr[1] and lr[0] <= 0.0 <= lr[1]):
+            s0 = odo.score(P, 0.0, 0.0)                               # pressed against something: no motion wins
+            if np.isfinite(s0) and s0 > best:
+                best, bf, bl = float(s0), 0.0, 0.0
         return dict(fwd=bf, lat=bl, score=best)
 
     def odometry_loop(self):
@@ -497,7 +504,7 @@ class LiveMapper:
                     if self.frames_q.empty():
                         break
                 continue
-            if not self.replay:                      # live: take the newest frame, skip the rest
+            if self.skip_old:                        # live: take the newest frame, skip the rest
                 while True:
                     try:
                         item = self.frames_q.get_nowait()
@@ -512,7 +519,7 @@ class LiveMapper:
             g = cv2.resize(g1280, (self.Wo, self.Ho), interpolation=cv2.INTER_AREA)
             if self.cx0 is None:
                 self.orientation(t_ns); self.t_first = t_ns
-            if not self.pitch_locked or n_since_vote >= 5:
+            if not self.pitch_locked or n_since_vote >= 10:
                 self.vote_pitch(g1280, t_ns); n_since_vote = 0
             n_since_vote += 1
             yaw1, pitch1 = self.orientation(t_ns)
@@ -526,18 +533,34 @@ class LiveMapper:
                 h = self.inp.hold_times(int(t0), int(t_ns))
                 fwd_w = np.array([math.sin(yaw0), math.cos(yaw0)]); right_w = np.array([math.cos(yaw0), -math.sin(yaw0)])
                 moving = (h["W"] + h["S"] + h["A"] + h["D"]) > 0.02
+                key_step = (h["W"] - h["S"]) * self.speed * fwd_w + (h["D"] - h["A"]) * self.speed * right_w
+                key_len = self.speed * (h["W"] + h["S"] + h["A"] + h["D"])
                 if not moving:
                     src = "still"
+                elif dt > self.args.floor_max_dt or key_len > self.args.floor_max_step:
+                    # the odometer fell behind (or a long pause): the floor cannot resolve a step this
+                    # long (it sees 1-7 m of it, and cobbles repeat), so the key log bridges the gap
+                    pos = pos + key_step; src = "keys"; score = 0.0
                 else:
-                    reach = (1.5 * self.speed * dt + 0.3) / self.odo_scale
-                    fr = (-0.3, reach) if h["W"] >= h["S"] else (-reach, 0.3)
-                    if (h["A"] + h["D"]) > 0.02:                       # sideways: the held key says which way
-                        lr = (-reach, reach) if (h["A"] > 0.02 and h["D"] > 0.02) else ((0.0, reach) if h["D"] > h["A"] else (-reach, 0.0))
-                    else:
-                        lr = (0.0, 0.0)
+                    # the key log predicts the step; the floor is searched in a window around that
+                    # prediction (a full scan from zero takes 3x longer and, on a periodic floor,
+                    # can lock onto the wrong repeat) plus an explicit zero-motion test for "blocked"
+                    win = self.args.floor_window / self.odo_scale
+                    pf = (h["W"] - h["S"]) * self.speed / self.odo_scale
+                    pl = (h["D"] - h["A"]) * self.speed / self.odo_scale
+                    if win > 0:
+                        fr = (pf - win, pf + win)
+                        lr = (pl - win, pl + win) if (h["A"] + h["D"]) > 0.02 else (0.0, 0.0)
+                    else:                                                # offline-style full scan
+                        reach = min(1.5 * self.speed * dt + 0.3, self.args.floor_max_step) / self.odo_scale
+                        fr = (-0.3, reach) if h["W"] >= h["S"] else (-reach, 0.3)
+                        if (h["A"] + h["D"]) > 0.02:
+                            lr = (-reach, reach) if (h["A"] > 0.02 and h["D"] > 0.02) else ((0.0, reach) if h["D"] > h["A"] else (-reach, 0.0))
+                        else:
+                            lr = (0.0, 0.0)
                     r = None
                     try:
-                        r = self.measure_step(g0, g, yaw0, pitch0, yaw1, pitch1, fr, lr)
+                        r = self.measure_step(g0, g, yaw0, pitch0, yaw1, pitch1, fr, lr, zero_test=win > 0)
                     except Exception as e:
                         self.errors += 1
                     if r is not None and r["score"] >= self.args.min_score:
@@ -557,7 +580,7 @@ class LiveMapper:
                             pos = pos + self.odo_scale * (ct * r["fwd"] * fwd_w + r["lat"] * right_w); hgt += self.odo_scale * r["fwd"] * stt; src = "floor"
                     else:
                         score = r["score"] if r else 0.0
-                        pos = pos + (h["W"] - h["S"]) * self.speed * fwd_w + (h["D"] - h["A"]) * self.speed * right_w; src = "keys"
+                        pos = pos + key_step; src = "keys"
                 self.counts[src] = self.counts.get(src, 0) + 1
             with self.lock:
                 for k, v in (("t_ns", int(t_ns)), ("x", float(pos[0])), ("y", float(hgt)), ("z", float(pos[1])), ("yaw", float(yaw1)), ("pitch", float(pitch1)),
@@ -580,6 +603,7 @@ class LiveMapper:
             self.odo_times.append(time.time() - t_proc)
             if len(self.odo_times) > 30:
                 self.odo_times.pop(0)
+            self.last_dt = (t_ns - prev[0]) * 1e-9 if prev is not None else 0.0
         self.finished_odo = True
 
     # ---- keyframes: DepthAnything + files, then hand to the worker
@@ -759,7 +783,8 @@ class LiveMapper:
                     backlog=self.n_kf - self.kf_done, building=False, last_build_s=(time.time() - self.last_build_t) if self.last_build_t else None,
                     frames=f"{self.n_processed} of {self.n_received}", odometry=f"floor {c['floor']} · keys {c['keys']} · still {c['still']} · blocked {c['blocked']}",
                     pitch0=f"{math.degrees(self.pitch0):+.1f}° {'locked' if self.pitch_locked else f'({len(self.pitch_votes)} votes)'}",
-                    camera=f"{self.cam_h:.2f} m", odometry_s=(float(np.mean(self.odo_times)) if self.odo_times else None), last_build=self.last_build_info,
+                    camera=f"{self.cam_h:.2f} m",
+                    odometry_s=(float(np.mean(self.odo_times)) if self.odo_times else None), frame_gap_s=round(self.last_dt, 2), last_build=self.last_build_info,
                     workers=(f"{len(self.remote_active())} remote ({self.remote_done} done) + local ({self.local_done} done)" if self.remote_seen else f"local ({self.local_done} done)"),
                     state=("finished" if self.finished_all else "stopping" if self.stopping else
                            (f"mapping ({self.args.toggle_key} pauses, {self.args.save_key} saves)" if self.capturing else
@@ -807,7 +832,7 @@ class LiveMapper:
     def run(self):
         a = self.args
         if self.replay:
-            self.source = StreamSource(Path(a.source), self.frames_q, speed=a.replay_speed, tail=a.tail, max_frames=a.max_frames)
+            self.source = StreamSource(Path(a.source), self.frames_q, speed=(1.0 if a.realtime else a.replay_speed), tail=a.tail, max_frames=a.max_frames, skip=a.replay_skip)
         else:
             self.source = ScreenSource(self.md / "stream", self.frames_q, fps=a.fps, width=a.width)
         if not a.no_planes:
@@ -920,13 +945,19 @@ def main():
     ap.add_argument("--replay-speed", type=float, default=0.0, help="replay pacing: 0 as fast as possible, 1 real time")
     ap.add_argument("--tail", action="store_true", help="with --source <dir>: the cartographer is writing it now, start at its end")
     ap.add_argument("--max-frames", type=int, default=None, help="replay only this many frames")
+    ap.add_argument("--replay-skip", type=int, default=1, help="replay every Nth frame (imitates the live odometer falling behind)")
+    ap.add_argument("--realtime", action="store_true", help="replay at the recorded pace and drop frames the odometer cannot keep up with, exactly as the live capture does")
+    ap.add_argument("--floor-max-dt", type=float, default=0.8, help="longer gaps between processed frames are bridged with the key log, not the floor (s)")
+    ap.add_argument("--floor-window", type=float, default=0.5, help="search the floor this far (m) either side of the step the keys predict, plus a zero-motion test; 0 scans the whole range like stream_map")
+    ap.add_argument("--floor-max-step", type=float, default=3.0, help="the floor search never looks farther than this per step (m); a periodic floor matches the wrong repeat beyond it")
     ap.add_argument("--fps", type=float, default=6.0); ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--fov", type=float, default=103.0)
     ap.add_argument("--cam-h", type=float, default=None, help="camera height (default: --from map's calibrated value, else 1.32)")
     ap.add_argument("--speed", type=float, default=5.5, help="the game's walking speed (m/s) for the key-log fallback")
     ap.add_argument("--pitch0", type=float, default=None, help="starting pitch in degrees (default: measured from vertical edges)")
     ap.add_argument("--kf-dist", type=float, default=1.0); ap.add_argument("--kf-turn", type=float, default=15.0)
-    ap.add_argument("--odo-width", type=int, default=640); ap.add_argument("--min-score", type=float, default=0.3)
+    ap.add_argument("--odo-width", type=int, default=480, help="frame width for the floor search (stream_map uses 640 offline; 480 keeps the live odometer near 3 frames a second)")
+    ap.add_argument("--min-score", type=float, default=0.3)
     ap.add_argument("--gun-grow", type=int, default=16)
     ap.add_argument("--tilt-margin", type=float, default=0.04, help="a sloped floor must beat the level one by this much consensus before the slope is believed (0 keeps the floor flat)")
     ap.add_argument("--tilt-every", type=int, default=3, help="test the floor's slope every this many measured steps")
