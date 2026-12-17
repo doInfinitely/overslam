@@ -34,6 +34,7 @@ keeps the log-only path as burst_poses_log.npy.
 from __future__ import annotations
 
 import argparse
+import time
 import json
 import math
 import shutil
@@ -86,19 +87,25 @@ def main():
         bundled = np.load(src).astype(np.float64)
         poses0[:, 3] = bundled[:, 3]
     n = len(poses0)
-    pm_args = argparse.Namespace(tol=args.plane_tol, fuse=args.fuse, fuse_share=0.85, block=8, res=1280, d_max=15.0, fov=args.fov,
-                                 min_px=600, flow_scale=False, wall_slope=0.88, rebuild=False, tracker_y=False, cam_h=args.cam_h, work=640,
-                                 max_planes=40, no_contact=False, no_lines=False,
-                                 veto_closer=0.8, veto_rel=0.2, veto_abs=0.5, veto_min=6, veto_frac=0.25, contact_vp_deg=30.0,
-                                 no_stereo=False, stereo_min=8, stereo_spread=0.12)
+    # plane_model's own defaults, so the cache signature is the one plane_model.py writes
+    pm_args = PM.default_args(tol=args.plane_tol, fuse=args.fuse, fov=args.fov, cam_h=args.cam_h)
     # camera-frame geometry of every burst (built or read from plane_model's cache)
     recs_cam = {}
     hints = {}
+    misses = [b for b in range(n) if (md / "frames" / f"burst_{b:04d}" / "depth.npz").exists() and not PM.cache_hit(md, b, pm_args)]
+    if misses:
+        print(f"planes cache: {len(misses)} of {n} keyframes are not built for these settings; building them now "
+              f"(about 40 s each, ~{len(misses) * 40 / 60:.0f} min) - plane_model.py would do the same", flush=True)
+    t_build = time.time(); n_built = 0
     for b in range(n):
+        miss = b in misses
         try:
-            rec = PM.burst_planes(md, b, poses0[b], pm_args, log=lambda s: None)
+            rec = PM.burst_planes(md, b, poses0[b], pm_args, log=print if miss else (lambda s: None))
         except SystemExit:
             rec = None
+        if miss:
+            n_built += 1
+            print(f"  built {n_built}/{len(misses)}  ({time.time() - t_build:.0f}s)", flush=True)
         if rec is None:
             continue
         z = np.load(md / "planes_cache" / f"burst_{b:04d}.npz", allow_pickle=False)

@@ -72,7 +72,7 @@ def load_mask(md, H, W):
     return m
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--map", default="kingsrow2"); ap.add_argument("--maps-dir", default="maps")
     ap.add_argument("--fov", type=float, default=103.0)
@@ -89,7 +89,89 @@ def main():
     ap.add_argument("--max-fix", type=float, default=12.0, help="accept the matches' relative rotation when it is within this many degrees of the track's")
     ap.add_argument("--features", type=int, default=4000)
     ap.add_argument("--verbose", action="store_true")
-    args = ap.parse_args()
+    return ap
+
+
+def default_args(**over):
+    args = build_parser().parse_args([])
+    for k, v in over.items():
+        setattr(args, k, v)
+    return args
+
+
+def keyframe_cam(pose, cam_h, K):
+    """Camera record of a keyframe pose (x, y, z, yaw, pitch) for pair_points."""
+    C = np.array([pose[0], cam_h, pose[2]])
+    R = rot_world_to_cam(float(pose[3]), float(pose[4]))
+    return dict(C=C, R=R, P=K @ np.hstack([R, -R @ C[:, None]]), yaw=float(pose[3]))
+
+
+def pair_points(ca, cb, fa, fb, K, Ki, bf, args):
+    """Triangulated matches between keyframe a and keyframe b: feats (pts, des) and camera
+    records from keyframe_cam.  Returns None (too few) or a dict with Xa/Xb (points in each
+    camera's frame), xa/xb (pixels), ia/ib (feature indices), par, err, X (world), base,
+    refined (relative rotation taken from the matches) and rot_diff."""
+    base = float(np.linalg.norm(cb["C"] - ca["C"]))
+    turn = abs((math.degrees(cb["yaw"] - ca["yaw"]) + 180) % 360 - 180)
+    if not (args.min_base <= base <= args.max_base) or turn > args.max_turn:
+        return None
+    pa, da = fa; pb, db = fb
+    if da is None or db is None or len(pa) < 20 or len(pb) < 20:
+        return None
+    m = bf.knnMatch(da, db, k=2)
+    good = [mm[0] for mm in m if len(mm) == 2 and mm[0].distance < args.ratio * mm[1].distance]
+    if len(good) < 12:
+        return None
+    ia = np.array([g_.queryIdx for g_ in good]); ib = np.array([g_.trainIdx for g_ in good])
+    xa = pa[ia]; xb = pb[ib]
+    # relative pose the track predicts (X_b = R_rel X_a + t_rel)
+    R_rel = cb["R"] @ ca["R"].T; t_rel = cb["R"] @ (ca["C"] - cb["C"])
+    # the matches themselves fix the relative rotation and the direction of the
+    # step far better than a 1-degree mouse track; the odometry gives the length
+    refined = False; rot_diff = float("nan")
+    E, inl = cv2.findEssentialMat(xa, xb, K, method=cv2.RANSAC, prob=0.999, threshold=1.5)
+    if E is not None and E.shape == (3, 3) and inl is not None and inl.sum() >= 15:
+        n_in, R_est, t_est, pose_inl = cv2.recoverPose(E, xa, xb, K, mask=inl.copy())
+        t_est = t_est.ravel()
+        rd = math.degrees(math.acos(min(1.0, max(-1.0, (np.trace(R_est @ R_rel.T) - 1) / 2))))
+        dir_diff = math.degrees(math.acos(min(1.0, max(-1.0, float(t_est @ t_rel) / max(np.linalg.norm(t_rel), 1e-9)))))
+        if n_in >= 15 and rd < args.max_fix and dir_diff < 30.0:
+            R_rel, t_rel = R_est, t_est * base
+            refined = True; rot_diff = rd
+            ok = pose_inl.ravel() > 0
+    if not refined:
+        tx = np.array([[0, -t_rel[2], t_rel[1]], [t_rel[2], 0, -t_rel[0]], [-t_rel[1], t_rel[0], 0]])
+        F = Ki.T @ (tx @ R_rel) @ Ki
+        ha = np.c_[xa, np.ones(len(xa))]; hb = np.c_[xb, np.ones(len(xb))]
+        l_b = ha @ F.T
+        d_epi = np.abs(np.sum(hb * l_b, 1)) / np.maximum(np.hypot(l_b[:, 0], l_b[:, 1]), 1e-9)
+        ok = d_epi < args.epi
+    if ok.sum() < 8:
+        return None
+    xa, xb = xa[ok], xb[ok]; ia, ib = ia[ok], ib[ok]
+    # triangulate in camera a's frame, then express in b's
+    P_a = K @ np.hstack([np.eye(3), np.zeros((3, 1))]); P_b = K @ np.hstack([R_rel, t_rel[:, None]])
+    Xh = cv2.triangulatePoints(P_a, P_b, xa.T, xb.T)
+    Xa = (Xh[:3] / Xh[3]).T; Xb = (R_rel @ Xa.T).T + t_rel
+    X = (ca["R"].T @ Xa.T).T + ca["C"]
+    front = (Xa[:, 2] > 0.5) & (Xb[:, 2] > 0.5) & (Xa[:, 2] < args.z_max)
+    # reprojection
+    pa_ = (K @ Xa.T).T; pa_ = pa_[:, :2] / np.maximum(pa_[:, 2:3], 1e-9)
+    pb_ = (K @ Xb.T).T; pb_ = pb_[:, :2] / np.maximum(pb_[:, 2:3], 1e-9)
+    err = np.maximum(np.linalg.norm(pa_ - xa, axis=1), np.linalg.norm(pb_ - xb, axis=1))
+    # parallax angle between the two rays
+    ra = (X - ca["C"]); rb = (X - cb["C"])
+    cosang = np.sum(ra * rb, 1) / np.maximum(np.linalg.norm(ra, axis=1) * np.linalg.norm(rb, axis=1), 1e-9)
+    par = np.degrees(np.arccos(np.clip(cosang, -1, 1)))
+    keep = front & (err < args.reproj) & (par >= args.parallax)
+    if keep.sum() < 5:
+        return None
+    return dict(Xa=Xa[keep], Xb=Xb[keep], xa=xa[keep], xb=xb[keep], ia=ia[keep], ib=ib[keep], par=par[keep], err=err[keep],
+                X=X[keep], base=base, n_good=len(good), n_ok=int(ok.sum()), refined=refined, rot_diff=rot_diff)
+
+
+def main():
+    args = build_parser().parse_args()
 
     md = Path(args.maps_dir) / args.map
     if args.cam_h is None:
@@ -115,9 +197,7 @@ def main():
         g = cv2.imread(str(md / "frames" / f"burst_{b:04d}" / "f00.jpg"), cv2.IMREAD_GRAYSCALE)
         kp, des = sift.detectAndCompute(g, use_mask)
         feats[b] = (np.array([k.pt for k in kp], np.float64).reshape(-1, 2), des)
-        C = np.array([poses[b, 0], args.cam_h, poses[b, 2]])
-        R = rot_world_to_cam(float(poses[b, 3]), float(poses[b, 4]))
-        cams[b] = dict(C=C, R=R, P=K @ np.hstack([R, -R @ C[:, None]]), yaw=float(poses[b, 3]))
+        cams[b] = keyframe_cam(poses[b], args.cam_h, K)
     print(f"features: median {int(np.median([len(f[0]) for f in feats.values()]))} per keyframe  ({time.time() - t0:.0f}s)")
 
     per_kf = {b: [] for b in bursts}
@@ -128,63 +208,13 @@ def main():
         for b in bursts:
             if not (0 < idx[b] - idx[a] <= args.span):
                 continue
-            ca, cb = cams[a], cams[b]
-            base = float(np.linalg.norm(cb["C"] - ca["C"]))
-            turn = abs((math.degrees(cb["yaw"] - ca["yaw"]) + 180) % 360 - 180)
-            if not (args.min_base <= base <= args.max_base) or turn > args.max_turn:
+            r = pair_points(cams[a], cams[b], feats[a], feats[b], K, Ki, bf, args)
+            if r is None:
                 continue
-            pa, da = feats[a]; pb, db = feats[b]
-            if da is None or db is None or len(pa) < 20 or len(pb) < 20:
-                continue
-            m = bf.knnMatch(da, db, k=2)
-            good = [mm[0] for mm in m if len(mm) == 2 and mm[0].distance < args.ratio * mm[1].distance]
-            if len(good) < 12:
-                continue
-            ia = np.array([g_.queryIdx for g_ in good]); ib = np.array([g_.trainIdx for g_ in good])
-            xa = pa[ia]; xb = pb[ib]
-            # relative pose the track predicts (X_b = R_rel X_a + t_rel)
-            R_rel = cb["R"] @ ca["R"].T; t_rel = cb["R"] @ (ca["C"] - cb["C"])
-            # the matches themselves fix the relative rotation and the direction of the
-            # step far better than a 1-degree mouse track; the odometry gives the length
-            refined = False
-            E, inl = cv2.findEssentialMat(xa, xb, K, method=cv2.RANSAC, prob=0.999, threshold=1.5)
-            if E is not None and E.shape == (3, 3) and inl is not None and inl.sum() >= 15:
-                n_in, R_est, t_est, pose_inl = cv2.recoverPose(E, xa, xb, K, mask=inl.copy())
-                t_est = t_est.ravel()
-                rot_diff = math.degrees(math.acos(min(1.0, max(-1.0, (np.trace(R_est @ R_rel.T) - 1) / 2))))
-                dir_diff = math.degrees(math.acos(min(1.0, max(-1.0, float(t_est @ t_rel) / max(np.linalg.norm(t_rel), 1e-9)))))
-                if n_in >= 15 and rot_diff < args.max_fix and dir_diff < 30.0:
-                    R_rel, t_rel = R_est, t_est * base
-                    refined = True
-                    fixes.append(rot_diff)
-                    ok = pose_inl.ravel() > 0
-            if not refined:
-                tx = np.array([[0, -t_rel[2], t_rel[1]], [t_rel[2], 0, -t_rel[0]], [-t_rel[1], t_rel[0], 0]])
-                F = Ki.T @ (tx @ R_rel) @ Ki
-                ha = np.c_[xa, np.ones(len(xa))]; hb = np.c_[xb, np.ones(len(xb))]
-                l_b = ha @ F.T
-                d_epi = np.abs(np.sum(hb * l_b, 1)) / np.maximum(np.hypot(l_b[:, 0], l_b[:, 1]), 1e-9)
-                ok = d_epi < args.epi
-            if ok.sum() < 8:
-                continue
-            xa, xb = xa[ok], xb[ok]; ia, ib = ia[ok], ib[ok]
-            # triangulate in camera a's frame, then express in b's
-            P_a = K @ np.hstack([np.eye(3), np.zeros((3, 1))]); P_b = K @ np.hstack([R_rel, t_rel[:, None]])
-            Xh = cv2.triangulatePoints(P_a, P_b, xa.T, xb.T)
-            Xa = (Xh[:3] / Xh[3]).T; Xb = (R_rel @ Xa.T).T + t_rel
-            X = (ca["R"].T @ Xa.T).T + ca["C"]
-            front = (Xa[:, 2] > 0.5) & (Xb[:, 2] > 0.5) & (Xa[:, 2] < args.z_max)
-            # reprojection
-            pa_ = (K @ Xa.T).T; pa_ = pa_[:, :2] / np.maximum(pa_[:, 2:3], 1e-9)
-            pb_ = (K @ Xb.T).T; pb_ = pb_[:, :2] / np.maximum(pb_[:, 2:3], 1e-9)
-            err = np.maximum(np.linalg.norm(pa_ - xa, axis=1), np.linalg.norm(pb_ - xb, axis=1))
-            # parallax angle between the two rays
-            ra = (X - ca["C"]); rb = (X - cb["C"])
-            cosang = np.sum(ra * rb, 1) / np.maximum(np.linalg.norm(ra, axis=1) * np.linalg.norm(rb, axis=1), 1e-9)
-            par = np.degrees(np.arccos(np.clip(cosang, -1, 1)))
-            keep = front & (err < args.reproj) & (par >= args.parallax)
-            if keep.sum() < 5:
-                continue
+            Xa, Xb, xa, xb, ia, ib, par, err, X = r["Xa"], r["Xb"], r["xa"], r["xb"], r["ia"], r["ib"], r["par"], r["err"], r["X"]
+            keep = np.ones(len(Xa), bool); base = r["base"]; good = range(r["n_good"]); ok = np.ones(r["n_ok"], bool); refined = r["refined"]
+            if refined:
+                fixes.append(r["rot_diff"])
             n_pairs += 1; n_pts += int(keep.sum())
             links.append(np.c_[np.full(keep.sum(), a), ia[keep], np.full(keep.sum(), b), ib[keep], X[keep]])
             per_kf[a].append(np.c_[Xa[keep], xa[keep], par[keep], err[keep], np.full(keep.sum(), b)])

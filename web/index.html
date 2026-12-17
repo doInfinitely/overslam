@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>overslam map</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #17171e; color: #e6e6ea; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; overflow: hidden; }
+  canvas#view { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  #panel { position: fixed; top: 10px; left: 10px; width: 300px; max-height: calc(100vh - 20px); overflow: auto; background: rgba(20,20,28,.82); border: 1px solid #33333f; border-radius: 6px; padding: 10px 12px; backdrop-filter: blur(4px); }
+  #panel h1 { font-size: 13px; margin: 0 0 6px; font-weight: 600; letter-spacing: .02em; color: #fff; }
+  #panel .row { display: flex; justify-content: space-between; gap: 8px; }
+  #panel .row span:first-child { color: #9a9aa6; }
+  #panel .sec { margin-top: 8px; padding-top: 8px; border-top: 1px solid #2a2a36; }
+  #panel .big { font-size: 14px; color: #fff; }
+  .btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  button { background: #2a2a38; color: #e6e6ea; border: 1px solid #3c3c4c; border-radius: 4px; padding: 4px 8px; font: inherit; cursor: pointer; }
+  button:hover { background: #363648; }
+  button.on { background: #ffb030; color: #1a1a1a; border-color: #ffb030; }
+  button kbd { color: inherit; opacity: .6; font: inherit; margin-left: 4px; }
+  #frame { position: fixed; right: 10px; bottom: 10px; width: 320px; border: 1px solid #33333f; border-radius: 4px; background: #000; display: none; }
+  #frame.show { display: block; }
+  #help { position: fixed; right: 10px; top: 10px; width: 330px; background: rgba(20,20,28,.88); border: 1px solid #33333f; border-radius: 6px; padding: 10px 12px; display: none; white-space: pre; color: #c8c8d2; }
+  #help.show { display: block; }
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: rgba(20,20,28,.9); border: 1px solid #3c3c4c; border-radius: 4px; padding: 6px 12px; opacity: 0; transition: opacity .3s; pointer-events: none; }
+  #toast.show { opacity: 1; }
+  .src-floor { color: #69f0ae } .src-keys { color: #ffb030 } .src-still { color: #9a9aa6 } .src-blocked { color: #ff5a46 } .src-replay, .src-end, .src-start { color: #4fc3f7 }
+  #wps { margin: 4px 0 0; padding-left: 16px; color: #c8c8d2; }
+  #wps li.next { color: #ffb030 }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="panel">
+  <h1 id="title">overslam map</h1>
+  <div class="row"><span>Mei</span><span id="mei">—</span></div>
+  <div class="row"><span>odometry</span><span id="odo">—</span></div>
+  <div class="row"><span>model</span><span id="model">—</span></div>
+  <div class="row"><span>build</span><span id="build">—</span></div>
+  <div class="row"><span>camera</span><span id="cam">—</span></div>
+  <div id="status"></div>
+  <div class="btns">
+    <button id="bSnap" title="jump to Mei's position and heading">snap to Mei<kbd>T</kbd></button>
+    <button id="bFollow" title="ride along with Mei">follow<kbd>G</kbd></button>
+    <button id="bOver" title="look down on Mei from above">overhead<kbd>O</kbd></button>
+    <button id="bMode" title="colour: frame / surface / keyframe">colours<kbd>M</kbd></button>
+    <button id="bFog" title="fade out beyond 60 m">fog<kbd>F</kbd></button>
+    <button id="bPath" title="walked path and keyframe cameras">path<kbd>P</kbd></button>
+    <button id="bFrame" title="what Mei sees">frame<kbd>V</kbd></button>
+    <button id="bSpawn" title="back to the spawn, looking north">spawn<kbd>R</kbd></button>
+    <button id="bHelp">keys<kbd>?</kbd></button>
+  </div>
+  <div class="sec" id="wpsec" style="display:none"><div class="row"><span>waypoints</span><span id="wpn"></span></div><ol id="wps"></ol></div>
+</div>
+<img id="frame" alt="Mei's view">
+<div id="help">click the view to grab the mouse (Esc releases)
+mouse        look
+W A S D      move     Space / C   up / down
+Shift        4x speed     wheel   speed
+T            snap to Mei      G   follow Mei
+O            overhead view    R   spawn, looking north
+M            colours: frame / surface / keyframe
+F fog   P path   V Mei's frame   B back-face culling
+1..9, 0      jump to keyframe 1..10
+H            copy the camera pose to the clipboard
+?            this help</div>
+<div id="toast"></div>
+<script type="module" src="/web/app.js"></script>
+</body>
+</html>

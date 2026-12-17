@@ -270,16 +270,35 @@ def lines_heading(segs, region, K, pitch, min_inl=15, min_share=0.4):
     return np.array([-math.sin(math.radians(th)), 0.0, math.cos(math.radians(th))])
 
 
+def cache_sig(md, b, args):
+    """What the per-keyframe cache entry depends on: the detection settings, the camera
+    height and the stereo points' file time.  A different signature means a rebuild
+    (about 40 s per keyframe)."""
+    sp0 = md / "frames" / f"burst_{b:04d}" / "stereo.npz"
+    return json.dumps(dict(tol=args.tol, fuse=args.fuse, share=args.fuse_share, block=args.block, res=args.res,
+                           d_max=args.d_max, fov=args.fov, min_px=args.min_px,
+                           flow=args.flow_scale, wall_slope=args.wall_slope, cam_h=round(float(args.cam_h), 4),
+                           cvp=args.contact_vp_deg, st=(0 if args.no_stereo or not sp0.exists() else int(sp0.stat().st_mtime)),
+                           smin=args.stereo_min, ssp=args.stereo_spread, v=20))
+
+
+def cache_hit(md, b, args):
+    """True when burst_planes would read this keyframe from the cache instead of rebuilding."""
+    cache = md / "planes_cache" / f"burst_{b:04d}.npz"
+    if args.rebuild or not cache.exists():
+        return False
+    try:
+        z = np.load(cache, allow_pickle=False)
+        return str(z["sig"]) == cache_sig(md, b, args)
+    except Exception:
+        return False
+
+
 def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
     """Planes of one burst as world-space quads.  The camera-frame geometry
     is cached; the pose is applied on load, so a new path costs seconds."""
     cache = md / "planes_cache" / f"burst_{b:04d}.npz"
-    sp0 = md / "frames" / f"burst_{b:04d}" / "stereo.npz"
-    sig = json.dumps(dict(tol=args.tol, fuse=args.fuse, share=args.fuse_share, block=args.block, res=args.res,
-                          d_max=args.d_max, fov=args.fov, min_px=args.min_px,
-                          flow=args.flow_scale, wall_slope=args.wall_slope, cam_h=round(float(args.cam_h), 4),
-                          cvp=args.contact_vp_deg, st=(0 if args.no_stereo or not sp0.exists() else int(sp0.stat().st_mtime)),
-                          smin=args.stereo_min, ssp=args.stereo_spread, v=20))
+    sig = cache_sig(md, b, args)
     if cache.exists() and not args.rebuild:
         z = np.load(cache, allow_pickle=False)
         if str(z["sig"]) == sig:
