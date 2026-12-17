@@ -21,6 +21,14 @@ What runs, and where:
                done so far -> planes_world.npz, at most every --build-every seconds
   viewer       map_server.py on --port with the live pose, path and frame
 
+Start and stop from inside the game: launch it, switch to the game, tap F10 to start the
+capture (the server and the input tail are already up), tap F10 again to stop.  Nothing
+of the desktop gets recorded.  --no-wait starts the capture at once.
+
+Spare machines: planes_remote.py on any box that can reach this server pulls keyframes,
+runs the same stereo + plane work and posts the results back; the local worker then
+only merges.  zanbatou (16 cores) turns the backlog into about one keyframe a second.
+
 Replay, for testing without the game:
   live_map.py --map kr3_live --maps-dir D:\\maps --from kingsrow3 --source D:\\maps\\kingsrow3\\stream --log D:\\caps\\input3.jsonl
 
@@ -79,7 +87,7 @@ class InputTail:
         self.f = open(path, "r", encoding="utf-8", errors="replace")
         if not from_start:
             self.f.seek(0, 2)
-        self.stop_key = stop_key; self.stop_requested = False
+        self.stop_key = stop_key; self.stop_requested = False; self.key_presses = 0
         self.lock = threading.Lock()
         self.mt = np.zeros(1 << 16, np.int64); self.mcx = np.zeros(1 << 16, np.int64); self.mcy = np.zeros(1 << 16, np.int64); self.mn = 0
         self.keys = []                      # (t_ns, name, down)
@@ -119,7 +127,7 @@ class InputTail:
                     if name in MOVE_KEYS:
                         keys.append((int(m.group(1)), name, down))
                     elif name == self.stop_key and down:
-                        self.stop_requested = True
+                        self.stop_requested = True; self.key_presses += 1
         with self.lock:
             n = len(ts)
             if n:
@@ -261,20 +269,14 @@ class StreamSource(threading.Thread):
 
 # ----------------------------------------------------------------------------- the planes worker (own process)
 def planes_worker(md, cam_h, fov, span, build_every, map_name, in_q, out_q):
-    """Per keyframe: stereo points against the previous keyframes, plane_model.burst_planes;
-    then, when due, the merge over everything done -> planes_world.npz."""
+    """The local worker process.  Messages from the main process: ("job", k) do the stereo
+    and planes of keyframe k here; ("remote_done", k) a remote worker did it; None finish.
+    Whenever something is new and the last merge is old enough, the whole merge (veto,
+    floaters, merge) runs over everything done -> planes_world.npz."""
     import plane_model as PM
-    import stereo_points as SP
-    try:
-        cv2.setNumThreads(max(1, (os.cpu_count() or 4) // 2))      # leave cores to the odometry
-    except Exception:
-        pass
+    import planes_work as PW
     md = Path(md)
-    pm_args = PM.default_args(cam_h=cam_h, fov=fov)
-    s_args = SP.default_args(cam_h=cam_h, fov=fov, span=span)
-    quiet = lambda s: None
-    sift = cv2.SIFT_create(nfeatures=s_args.features); bf = cv2.BFMatcher(cv2.NORM_L2)
-    feats, cams, K, Ki, use_mask = {}, {}, None, None, None
+    kw = PW.KeyframeWorker(md, cam_h, fov, span, cv_threads=max(1, (os.cpu_count() or 4) // 2))
     done = []; dirty = False; last_build = 0.0; build_s = 0.0; finishing = False
     out_q.put(("hello", os.getpid()))
 
@@ -291,10 +293,10 @@ def planes_worker(md, cam_h, fov, span, build_every, map_name, in_q, out_q):
         poses = poses_now()
         if poses is None or not done:
             return
-        ks = [k for k in sorted(done) if k < len(poses)]
+        ks = [k for k in sorted(set(done)) if k < len(poses)]
         t0 = time.time()
         try:
-            world = PM.build_world(md, ks, poses, np.ones(len(poses)), pm_args, log=quiet)
+            world = PM.build_world(md, ks, poses, np.ones(len(poses)), kw.pm_args, log=lambda s_: None)
         except Exception as e:
             out_q.put(("error", -1, f"build: {e!r}")); dirty = False; last_build = time.time(); return
         if world is not None:
@@ -313,43 +315,17 @@ def planes_worker(md, cam_h, fov, span, build_every, map_name, in_q, out_q):
             finishing = True
         elif item == "idle":
             pass
-        else:
-            k = int(item)
-            t0 = time.time()
+        elif item[0] == "remote_done":
+            done.append(int(item[1])); dirty = True
+        elif item[0] == "job":
+            k = int(item[1])
             try:
                 poses = poses_now()
-                g = cv2.imread(str(md / "frames" / f"burst_{k:04d}" / "f00.jpg"), cv2.IMREAD_GRAYSCALE)
-                if g is None or poses is None or k >= len(poses):
-                    raise RuntimeError("keyframe not on disk yet")
-                if K is None:
-                    H, W = g.shape
-                    K = G.intrinsics(G.focal_from_fov(fov, W), W, H); Ki = np.linalg.inv(K)
-                    use_mask = (~SP.load_mask(md, H, W)).astype(np.uint8) * 255
-                kp, des = sift.detectAndCompute(g, use_mask)
-                feats[k] = (np.array([p.pt for p in kp], np.float64).reshape(-1, 2), des)
-                cams[k] = SP.keyframe_cam(poses[k], cam_h, K)
-                pts = []
-                for j in range(max(0, k - span), k):
-                    if j not in feats:
-                        continue
-                    r = SP.pair_points(cams[j], cams[k], feats[j], feats[k], K, Ki, bf, s_args)
-                    if r is not None:
-                        pts.append(np.c_[r["Xb"], r["xb"], r["par"], r["err"], np.full(len(r["Xb"]), j)])
-                n_st = 0
-                sp = md / "frames" / f"burst_{k:04d}" / "stereo.npz"
-                if pts:
-                    arr = np.concatenate(pts); n_st = len(arr)
-                    np.savez_compressed(sp, xc=arr[:, :3].astype(np.float32), uv=arr[:, 3:5].astype(np.float32),
-                                        parallax=arr[:, 5].astype(np.float32), err=arr[:, 6].astype(np.float32), partner=arr[:, 7].astype(np.int32))
-                elif sp.exists():
-                    sp.unlink()
-                for old in [j for j in feats if j < k - span]:
-                    feats.pop(old, None)
-                rec = PM.burst_planes(md, k, poses[k], pm_args, log=quiet)
+                if poses is None:
+                    raise RuntimeError("no poses on disk yet")
+                r = kw.run(k, poses)
                 done.append(k); dirty = True
-                out_q.put(("done", k, int(len(rec["planes"])) if rec is not None else 0, n_st, time.time() - t0))
-            except SystemExit as e:
-                done.append(k); out_q.put(("done", k, 0, 0, time.time() - t0))
+                out_q.put(("done", k, r["n_planes"], r["n_stereo"], r["seconds"], "local"))
             except Exception as e:
                 out_q.put(("error", k, repr(e)))
         pending = in_q.qsize() if hasattr(in_q, "qsize") else 0
@@ -410,6 +386,12 @@ class LiveMapper:
         self.errors = 0
         self.worker = None; self.w_in = None; self.w_out = None
         self.last_kf_pose = None
+        # the job board: keyframes waiting for their planes, claimed (by "local" or a remote
+        # worker), done; remote workers pull through /api/work/* on the map server
+        self.jlock = threading.Lock()
+        self.jobs_pending = []; self.jobs_claimed = {}; self.jobs_done = set()
+        self.remote_seen = {}; self.remote_done = 0; self.local_done = 0; self.job_fails = {}
+        self.kf_written_all = False; self.worker_closed = False; self.started = False
         self.odo = None; self.valid1280 = None; self.K1280 = None; self.Wo = args.odo_width
         self.odo_times = []
 
@@ -622,10 +604,103 @@ class LiveMapper:
             atomic_save(self.md / "burst_poses.npy", P)
             atomic_save(self.md / "trajectory.npy", P[:, [0, 2]])
             if self.w_in is not None and "da_raw" in arrs:
-                self.w_in.put(k)
+                with self.jlock:
+                    self.jobs_pending.append(k)
             k += 1
+        self.kf_written_all = True
+
+    # ---- the job board
+    REMOTE_ACTIVE_S = 180.0; CLAIM_TIMEOUT_S = 300.0        # a remote worker is busy for a minute or more per keyframe
+
+    def remote_active(self):
+        now = time.time()
+        return [w for w, t in self.remote_seen.items() if now - t < self.REMOTE_ACTIVE_S]
+
+    def job_pump(self):
+        """Give stale remote claims back; hand jobs to the local worker when no remote worker
+        is around; close the worker when everything is done."""
+        if self.w_in is None:
+            return
+        now = time.time()
+        with self.jlock:
+            for k, (w, t) in list(self.jobs_claimed.items()):
+                if w != "local" and now - t > self.CLAIM_TIMEOUT_S:
+                    self.jobs_claimed.pop(k); self.jobs_pending.insert(0, k)
+            local_busy = any(w == "local" for w, _ in self.jobs_claimed.values())
+            if self.jobs_pending and not local_busy:
+                # jobs that failed remotely twice are done here; otherwise local works only without remote workers
+                mine = [k for k in self.jobs_pending if self.job_fails.get(k, 0) >= 2]
+                if mine or not self.remote_active():
+                    k = (mine or self.jobs_pending)[0]; self.jobs_pending.remove(k); self.jobs_claimed[k] = ("local", now)
+                    self.w_in.put(("job", k))
+            if self.kf_written_all and not self.jobs_pending and not self.jobs_claimed and not self.worker_closed:
+                self.worker_closed = True; self.w_in.put(None)
+
+    def work_claim(self, worker):
+        """A remote worker asks for a keyframe: the oldest pending one, with what it needs to know."""
+        with self.jlock:
+            self.remote_seen[worker] = time.time()
+            avail = [k for k in self.jobs_pending if self.job_fails.get(k, 0) < 2]
+            if not avail:
+                return None
+            k = avail[0]; self.jobs_pending.remove(k); self.jobs_claimed[k] = (worker, time.time())
+            poses = list(self.poses)
+        prev = [j for j in range(max(0, k - self.args.span), k)]
+        return dict(k=k, pose=[float(v) for v in poses[k]] if k < len(poses) else None, prev=prev, n_poses=len(poses),
+                    cam_h=self.cam_h, fov=self.args.fov, span=self.args.span, map=self.args.map)
+
+    def work_file(self, rel):
+        """Bytes of a map file a remote worker may read."""
+        rel = rel.replace("\\", "/").lstrip("/")
+        ok = rel in ("masks.npz", "calibration.json", "burst_poses.npy", "floor_speed.json") or \
+            (rel.startswith("frames/burst_") and rel.split("/")[-1] in ("f00.jpg", "depth.npz") and ".." not in rel)
+        if not ok:
+            return None
+        p = self.md / rel
+        if not p.is_file():
+            return None
+        return p.read_bytes()
+
+    def work_result(self, k, worker, meta, blob):
+        """A remote worker posts keyframe k's cache entry and stereo file (a zip)."""
+        import io, zipfile
+        k = int(k)
+        if str(meta.get("failed", "")) not in ("", "0", "False"):
+            with self.jlock:
+                self.jobs_claimed.pop(k, None); self.job_fails[k] = self.job_fails.get(k, 0) + 1
+                if k not in self.jobs_done:
+                    self.jobs_pending.insert(0, k)
+                self.remote_seen[worker] = time.time()
+            self.worker_msgs.append(f"keyframe {k} failed on {worker}: {meta.get('error', '')[:120]}")
+            self.errors += 1
+            return dict(ok=True, k=k, requeued=True)
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            names = set(zf.namelist())
+            if "cache.npz" not in names:
+                raise ValueError("no cache.npz in the result")
+            cdir = self.md / "planes_cache"; cdir.mkdir(exist_ok=True)
+            tmp = cdir / f"burst_{k:04d}.tmp.npz"; tmp.write_bytes(zf.read("cache.npz")); os.replace(tmp, cdir / f"burst_{k:04d}.npz")
+            sp = self.md / "frames" / f"burst_{k:04d}" / "stereo.npz"
+            if "stereo.npz" in names:
+                tmp = sp.with_suffix(".tmp.npz"); tmp.write_bytes(zf.read("stereo.npz")); os.replace(tmp, sp)
+                import planes_work as PW
+                PW.set_mtime(sp, meta.get("stereo_mtime"))
+            elif sp.exists():
+                sp.unlink()
+        with self.jlock:
+            self.jobs_claimed.pop(k, None); self.jobs_done.add(k); self.remote_done += 1
+            self.remote_seen[worker] = time.time()
+        self.kf_done += 1
         if self.w_in is not None:
-            self.w_in.put(None)
+            self.w_in.put(("remote_done", k))
+        self.worker_msgs.append(f"keyframe {k} by {worker}: {meta.get('n_planes')} planes, {meta.get('n_stereo')} stereo points ({float(meta.get('seconds', 0)):.0f}s)")
+        return dict(ok=True, k=k)
+
+    def work_status(self):
+        with self.jlock:
+            return dict(pending=len(self.jobs_pending), claimed=len(self.jobs_claimed), done=len(self.jobs_done) + self.local_done,
+                        remote_workers=self.remote_active(), remote_done=self.remote_done, local_done=self.local_done,
+                        keyframes=self.n_kf, finished=self.finished_all, state=("waiting for " + self.args.stop_key) if not self.started else ("stopping" if self.stopping else "mapping"))
 
     def worker_pump(self):
         if self.w_out is None:
@@ -636,7 +711,9 @@ class LiveMapper:
             except queue.Empty:
                 break
             if m[0] == "done":
-                self.kf_done += 1
+                self.kf_done += 1; self.local_done += 1
+                with self.jlock:
+                    self.jobs_claimed.pop(int(m[1]), None); self.jobs_done.add(int(m[1]))
                 self.worker_msgs.append(f"keyframe {m[1]}: {m[2]} planes, {m[3]} stereo points ({m[4]:.0f}s)")
             elif m[0] == "built":
                 self.builds += 1; self.last_build_t = time.time()
@@ -644,6 +721,9 @@ class LiveMapper:
                 print(f"  map built: {self.last_build_info}", flush=True)
             elif m[0] == "error":
                 self.errors += 1; print(f"  worker error (keyframe {m[1]}): {m[2]}", flush=True)
+                if m[1] >= 0:
+                    with self.jlock:
+                        self.jobs_claimed.pop(int(m[1]), None); self.jobs_done.add(int(m[1]))
             elif m[0] == "finished":
                 self.finished_all = True
             elif m[0] == "hello":
@@ -671,7 +751,9 @@ class LiveMapper:
                     backlog=self.n_kf - self.kf_done, building=False, last_build_s=(time.time() - self.last_build_t) if self.last_build_t else None,
                     frames=f"{self.n_processed} of {self.n_received}", odometry=f"floor {c['floor']} · keys {c['keys']} · still {c['still']} · blocked {c['blocked']}",
                     pitch0=f"{math.degrees(self.pitch0):+.1f}° {'locked' if self.pitch_locked else f'({len(self.pitch_votes)} votes)'}",
-                    camera=f"{self.cam_h:.2f} m", odometry_s=(float(np.mean(self.odo_times)) if self.odo_times else None), last_build=self.last_build_info, state=("finished" if self.finished_all else "stopping" if self.stopping else "mapping"),
+                    camera=f"{self.cam_h:.2f} m", odometry_s=(float(np.mean(self.odo_times)) if self.odo_times else None), last_build=self.last_build_info,
+                    workers=(f"{len(self.remote_active())} remote ({self.remote_done} done) + local ({self.local_done} done)" if self.remote_seen else f"local ({self.local_done} done)"),
+                    state=("finished" if self.finished_all else "stopping" if self.stopping else ("mapping" if self.started else f"waiting: tap {self.args.stop_key} in the game to start")),
                     errors=self.errors or None)
 
     def path(self):
@@ -740,8 +822,12 @@ class LiveMapper:
             self.n_received += 1; self.t_latest = item[1]
             return r
         self.frames_q.put_nowait = counted_put_nowait
-        print(f"{'replaying ' + str(a.source) if self.replay else 'capturing the screen'} -> {self.md}  (camera {self.cam_h:.2f} m, keyframes every {a.kf_dist} m / {a.kf_turn} deg; "
-              f"{'tap ' + a.stop_key + ' in the game to stop' if not self.replay else 'Ctrl-C to stop early'})", flush=True)
+        wait_key = (not self.replay) and not a.no_wait
+        print(f"{'replaying ' + str(a.source) if self.replay else 'capturing the screen'} -> {self.md}  (camera {self.cam_h:.2f} m, keyframes every {a.kf_dist} m / {a.kf_turn} deg)", flush=True)
+        if wait_key:
+            print(f"  waiting: switch to the game and tap {a.stop_key} to START the capture; tap {a.stop_key} again to stop", flush=True)
+        elif not self.replay:
+            print(f"  tap {a.stop_key} in the game to stop", flush=True)
         if self.replay:
             t_p = time.time(); self.inp.pump_all()
             print(f"  input log read: {self.inp.mn:,} mouse events, {len(self.inp.keys)} move-key events ({time.time() - t_p:.0f}s)", flush=True)
@@ -749,20 +835,25 @@ class LiveMapper:
             self.inp.pump()
         odo_t = threading.Thread(target=self.odometry_loop, daemon=True, name="odometry"); odo_t.start()
         kf_t = threading.Thread(target=self.keyframe_loop, daemon=True, name="keyframes"); kf_t.start()
-        self.source.start()
+        if not wait_key:
+            self.source.start(); self.started = True; self.t_started = time.time()
         t_last = time.time(); t_start = t_last
         try:
             while True:
                 time.sleep(0.25)
-                self.inp.pump(); self.worker_pump()
-                if not self.stopping and (self.inp.stop_requested and not self.replay):
+                self.inp.pump(); self.worker_pump(); self.job_pump()
+                presses = self.inp.key_presses
+                if not self.started and wait_key and presses >= 1:
+                    self.source.start(); self.started = True; self.t_started = time.time(); t_start = time.time()
+                    print(f"\n[{a.stop_key}] capture started", flush=True)
+                if self.started and not self.stopping and not self.replay and presses >= (2 if wait_key else 1):
                     print(f"\n[{a.stop_key}] stop requested from the game", flush=True); self.stop()
-                if not self.stopping and self.source.done:
+                if not self.stopping and self.started and self.source.done:
                     self.stop()
-                if time.time() - t_last >= 10:
+                if time.time() - t_last >= 10 and self.started:
                     t_last = time.time(); p = self.pose()
                     print(f"  {t_last - t_start:5.0f}s  frames {self.n_processed}/{self.n_received}  x {p['x']:.1f} z {p['z']:.1f} yaw {math.degrees(p['yaw']):.0f}  "
-                          f"keyframes {self.n_kf} (planes done {self.kf_done}, builds {self.builds})  {self.status()['odometry']}", flush=True)
+                          f"keyframes {self.n_kf} (planes done {self.kf_done}, builds {self.builds}; {self.status()['workers']})  {self.status()['odometry']}", flush=True)
                 if self.stopping and self.finished_odo and not kf_t.is_alive() and not getattr(self, "_summary_written", False):
                     self._summary_written = True
                     self.write_summary()
@@ -795,6 +886,8 @@ class LiveMapper:
 
     def stop(self):
         self.stopping = True
+        if not self.started:
+            self.started = True; self.source.done = True
         self.source.stop_evt.set()
 
 
@@ -822,7 +915,8 @@ def main():
     ap.add_argument("--port", type=int, default=8765); ap.add_argument("--no-server", action="store_true")
     ap.add_argument("--no-da", action="store_true", help="skip DepthAnything (keyframes without depth: no planes)")
     ap.add_argument("--no-planes", action="store_true", help="odometry and keyframes only")
-    ap.add_argument("--stop-key", default="F10")
+    ap.add_argument("--stop-key", default="F10", help="key (as the input logger names it) that starts and then stops the capture from inside the game")
+    ap.add_argument("--no-wait", action="store_true", help="start capturing at once instead of waiting for the key")
     ap.add_argument("--exit-when-done", action="store_true", help="quit when the source ends and the planes are built (replay tests)")
     args = ap.parse_args()
     if args.log is None:

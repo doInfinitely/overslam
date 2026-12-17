@@ -129,9 +129,15 @@ def pair_points(ca, cb, fa, fb, K, Ki, bf, args):
     # the matches themselves fix the relative rotation and the direction of the
     # step far better than a 1-degree mouse track; the odometry gives the length
     refined = False; rot_diff = float("nan")
-    E, inl = cv2.findEssentialMat(xa, xb, K, method=cv2.RANSAC, prob=0.999, threshold=1.5)
+    try:
+        E, inl = cv2.findEssentialMat(xa, xb, K, method=cv2.RANSAC, prob=0.999, threshold=1.5)
+    except cv2.error:                       # OpenCV 5.1 asserts in solvePoly on degenerate matches
+        E, inl = None, None
     if E is not None and E.shape == (3, 3) and inl is not None and inl.sum() >= 15:
-        n_in, R_est, t_est, pose_inl = cv2.recoverPose(E, xa, xb, K, mask=inl.copy())
+        try:
+            n_in, R_est, t_est, pose_inl = cv2.recoverPose(E, xa, xb, K, mask=inl.copy())
+        except cv2.error:
+            n_in = 0; R_est = t_est = pose_inl = None
         t_est = t_est.ravel()
         rd = math.degrees(math.acos(min(1.0, max(-1.0, (np.trace(R_est @ R_rel.T) - 1) / 2))))
         dir_diff = math.degrees(math.acos(min(1.0, max(-1.0, float(t_est @ t_rel) / max(np.linalg.norm(t_rel), 1e-9)))))

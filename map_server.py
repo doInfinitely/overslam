@@ -20,6 +20,11 @@ rewrites it, and the page picks the new version up on its next poll.
   GET /api/path         the walked path (x, z per frame) and the keyframe cameras
   GET /api/frame.jpg    what Mei sees (the newest stream frame live; the nearest keyframe otherwise)
   GET /api/waypoints    maps/<map>/waypoints.json when present (the planner's queue, later)
+  live_map.py only (planes_remote.py's protocol):
+  GET /api/work/claim?worker=NAME      the next keyframe needing planes (204 when none)
+  GET /api/work/file?path=frames/burst_0012/depth.npz   a map file the worker needs
+  POST /api/work/result?k=12&worker=NAME&...            the zip with cache.npz (+ stereo.npz)
+  GET /api/work/status
 """
 from __future__ import annotations
 
@@ -296,6 +301,40 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, jpg, "image/jpeg")
         if path == "/api/waypoints":
             return self._json(srv.state.waypoints() if hasattr(srv.state, "waypoints") else waypoints_of(srv.world.md))
+        if path.startswith("/api/work/") and hasattr(srv.state, "work_claim"):
+            if path == "/api/work/claim":
+                job = srv.state.work_claim(q.get("worker", ["?"])[0])
+                if job is None:
+                    return self._send(204, b"", "text/plain")
+                return self._json(job)
+            if path == "/api/work/file":
+                data = srv.state.work_file(q.get("path", [""])[0])
+                if data is None:
+                    return self._send(404, b"no such file", "text/plain")
+                return self._send(200, data, "application/octet-stream")
+            if path == "/api/work/status":
+                return self._json(srv.state.work_status())
+        return self._send(404, b"not found", "text/plain")
+
+    def do_POST(self):
+        u = urlparse(self.path); q = parse_qs(u.query); srv = self.server
+        n = int(self.headers.get("Content-Length", "0") or 0)
+        body = self.rfile.read(n) if n else b""
+        if u.path == "/api/work/result" and hasattr(srv.state, "work_result"):
+            try:
+                meta = {k: v[0] for k, v in q.items()}
+                for key in ("stereo_mtime", "seconds"):
+                    if key in meta and meta[key] not in ("", "None"):
+                        meta[key] = float(meta[key])
+                    else:
+                        meta.pop(key, None)
+                for key in ("n_planes", "n_stereo"):
+                    if key in meta:
+                        meta[key] = int(meta[key])
+                r = srv.state.work_result(int(q["k"][0]), q.get("worker", ["?"])[0], meta, body)
+                return self._json(r)
+            except Exception as e:
+                return self._json(dict(ok=False, error=repr(e)), 400)
         return self._send(404, b"not found", "text/plain")
 
 

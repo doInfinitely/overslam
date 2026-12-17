@@ -274,17 +274,28 @@ def lines_heading(segs, region, K, pitch, min_inl=15, min_share=0.4):
     return np.array([-math.sin(math.radians(th)), 0.0, math.cos(math.radians(th))])
 
 
+def stereo_digest(path):
+    """Content hash of a keyframe's stereo.npz (0 when there is none): the cache signature
+    must survive the file being copied between machines and drives (exFAT rounds mtimes
+    to 2 s), so it keys on the bytes, not the time."""
+    import hashlib
+    try:
+        return hashlib.md5(Path(path).read_bytes()).hexdigest()[:12]
+    except FileNotFoundError:
+        return 0
+
+
 def cache_sig(md, b, args):
     """What the per-keyframe cache entry depends on: the detection settings, the camera
-    height and the stereo points' file time.  A different signature means a rebuild
-    (about 40 s per keyframe)."""
+    height and the stereo points.  A different signature means a rebuild (15-40 s per
+    keyframe; rebuild_cache.py does them in parallel)."""
     sp0 = md / "frames" / f"burst_{b:04d}" / "stereo.npz"
     return json.dumps(dict(tol=args.tol, fuse=args.fuse, share=args.fuse_share, block=args.block, res=args.res,
                            d_max=args.d_max, fov=args.fov, min_px=args.min_px,
                            flow=args.flow_scale, wall_slope=args.wall_slope, cam_h=round(float(args.cam_h), 4),
-                           cvp=args.contact_vp_deg, st=(0 if args.no_stereo or not sp0.exists() else int(sp0.stat().st_mtime)),
+                           cvp=args.contact_vp_deg, st=(0 if args.no_stereo else stereo_digest(sp0)),
                            smin=args.stereo_min, ssp=args.stereo_spread, sstrong=args.stereo_strong,
-                           cmax=args.contact_max, cmin=args.contact_min_pts, v=21))
+                           cmax=args.contact_max, cmin=args.contact_min_pts, v=22))
 
 
 def cache_hit(md, b, args):
