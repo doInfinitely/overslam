@@ -3,7 +3,9 @@
 
   (WSL)      ./log-input.sh -o /mnt/d/caps/input.jsonl
   (Windows)  py -3.12 live_map.py --map kr4 --maps-dir D:\\maps --from kingsrow3 --log D:\\caps\\input.jsonl
-  then open  http://<this pc>:8765/  on any computer on the network; tap F10 in the game to stop.
+  then open  http://<this pc>:8765/  on any computer on the network.
+  In the game: F9 starts the capture, F9 again pauses it, F9 resumes; F10 saves and finishes
+  (F10 also opens the game's menu, which is fine once you are done).
 
 What runs, and where:
   capture      the screen at --fps (6) -> maps/<map>/stream/ (the cartographer's --save-stream layout)
@@ -21,9 +23,10 @@ What runs, and where:
                done so far -> planes_world.npz, at most every --build-every seconds
   viewer       map_server.py on --port with the live pose, path and frame
 
-Start and stop from inside the game: launch it, switch to the game, tap F10 to start the
-capture (the server and the input tail are already up), tap F10 again to stop.  Nothing
-of the desktop gets recorded.  --no-wait starts the capture at once.
+Start and stop from inside the game: launch it, switch to the game, tap F9 to start the
+capture (the server and the input tail are already up), F9 to pause and resume, F10 to
+save and finish.  Nothing of the desktop gets recorded.  --no-wait starts at once.  Stand
+still while paused: the odometry picks up from the last pose when the capture resumes.
 
 Spare machines: planes_remote.py on any box that can reach this server pulls keyframes,
 runs the same stereo + plane work and posts the results back; the local worker then
@@ -83,11 +86,11 @@ def atomic_save(path: Path, arr):
 class InputTail:
     """Tails the input logger's jsonl: cumulative mouse deltas by time, key hold times, the stop key."""
 
-    def __init__(self, path, from_start=False, stop_key="F10"):
+    def __init__(self, path, from_start=False, hotkeys=("F9", "F10")):
         self.f = open(path, "r", encoding="utf-8", errors="replace")
         if not from_start:
             self.f.seek(0, 2)
-        self.stop_key = stop_key; self.stop_requested = False; self.key_presses = 0
+        self.hot = {k: 0 for k in hotkeys}             # presses seen of each hotkey
         self.lock = threading.Lock()
         self.mt = np.zeros(1 << 16, np.int64); self.mcx = np.zeros(1 << 16, np.int64); self.mcy = np.zeros(1 << 16, np.int64); self.mn = 0
         self.keys = []                      # (t_ns, name, down)
@@ -126,8 +129,8 @@ class InputTail:
                     name = m.group(3); down = m.group(2) == "down"
                     if name in MOVE_KEYS:
                         keys.append((int(m.group(1)), name, down))
-                    elif name == self.stop_key and down:
-                        self.stop_requested = True; self.key_presses += 1
+                    elif name in self.hot and down:
+                        self.hot[name] += 1
         with self.lock:
             n = len(ts)
             if n:
@@ -185,7 +188,7 @@ class ScreenSource(threading.Thread):
     def __init__(self, out_dir: Path, q, fps=6.0, width=1280, jpeg_q=85):
         super().__init__(daemon=True, name="screen")
         self.out_dir = Path(out_dir); self.q = q; self.fps = fps; self.width = width; self.jpeg_q = jpeg_q
-        self.stop_evt = threading.Event(); self.n = 0; self.done = False
+        self.stop_evt = threading.Event(); self.pause_evt = threading.Event(); self.n = 0; self.done = False
 
     def run(self):
         import mss
@@ -196,6 +199,8 @@ class ScreenSource(threading.Thread):
             mon = sct.monitors[1]
             period = 1.0 / max(self.fps, 0.1); nxt = time.time()
             while not self.stop_evt.is_set():
+                if self.pause_evt.is_set():
+                    time.sleep(0.05); nxt = time.time(); continue
                 now = time.time()
                 if now < nxt:
                     time.sleep(min(0.01, nxt - now)); continue
@@ -365,14 +370,15 @@ class LiveMapper:
                 (self.md / stale).unlink()
         self.speed = float(args.speed)
         self.replay = args.source != "screen"
-        self.inp = InputTail(args.log, from_start=self.replay, stop_key=args.stop_key)
+        self.inp = InputTail(args.log, from_start=self.replay, hotkeys=(args.toggle_key, args.save_key))
+        self.capturing = False
         self.frames_q = queue.Queue(maxsize=8)
         self.kf_q = queue.Queue()
         # odometry state
         self.lock = threading.Lock()
         self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[])
         self.tilt_now = 0.0; self.tilt_hist = []; self.n_tilt = 0
-        self.counts = dict(floor=0, keys=0, still=0, blocked=0)
+        self.counts = dict(floor=0, keys=0, still=0, blocked=0, resume=0)
         self.kf_frames = []               # indices into rec of the keyframes
         self.poses = []                   # keyframe poses written (x, 0, z, yaw, pitch)
         self.pitch0 = math.radians(args.pitch0) if args.pitch0 is not None else 0.0
@@ -511,6 +517,8 @@ class LiveMapper:
             n_since_vote += 1
             yaw1, pitch1 = self.orientation(t_ns)
             src = "start"; score = 1.0
+            if prev is not None and (t_ns - prev[0]) * 1e-9 > 2.0:
+                prev = None; src = "resume"                       # the capture was paused: no step across the gap
             if prev is not None:
                 t0, g0, _ = prev
                 yaw0, pitch0 = self.orientation(t0)
@@ -700,7 +708,7 @@ class LiveMapper:
         with self.jlock:
             return dict(pending=len(self.jobs_pending), claimed=len(self.jobs_claimed), done=len(self.jobs_done) + self.local_done,
                         remote_workers=self.remote_active(), remote_done=self.remote_done, local_done=self.local_done,
-                        keyframes=self.n_kf, finished=self.finished_all, state=("waiting for " + self.args.stop_key) if not self.started else ("stopping" if self.stopping else "mapping"))
+                        keyframes=self.n_kf, finished=self.finished_all, state=("waiting for " + self.args.toggle_key) if not self.started else ("stopping" if self.stopping else ("mapping" if self.capturing else "paused")))
 
     def worker_pump(self):
         if self.w_out is None:
@@ -753,7 +761,9 @@ class LiveMapper:
                     pitch0=f"{math.degrees(self.pitch0):+.1f}° {'locked' if self.pitch_locked else f'({len(self.pitch_votes)} votes)'}",
                     camera=f"{self.cam_h:.2f} m", odometry_s=(float(np.mean(self.odo_times)) if self.odo_times else None), last_build=self.last_build_info,
                     workers=(f"{len(self.remote_active())} remote ({self.remote_done} done) + local ({self.local_done} done)" if self.remote_seen else f"local ({self.local_done} done)"),
-                    state=("finished" if self.finished_all else "stopping" if self.stopping else ("mapping" if self.started else f"waiting: tap {self.args.stop_key} in the game to start")),
+                    state=("finished" if self.finished_all else "stopping" if self.stopping else
+                           (f"mapping ({self.args.toggle_key} pauses, {self.args.save_key} saves)" if self.capturing else
+                            (f"paused ({self.args.toggle_key} resumes, {self.args.save_key} saves)" if self.started else f"waiting: tap {self.args.toggle_key} in the game to start"))),
                     errors=self.errors or None)
 
     def path(self):
@@ -825,9 +835,9 @@ class LiveMapper:
         wait_key = (not self.replay) and not a.no_wait
         print(f"{'replaying ' + str(a.source) if self.replay else 'capturing the screen'} -> {self.md}  (camera {self.cam_h:.2f} m, keyframes every {a.kf_dist} m / {a.kf_turn} deg)", flush=True)
         if wait_key:
-            print(f"  waiting: switch to the game and tap {a.stop_key} to START the capture; tap {a.stop_key} again to stop", flush=True)
+            print(f"  waiting: switch to the game and tap {a.toggle_key} to START the capture ({a.toggle_key} again pauses/resumes); {a.save_key} saves and finishes", flush=True)
         elif not self.replay:
-            print(f"  tap {a.stop_key} in the game to stop", flush=True)
+            print(f"  in the game: {a.toggle_key} pauses/resumes, {a.save_key} saves and finishes", flush=True)
         if self.replay:
             t_p = time.time(); self.inp.pump_all()
             print(f"  input log read: {self.inp.mn:,} mouse events, {len(self.inp.keys)} move-key events ({time.time() - t_p:.0f}s)", flush=True)
@@ -836,18 +846,27 @@ class LiveMapper:
         odo_t = threading.Thread(target=self.odometry_loop, daemon=True, name="odometry"); odo_t.start()
         kf_t = threading.Thread(target=self.keyframe_loop, daemon=True, name="keyframes"); kf_t.start()
         if not wait_key:
-            self.source.start(); self.started = True; self.t_started = time.time()
-        t_last = time.time(); t_start = t_last
+            self.source.start(); self.started = True; self.capturing = True; self.t_started = time.time()
+        t_last = time.time(); t_start = t_last; last_toggle = 0
         try:
             while True:
                 time.sleep(0.25)
                 self.inp.pump(); self.worker_pump(); self.job_pump()
-                presses = self.inp.key_presses
-                if not self.started and wait_key and presses >= 1:
-                    self.source.start(); self.started = True; self.t_started = time.time(); t_start = time.time()
-                    print(f"\n[{a.stop_key}] capture started", flush=True)
-                if self.started and not self.stopping and not self.replay and presses >= (2 if wait_key else 1):
-                    print(f"\n[{a.stop_key}] stop requested from the game", flush=True); self.stop()
+                if not self.replay and not self.stopping:
+                    tog = self.inp.hot.get(a.toggle_key, 0)
+                    if tog != last_toggle:
+                        last_toggle = tog
+                        if not self.started:
+                            self.source.start(); self.started = True; self.capturing = True; self.t_started = time.time(); t_start = time.time()
+                            print(f"\n[{a.toggle_key}] capture started", flush=True)
+                        elif self.capturing:
+                            self.source.pause_evt.set(); self.capturing = False
+                            print(f"\n[{a.toggle_key}] paused ({a.toggle_key} resumes, {a.save_key} saves); stand still, the odometry continues from here", flush=True)
+                        else:
+                            self.source.pause_evt.clear(); self.capturing = True
+                            print(f"\n[{a.toggle_key}] resumed", flush=True)
+                    if self.inp.hot.get(a.save_key, 0) >= 1:
+                        print(f"\n[{a.save_key}] save requested from the game", flush=True); self.stop()
                 if not self.stopping and self.started and self.source.done:
                     self.stop()
                 if time.time() - t_last >= 10 and self.started:
@@ -885,9 +904,10 @@ class LiveMapper:
                 srv.shutdown()
 
     def stop(self):
-        self.stopping = True
+        self.stopping = True; self.capturing = False
         if not self.started:
             self.started = True; self.source.done = True
+        self.source.pause_evt.clear() if hasattr(self.source, "pause_evt") else None
         self.source.stop_evt.set()
 
 
@@ -915,7 +935,8 @@ def main():
     ap.add_argument("--port", type=int, default=8765); ap.add_argument("--no-server", action="store_true")
     ap.add_argument("--no-da", action="store_true", help="skip DepthAnything (keyframes without depth: no planes)")
     ap.add_argument("--no-planes", action="store_true", help="odometry and keyframes only")
-    ap.add_argument("--stop-key", default="F10", help="key (as the input logger names it) that starts and then stops the capture from inside the game")
+    ap.add_argument("--toggle-key", default="F9", help="key (as the input logger names it) that starts, pauses and resumes the capture from inside the game")
+    ap.add_argument("--save-key", default="F10", help="key that saves and finishes (F10 also opens the game's menu, fine at the end)")
     ap.add_argument("--no-wait", action="store_true", help="start capturing at once instead of waiting for the key")
     ap.add_argument("--exit-when-done", action="store_true", help="quit when the source ends and the planes are built (replay tests)")
     args = ap.parse_args()
