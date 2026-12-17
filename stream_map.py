@@ -110,6 +110,8 @@ def main():
     ap.add_argument("--game-speed", type=float, default=5.5, help="the game's walking speed (m/s): the ruler that sets the camera height; 0 keeps --cam-h")
     ap.add_argument("--gun-grow", type=int, default=16, help="px (at 1280) the weapon mask is widened by: it bobs while walking")
     ap.add_argument("--no-da", action="store_true", help="skip DepthAnything (keyframes without depth)")
+    ap.add_argument("--tilt-margin", type=float, default=0.04, help="a sloped floor must beat the level one by this much consensus before the slope is believed (0 keeps the floor flat)")
+    ap.add_argument("--tilt-every", type=int, default=3, help="test the floor's slope every this many measured steps")
     args = ap.parse_args()
 
     md = Path(args.maps_dir) / args.map
@@ -180,6 +182,9 @@ def main():
         return tot
 
     src = ["start"]; scores = [1.0]
+    tilts = [0.0]                  # floor slope along the view (rad) used for each step
+    dys = [0.0]                    # height change of each step (at cam_h0)
+    tilt_now = 0.0; tilt_hist = []; n_tilt = 0
     steps = [np.zeros(2)]          # floor-measured step vectors (at cam_h0), or None for key steps
     holds = [None]                 # key hold times per step
     clean = []                     # (speed at cam_h0, score) for W-only straight steps: the ruler
@@ -192,22 +197,33 @@ def main():
         yaw0 = float(yaw[i - 1]); fwd_w = np.array([math.sin(yaw0), math.cos(yaw0)]); right_w = np.array([math.cos(yaw0), -math.sin(yaw0)])
         moving = (h["W"] + h["S"] + h["A"] + h["D"]) > 0.02
         if not moving:
-            steps.append(np.zeros(2)); src.append("still"); scores.append(1.0); n_still += 1
+            steps.append(np.zeros(2)); src.append("still"); scores.append(1.0); n_still += 1; tilts.append(tilt_now); dys.append(0.0)
         else:
             reach = 1.5 * speed * dt + 0.3
             fr = (-0.3, reach) if h["W"] >= h["S"] else (-reach, 0.3)
             lr = (-reach, reach) if (h["A"] + h["D"]) > 0.02 else (0.0, 0.0)
-            r = odo.step(gray_prev, g, yaw0, float(pitch[i - 1]), float(yaw[i]), float(pitch[i]), fr, lr)
+            r = odo.step(gray_prev, g, yaw0, float(pitch[i - 1]), float(yaw[i]), float(pitch[i]), fr, lr, tilt=tilt_now)
             if r is not None and r["score"] >= args.min_score:
                 if abs(r["fwd"]) < 0.05 and abs(r["lat"]) < 0.05:
-                    steps.append(np.zeros(2)); src.append("blocked"); scores.append(r["score"]); n_blocked += 1
+                    steps.append(np.zeros(2)); src.append("blocked"); scores.append(r["score"]); n_blocked += 1; tilts.append(tilt_now); dys.append(0.0)
                 else:
-                    steps.append(r["fwd"] * fwd_w + r["lat"] * right_w); src.append("floor"); scores.append(r["score"]); n_floor += 1
+                    # the floor's slope: every few good forward steps, try leaning the floor plane;
+                    # a slope must beat the level floor clearly, and it is believed only when the
+                    # last tests agree (a flat street votes level, a ramp votes its angle)
+                    if args.tilt_margin > 0 and abs(r["fwd"]) >= 0.3 and r["score"] >= 0.4:
+                        n_tilt += 1
+                        if n_tilt % max(1, args.tilt_every) == 0:
+                            t_best, s_best, s_level = odo.tilt_test(gray_prev, g, yaw0, float(pitch[i - 1]), float(yaw[i]), float(pitch[i]), r["fwd"], r["lat"])
+                            vote = t_best if (np.isfinite(s_level) and s_best - s_level >= args.tilt_margin) else 0.0
+                            tilt_hist.append(vote); tilt_hist = tilt_hist[-3:]
+                            tilt_now = float(np.median(tilt_hist)) if len(tilt_hist) == 3 else tilt_now
+                    steps.append(math.cos(tilt_now) * (r["fwd"] * fwd_w) + r["lat"] * right_w); dys.append(r["fwd"] * math.sin(tilt_now))
+                    src.append("floor"); scores.append(r["score"]); n_floor += 1; tilts.append(tilt_now)
                     turn = abs(math.degrees(wrap(float(yaw[i]) - yaw0)))
-                    if h["W"] / dt > 0.98 and (h["A"] + h["D"] + h["S"]) < 0.01 and turn < 3 and r["score"] >= 0.4:
+                    if h["W"] / dt > 0.98 and (h["A"] + h["D"] + h["S"]) < 0.01 and turn < 3 and r["score"] >= 0.4 and tilt_now == 0.0:
                         clean.append((r["fwd"], dt, r["score"]))
             else:
-                steps.append(None); src.append("keys"); scores.append(r["score"] if r else 0.0); n_keys += 1
+                steps.append(None); src.append("keys"); scores.append(r["score"] if r else 0.0); n_keys += 1; tilts.append(tilt_now); dys.append(0.0)
         gray_prev = g
         if i % 40 == 0:
             print(f"  odometry {i}/{n - 1}: floor {n_floor}, keys {n_keys}, still {n_still}, blocked {n_blocked}  ({time.time() - t_start:.0f}s)")
@@ -230,12 +246,18 @@ def main():
             speed = strafe_speed = v_meas
             print(f"       keeping the camera at {cam_h:.2f} m; the key-log speed becomes the measured {speed:.2f} m/s")
     scale = cam_h / cam_h0
-    pos = np.zeros((n, 2)); reck = np.zeros((n, 2))
+    pos = np.zeros((n, 2)); reck = np.zeros((n, 2)); hgt = np.zeros(n)
     for i in range(1, n):
         yaw0 = float(yaw[i - 1]); fwd_w = np.array([math.sin(yaw0), math.cos(yaw0)]); right_w = np.array([math.cos(yaw0), -math.sin(yaw0)])
         h = holds[i]; key_step = (h["W"] - h["S"]) * speed * fwd_w + (h["D"] - h["A"]) * strafe_speed * right_w
         reck[i] = reck[i - 1] + key_step
         pos[i] = pos[i - 1] + (key_step if steps[i] is None else scale * steps[i])
+        hgt[i] = hgt[i - 1] + scale * dys[i]
+    n_sloped = int(sum(1 for t_ in tilts if t_ != 0.0))
+    if n_sloped:
+        print(f"floor slope: {n_sloped} steps on a sloped floor (up to {math.degrees(max(abs(t_) for t_ in tilts)):.0f} deg); floor height now {hgt[-1]:+.2f} m, range {hgt.min():+.2f}..{hgt.max():+.2f} m")
+    else:
+        print("floor slope: level throughout")
     L_odo = float(np.hypot(*np.diff(pos, axis=0).T).sum()); L_key = float(np.hypot(*np.diff(reck, axis=0).T).sum())
     print(f"odometry: {n - 1} steps, {n_floor} from the floor, {n_keys} from the keys, {n_still} still, {n_blocked} blocked; "
           f"path {L_odo:.1f} m (key-log reckoning {L_key:.1f} m)")
@@ -256,7 +278,7 @@ def main():
         d = out / "frames" / f"burst_{k:04d}"; d.mkdir(exist_ok=True)
         bgr = cv2.imread(str(files[i]))
         cv2.imwrite(str(d / "f00.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        pose = np.array([pos[i, 0], 0.0, pos[i, 1], yaw[i], pitch[i]], np.float32)
+        pose = np.array([pos[i, 0], hgt[i], pos[i, 1], yaw[i], pitch[i]], np.float32)       # y = floor height under the camera
         arrs = dict(depth=np.full(bgr.shape[:2], np.nan, np.float16), pose=pose,
                     frame_t_ns=np.array([t_ns[i]], np.int64), frame_yaw=np.array([yaw[i]]), frame_pitch=np.array([pitch[i]]))
         if da is not None:
@@ -279,7 +301,7 @@ def main():
     if args.game_speed and len(cv) >= 5:
         fs_src["speed"] = float(args.game_speed)        # the walk in the calibrated scale, for fix_poses
     (md / "floor_speed.json").write_text(json.dumps(fs_src, indent=1))
-    (out / "odometry.json").write_text(json.dumps(dict(t_ns=t_ns.tolist(), x=pos[:, 0].tolist(), z=pos[:, 1].tolist(),
+    (out / "odometry.json").write_text(json.dumps(dict(t_ns=t_ns.tolist(), x=pos[:, 0].tolist(), z=pos[:, 1].tolist(), y=hgt.tolist(), tilt=tilts,
                                                         yaw=yaw.tolist(), pitch=pitch.tolist(), source=src, score=scores,
                                                         keyframes=kf, path_m=L_odo, keylog_path_m=L_key, cam_h=cam_h, start_cam_h=cam_h0,
                                                         measured_speed_at_start_height=v_meas, clean_steps=len(cv)), indent=0))

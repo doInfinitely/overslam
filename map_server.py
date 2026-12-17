@@ -68,7 +68,26 @@ def pack_world(z, version):
     gid = np.asarray(z["gid"]).astype(np.uint32); burst = np.asarray(z["burst"]).astype(np.uint16)
     q16 = np.clip(np.round(quads * 100.0), -32767, 32767).astype("<i2")
     sh = np.clip(np.round(shade_factor(quads.astype(np.float64)) * 255), 0, 255).astype(np.uint8)
-    parts = [q16.tobytes(), cols.tobytes(), sh.tobytes(), gid.astype("<u4").tobytes(), burst.astype("<u2").tobytes()]
+    # tile flags: bit 0 = level (floor-like) tile; the storeys are the height bands the level tiles fill
+    e1 = quads[:, 1] - quads[:, 0]; e2 = quads[:, 3] - quads[:, 0]
+    nrm = np.cross(e1, e2); nrm /= (np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-9)
+    level = np.abs(nrm[:, 1]) > 0.7
+    flags = level.astype(np.uint8)
+    yc = quads[:, :, 1].mean(1)
+    area = np.linalg.norm(np.cross(e1, e2), axis=1)
+    levels = []
+    surf_all = np.asarray(z["surfaces"]) if "surfaces" in z.files else np.zeros((0, 6))
+    exact = level.copy()
+    if surf_all.shape[1] >= 8:                       # storeys from exactly placed level surfaces only (no depth mirages)
+        exact &= surf_all[np.asarray(z["gid"]).astype(int), 7] >= 2
+    if exact.any():
+        band = 0.5
+        bins = np.floor(yc[exact] / band + 0.5).astype(int)
+        for b_ in np.unique(bins):
+            a_ = float(area[exact][bins == b_].sum())
+            if a_ >= 15.0:
+                levels.append(dict(y=float(b_ * band), area_m2=round(a_, 1)))
+    parts = [q16.tobytes(), cols.tobytes(), sh.tobytes(), gid.astype("<u4").tobytes(), burst.astype("<u2").tobytes(), flags.tobytes()]
     surf = np.asarray(z["surfaces"]) if "surfaces" in z.files else np.zeros((0, 6))
     cams = np.asarray(z["cams"], np.float64) if "cams" in z.files else np.zeros((0, 3))
     meta = dict(version=version, n=int(n), n_surfaces=int(len(surf)), n_keyframes=int(len(cams)),
@@ -77,7 +96,7 @@ def pack_world(z, version):
                 yaws=np.round(np.asarray(z["yaws"], np.float64), 4).tolist() if "yaws" in z.files else [],
                 pitches=np.round(np.asarray(z["pitches"], np.float64), 4).tolist() if "pitches" in z.files else [],
                 bursts=np.asarray(z["bursts"]).astype(int).tolist() if "bursts" in z.files else [],
-                palette=PALETTE, layout=["q_i16cm", "col_u8", "shade_u8", "gid_u32", "kf_u16"])
+                palette=PALETTE, layout=["q_i16cm", "col_u8", "shade_u8", "gid_u32", "kf_u16", "flags_u8"], levels=levels)
     hdr = json.dumps(meta).encode()
     raw = np.array([len(hdr)], "<u4").tobytes() + hdr + b"".join(parts)
     return meta, gzip.compress(raw, compresslevel=3)
@@ -152,11 +171,13 @@ class ReplayState:
             t, x, z, yaw, pitch, src, sc = P
             tt = (time.time() - self.t0) % (t[-1] + 3.0)
             i = int(np.searchsorted(t, tt, side="right") - 1); i = max(0, min(i, len(t) - 1))
-            return dict(x=float(x[i]), y=self.cam_h, z=float(z[i]), yaw=float(yaw[i]), pitch=float(pitch[i]),
+            fy = float(self.odo["y"][i]) if self.odo.get("y") else 0.0
+            return dict(x=float(x[i]), y=self.cam_h + fy, z=float(z[i]), yaw=float(yaw[i]), pitch=float(pitch[i]), floor_y=fy,
                         source=(src[i] if src else "replay"), score=(float(sc[i]) if sc else 1.0), frame=i, replay=True)
         if P is not None:
             t, x, z, yaw, pitch, src, sc = P
-            return dict(x=float(x[-1]), y=self.cam_h, z=float(z[-1]), yaw=float(yaw[-1]), pitch=float(pitch[-1]), source="end", score=1.0, frame=len(t) - 1, replay=False)
+            fy = float(self.odo["y"][-1]) if self.odo.get("y") else 0.0
+            return dict(x=float(x[-1]), y=self.cam_h + fy, z=float(z[-1]), yaw=float(yaw[-1]), pitch=float(pitch[-1]), floor_y=fy, source="end", score=1.0, frame=len(t) - 1, replay=False)
         m = world.meta
         if m and m["cams"]:
             c = m["cams"][-1]
@@ -171,7 +192,7 @@ class ReplayState:
         if P is None:
             return dict(x=[], z=[], source=[])
         t, x, z, yaw, pitch, src, sc = P
-        return dict(x=np.round(x, 3).tolist(), z=np.round(z, 3).tolist(), source=src or [])
+        return dict(x=np.round(x, 3).tolist(), z=np.round(z, 3).tolist(), y=(np.round(self.odo["y"], 3).tolist() if self.odo.get("y") else []), source=src or [])
 
     def frame_jpeg(self, world: WorldFile):
         """The keyframe nearest Mei's current position."""

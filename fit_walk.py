@@ -86,6 +86,7 @@ def main():
         # the bundle adjustment's poses are the truth here: yaws and positions from it, the log only for the step prior
         bundled = np.load(src).astype(np.float64)
         poses0[:, 3] = bundled[:, 3]
+        poses0[:, 1] = bundled[:, 1]                     # the floor heights it fitted stay too
     n = len(poses0)
     # plane_model's own defaults, so the cache signature is the one plane_model.py writes
     pm_args = PM.default_args(tol=args.plane_tol, fuse=args.fuse, fov=args.fov, cam_h=args.cam_h)

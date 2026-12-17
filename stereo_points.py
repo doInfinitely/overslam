@@ -101,7 +101,7 @@ def default_args(**over):
 
 def keyframe_cam(pose, cam_h, K):
     """Camera record of a keyframe pose (x, y, z, yaw, pitch) for pair_points."""
-    C = np.array([pose[0], cam_h, pose[2]])
+    C = np.array([pose[0], cam_h + float(pose[1]), pose[2]])          # pose y = floor height under the camera
     R = rot_world_to_cam(float(pose[3]), float(pose[4]))
     return dict(C=C, R=R, P=K @ np.hstack([R, -R @ C[:, None]]), yaw=float(pose[3]))
 

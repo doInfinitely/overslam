@@ -54,9 +54,11 @@ class Odometer:
             g = cv2.GaussianBlur(g, (0, 0), self.blur)
         return g - cv2.GaussianBlur(g, (0, 0), self.hp_sigma)
 
-    def floor_rows(self, pitch):
+    def floor_rows(self, pitch, tilt=0.0):
+        """Rows that see the floor between near and far; tilt = the floor's slope along the
+        view (radians, uphill ahead positive), which moves the floor's horizon."""
         f = self.K[1, 1]; cy = self.K[1, 2]
-        cp, sp = math.cos(pitch), math.sin(pitch)
+        cp, sp = math.cos(pitch - tilt), math.sin(pitch - tilt)
         tan_eff = ((self.vv - cy) / f) * cp - sp
         with np.errstate(divide="ignore", invalid="ignore"):
             z = np.where(tan_eff > 1e-3, self.cam_h / tan_eff, np.nan)
@@ -83,30 +85,53 @@ class Odometer:
         v = np.sort(v)[::-1]
         return float(np.clip(v[:max(self.min_tiles, len(v) // 2)], -1, 1).mean())
 
-    def pair(self, g0, g1, yaw0, pitch0, yaw1, pitch1):
-        """Everything that does not depend on the candidate step."""
+    def pair(self, g0, g1, yaw0, pitch0, yaw1, pitch1, tilt=0.0):
+        """Everything that does not depend on the candidate step.  tilt: slope of the floor
+        along the view direction (radians, uphill ahead positive); the floor plane leans by
+        it, the camera stands cam_h*cos(tilt) off it, and a forward step runs up it."""
         hp0 = self.filt(g0); hp1 = self.filt(g1)
-        floor = self.valid & self.floor_rows(pitch0)
+        floor = self.valid & self.floor_rows(pitch0, tilt)
         R0 = rot_cam_to_world(yaw0, pitch0); R1 = rot_cam_to_world(yaw1, pitch1)
         cp, sp = math.cos(pitch0), math.sin(pitch0)
+        # floor normal in the y-down camera frame: level (0, cos p, -sin p), leaning back by tilt
+        ct, stt = math.cos(tilt), math.sin(tilt)
+        n_lvl = np.array([0.0, ct, -stt])                      # level frame (x right, y up, z fwd), pointing up, leaning
+        M = np.array([[1.0, 0.0, 0.0], [0.0, -cp, sp], [0.0, sp, cp]])   # camera -> level
+        n0 = -(M.T @ n_lvl)
+        fwd_h = np.array([math.sin(yaw0), 0.0, math.cos(yaw0)])
+        fwd = np.array([fwd_h[0] * ct, stt, fwd_h[2] * ct])
         return dict(hp0=hp0, hp1=hp1, w0=floor.astype(np.float32), floor=floor,
-                    Rrel=R1.T @ R0, R1=R1, n0=np.array([0.0, cp, -sp]),
-                    fwd=np.array([math.sin(yaw0), 0.0, math.cos(yaw0)]),
-                    right=np.array([math.cos(yaw0), 0.0, -math.sin(yaw0)]))
+                    Rrel=R1.T @ R0, R1=R1, n0=n0, h=self.cam_h * ct, tilt=tilt,
+                    fwd=fwd, right=np.array([math.cos(yaw0), 0.0, -math.sin(yaw0)]))
 
     def score(self, P, s_f, s_l):
         dc = P["R1"].T @ (s_f * P["fwd"] + s_l * P["right"])
-        Hm = self.K @ (P["Rrel"] - np.outer(dc, P["n0"]) / self.cam_h) @ self.Ki
+        Hm = self.K @ (P["Rrel"] - np.outer(dc, P["n0"]) / P.get("h", self.cam_h)) @ self.Ki
         warped = cv2.warpPerspective(P["hp1"], Hm, (self.W, self.H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                      borderMode=cv2.BORDER_CONSTANT, borderValue=np.nan)
         w = P["w0"] * np.isfinite(warped)
         ncc, ok = self._tiles(P["hp0"], np.nan_to_num(warped), w)
         return self._consensus(ncc, ok)
 
-    def step(self, g0, g1, yaw0, pitch0, yaw1, pitch1, fwd_range=(-0.3, 1.8), lat_range=(0.0, 0.0), coarse=0.06, fine=0.01):
+    def tilt_test(self, g0, g1, yaw0, pitch0, yaw1, pitch1, s_f, s_l, tilts=(-0.35, -0.26, -0.17, -0.09, 0.0, 0.09, 0.17, 0.26, 0.35)):
+        """Consensus of a known step under each floor tilt: (best tilt, its score, the level score).
+        A real slope beats the level floor by a margin; on a flat floor the level wins."""
+        best = (0.0, -np.inf); level = np.nan
+        for t in tilts:
+            P = self.pair(g0, g1, yaw0, pitch0, yaw1, pitch1, tilt=t)
+            if P["floor"].sum() < 4 * self.tile * self.tile:
+                continue
+            sc = self.score(P, s_f, s_l)
+            if t == 0.0:
+                level = sc
+            if np.isfinite(sc) and sc > best[1]:
+                best = (t, float(sc))
+        return best[0], best[1], level
+
+    def step(self, g0, g1, yaw0, pitch0, yaw1, pitch1, fwd_range=(-0.3, 1.8), lat_range=(0.0, 0.0), coarse=0.06, fine=0.01, tilt=0.0):
         """Best (forward, lateral) step in metres, its consensus score, the
         score at zero motion, and the profile over the coarse forward grid."""
-        P = self.pair(g0, g1, yaw0, pitch0, yaw1, pitch1)
+        P = self.pair(g0, g1, yaw0, pitch0, yaw1, pitch1, tilt=tilt)
         if P["floor"].sum() < 4 * self.tile * self.tile:
             return None
         fs = np.arange(fwd_range[0], fwd_range[1] + 1e-9, coarse)

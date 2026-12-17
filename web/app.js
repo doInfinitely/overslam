@@ -44,6 +44,13 @@ function colourBuffer(t, mode) {
     const k = t.shade[i] / 255;
     let r, g, b;
     if (mode === 0) { r = t.col[3 * i]; g = t.col[3 * i + 1]; b = t.col[3 * i + 2]; }
+    else if (mode === 3) {
+      // storeys: level tiles by 0.5 m height band, walls in dimmed frame colours
+      if (t.flags && (t.flags[i] & 1)) {
+        const y = (t.q[12 * i + 1] + t.q[12 * i + 4] + t.q[12 * i + 7] + t.q[12 * i + 10]) * 0.0025;
+        const c = pal[Math.max(0, Math.round((y - t.ymin) / 0.5)) % pal.length]; r = c[0]; g = c[1]; b = c[2];
+      } else { r = t.col[3 * i] * 0.45; g = t.col[3 * i + 1] * 0.45; b = t.col[3 * i + 2] * 0.45; }
+    }
     else { const c = pal[(mode === 1 ? t.gid[i] : t.kf[i]) % pal.length]; r = c[0]; g = c[1]; b = c[2]; }
     r = (r * k) | 0; g = (g * k) | 0; b = (b * k) | 0;
     for (let v = 0; v < 4; v++) { const o = 12 * i + 3 * v; out[o] = r; out[o + 1] = g; out[o + 2] = b; }
@@ -62,6 +69,7 @@ function buildTiles(buf) {
   const shade = new Uint8Array(buf.slice(o, o + n)); o += n;
   const gid = new Uint32Array(buf.slice(o, o + n * 4)); o += n * 4;
   const kf = new Uint16Array(buf.slice(o, o + n * 2)); o += n * 2;
+  const flags = o + n <= buf.byteLength ? new Uint8Array(buf.slice(o, o + n)) : new Uint8Array(n); o += n;
   const pos = new Float32Array(n * 12);
   for (let i = 0; i < n * 12; i++) pos[i] = q[i] * 0.01;
   const idx = new Uint32Array(n * 6);
@@ -69,7 +77,12 @@ function buildTiles(buf) {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setIndex(new THREE.BufferAttribute(idx, 1));
-  const t = { n, q, col, shade, gid, kf, geo, meta };
+  const t = { n, q, col, shade, gid, kf, flags, geo, meta };
+  // storey bands for the height colour mode: 0.5 m bands around the lowest level tile
+  let ymin = Infinity;
+  for (let i = 0; i < n; i++) if (flags[i] & 1) { const y = (q[12 * i + 1] + q[12 * i + 4] + q[12 * i + 7] + q[12 * i + 10]) * 0.0025; if (y < ymin) ymin = y; }
+  t.ymin = isFinite(ymin) ? ymin : 0;
+  renderLevels(meta.levels || []);
   S.palette = meta.palette || PALETTE_FALLBACK;
   geo.setAttribute('color', new THREE.BufferAttribute(colourBuffer(t, S.mode), 3, true));
   const mesh = new THREE.Mesh(geo, material);
@@ -84,7 +97,7 @@ function buildTiles(buf) {
 function recolour() {
   if (!tiles) return;
   tiles.geo.setAttribute('color', new THREE.BufferAttribute(colourBuffer(tiles, S.mode), 3, true));
-  toast(['frame colours', 'one colour per surface', 'one colour per keyframe'][S.mode]);
+  toast(['frame colours', 'one colour per surface', 'one colour per keyframe', 'storeys: level surfaces by height'][S.mode]);
 }
 
 async function loadModel(version) {
@@ -102,6 +115,13 @@ async function loadModel(version) {
   finally { S.loadingModel = false; }
 }
 
+function renderLevels(levels) {
+  const el = $('levels'); if (!el) return;
+  if (!levels.length) { el.parentElement.style.display = 'none'; return; }
+  el.parentElement.style.display = '';
+  el.innerHTML = levels.map(l => `<div class="row"><span>${l.y >= 0 ? '+' : ''}${l.y.toFixed(1)} m</span><span>${Math.round(l.area_m2)} m²</span></div>`).join('');
+}
+
 // ---------------------------------------------------------------- path, cameras, Mei, waypoints
 const pathGroup = new THREE.Group(); root.add(pathGroup);
 let pathLine = null, camPoints = null;
@@ -112,7 +132,7 @@ function updatePath(p) {
     const colors = new Float32Array(p.x.length * 3);
     const C = { floor: [0.41, 0.94, 0.68], keys: [1, 0.69, 0.19], still: [0.6, 0.6, 0.65], blocked: [1, 0.35, 0.27] };
     for (let i = 0; i < p.x.length; i++) {
-      arr[3 * i] = p.x[i]; arr[3 * i + 1] = 0.15; arr[3 * i + 2] = p.z[i];
+      arr[3 * i] = p.x[i]; arr[3 * i + 1] = 0.15 + (p.y && p.y.length === p.x.length ? p.y[i] : 0); arr[3 * i + 2] = p.z[i];
       const c = C[(p.source && p.source[i]) || 'floor'] || [1, 0.69, 0.19];
       colors[3 * i] = c[0]; colors[3 * i + 1] = c[1]; colors[3 * i + 2] = c[2];
     }
@@ -153,7 +173,7 @@ function placeMei() {
   const m = S.mei;
   mei.position.set(m.x, m.y, m.z);
   mei.rotation.set(0, m.yaw, 0);           // Ry(yaw) maps local +z to (sin yaw, 0, cos yaw) = forward
-  mei.getObjectByName('ring').position.y = -m.y + 0.02;
+  mei.getObjectByName('ring').position.y = -(S.meiTarget && S.meiTarget.floor_y !== undefined ? m.y - S.meiTarget.floor_y : m.y) + 0.02;
   mei.getObjectByName('dir').rotation.x = -m.pitch;
   mei.visible = m.have;
 }
@@ -208,7 +228,7 @@ async function poll() {
       S.meiTarget = st.pose;
       if (!S.mei.have) { Object.assign(S.mei, { x: st.pose.x, y: st.pose.y, z: st.pose.z, yaw: st.pose.yaw, pitch: st.pose.pitch, have: true }); }
       const p = st.pose;
-      $('mei').textContent = `x ${p.x.toFixed(1)}  z ${p.z.toFixed(1)}  yaw ${(THREE.MathUtils.radToDeg(p.yaw) % 360 + 360).toFixed(0) % 360}°  pitch ${THREE.MathUtils.radToDeg(p.pitch).toFixed(0)}°`;
+      $('mei').textContent = `x ${p.x.toFixed(1)}  z ${p.z.toFixed(1)}${p.floor_y !== undefined && Math.abs(p.floor_y) > 0.05 ? `  floor ${p.floor_y >= 0 ? '+' : ''}${p.floor_y.toFixed(1)}` : ''}  yaw ${(THREE.MathUtils.radToDeg(p.yaw) % 360 + 360).toFixed(0) % 360}°  pitch ${THREE.MathUtils.radToDeg(p.pitch).toFixed(0)}°${p.tilt_deg ? `  slope ${p.tilt_deg.toFixed(0)}°` : ''}`;
       $('odo').innerHTML = `<span class="src-${p.source}">${p.source}</span>${p.score !== undefined ? ` · score ${(+p.score).toFixed(2)}` : ''}${p.frame !== undefined ? ` · frame ${p.frame}` : ''}`;
     }
     const s = st.status || {};
@@ -261,7 +281,7 @@ function jumpKeyframe(i) {
   toast(`keyframe ${i + 1} (burst ${m.bursts && m.bursts[i] !== undefined ? m.bursts[i] : i})`);
 }
 $('bSnap').onclick = snapToMei; $('bFollow').onclick = toggleFollow; $('bOver').onclick = toggleOverhead;
-$('bMode').onclick = () => { S.mode = (S.mode + 1) % 3; recolour(); };
+$('bMode').onclick = () => { S.mode = (S.mode + 1) % 4; recolour(); };
 $('bFog').onclick = toggleFog; $('bPath').onclick = togglePath; $('bFrame').onclick = toggleFrame; $('bSpawn').onclick = toSpawn;
 $('bHelp').onclick = () => $('help').classList.toggle('show');
 setBtn('bFog', S.fog); setBtn('bPath', S.showPath); setBtn('bFollow', S.follow);
@@ -279,7 +299,7 @@ window.addEventListener('keydown', (e) => {
   S.keys[k] = true;
   if (['w', 'a', 's', 'd', ' ', 'c'].includes(k) && S.follow) { S.follow = false; setBtn('bFollow', false); toast('free flight'); }
   if (k === 't') snapToMei(); else if (k === 'g') toggleFollow(); else if (k === 'o') toggleOverhead();
-  else if (k === 'm') { S.mode = (S.mode + 1) % 3; recolour(); } else if (k === 'f') toggleFog(); else if (k === 'p') togglePath();
+  else if (k === 'm') { S.mode = (S.mode + 1) % 4; recolour(); } else if (k === 'f') toggleFog(); else if (k === 'p') togglePath();
   else if (k === 'v') toggleFrame(); else if (k === 'r') toSpawn(); else if (k === 'h') copyPose(); else if (k === '?') $('help').classList.toggle('show');
   else if (k === 'b') { S.cull = !S.cull; material.side = S.cull ? THREE.FrontSide : THREE.DoubleSide; material.needsUpdate = true; toast(S.cull ? 'back faces culled' : 'both faces'); }
   else if (/^[0-9]$/.test(k)) jumpKeyframe((parseInt(k) + 9) % 10);

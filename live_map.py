@@ -394,7 +394,8 @@ class LiveMapper:
         self.kf_q = queue.Queue()
         # odometry state
         self.lock = threading.Lock()
-        self.rec = dict(t_ns=[], x=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[])
+        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[])
+        self.tilt_now = 0.0; self.tilt_hist = []; self.n_tilt = 0
         self.counts = dict(floor=0, keys=0, still=0, blocked=0)
         self.kf_frames = []               # indices into rec of the keyframes
         self.poses = []                   # keyframe poses written (x, 0, z, yaw, pitch)
@@ -464,7 +465,7 @@ class LiveMapper:
         neighbourhood at the coarse spacing, then fine steps - about 250 warps instead of the
         ~2000 of the full joint grid.  Ranges and results are in the odometer's reference height."""
         odo = self.odo
-        P = odo.pair(g0, g1, yaw0, pitch0, yaw1, pitch1)
+        P = odo.pair(g0, g1, yaw0, pitch0, yaw1, pitch1, tilt=self.tilt_now)
         if P["floor"].sum() < 4 * odo.tile * odo.tile:
             return None
         lateral = lr[1] > lr[0]
@@ -499,7 +500,7 @@ class LiveMapper:
 
     def odometry_loop(self):
         prev = None                                  # (t_ns, gray640, idx)
-        pos = np.zeros(2); n_since_vote = 0
+        pos = np.zeros(2); hgt = 0.0; n_since_vote = 0
         while True:
             try:
                 item = self.frames_q.get(timeout=0.2)
@@ -554,14 +555,23 @@ class LiveMapper:
                         if abs(r["fwd"]) < 0.05 and abs(r["lat"]) < 0.05:
                             src = "blocked"
                         else:
-                            pos = pos + self.odo_scale * (r["fwd"] * fwd_w + r["lat"] * right_w); src = "floor"
+                            if self.args.tilt_margin > 0 and abs(r["fwd"]) >= 0.3 and r["score"] >= 0.4:
+                                self.n_tilt += 1
+                                if self.n_tilt % max(1, self.args.tilt_every) == 0:
+                                    t_best, s_best, s_level = self.odo.tilt_test(g0, g, yaw0, pitch0, yaw1, pitch1, r["fwd"], r["lat"])
+                                    vote = t_best if (np.isfinite(s_level) and s_best - s_level >= self.args.tilt_margin) else 0.0
+                                    self.tilt_hist = (self.tilt_hist + [vote])[-3:]
+                                    if len(self.tilt_hist) == 3:
+                                        self.tilt_now = float(np.median(self.tilt_hist))
+                            ct, stt = math.cos(self.tilt_now), math.sin(self.tilt_now)
+                            pos = pos + self.odo_scale * (ct * r["fwd"] * fwd_w + r["lat"] * right_w); hgt += self.odo_scale * r["fwd"] * stt; src = "floor"
                     else:
                         score = r["score"] if r else 0.0
                         pos = pos + (h["W"] - h["S"]) * self.speed * fwd_w + (h["D"] - h["A"]) * self.speed * right_w; src = "keys"
                 self.counts[src] = self.counts.get(src, 0) + 1
             with self.lock:
-                for k, v in (("t_ns", int(t_ns)), ("x", float(pos[0])), ("z", float(pos[1])), ("yaw", float(yaw1)), ("pitch", float(pitch1)),
-                             ("source", src), ("score", float(score)), ("frame", int(i))):
+                for k, v in (("t_ns", int(t_ns)), ("x", float(pos[0])), ("y", float(hgt)), ("z", float(pos[1])), ("yaw", float(yaw1)), ("pitch", float(pitch1)),
+                             ("source", src), ("score", float(score)), ("frame", int(i)), ("tilt", float(self.tilt_now))):
                     self.rec[k].append(v)
                 self.n_processed += 1
                 self.latest_bgr = bgr; self.latest_idx = i
@@ -574,7 +584,7 @@ class LiveMapper:
                 self.last_kf_pose = (pos[0], pos[1], yaw1)
                 with self.lock:
                     self.kf_frames.append(len(self.rec["x"]) - 1)
-                self.kf_q.put((bgr, np.array([pos[0], 0.0, pos[1], yaw1, pitch1], np.float32), int(t_ns)))
+                self.kf_q.put((bgr, np.array([pos[0], hgt, pos[1], yaw1, pitch1], np.float32), int(t_ns)))
                 self.n_kf += 1
             prev = (t_ns, g, i)
             self.odo_times.append(time.time() - t_proc)
@@ -645,6 +655,7 @@ class LiveMapper:
             if not self.rec["x"]:
                 return dict(x=0.0, y=self.cam_h, z=0.0, yaw=0.0, pitch=0.0, source="waiting", score=0.0, frame=0)
             x, z = self.rec["x"][-1], self.rec["z"][-1]; src = self.rec["source"][-1]; sc = self.rec["score"][-1]; fr = self.rec["frame"][-1]
+            y_floor = self.rec["y"][-1]
             yaw, pitch = self.rec["yaw"][-1], self.rec["pitch"][-1]
         t = self.t_latest if self.replay else self.inp.latest_t()
         if t is not None and self.cx0 is not None:
@@ -652,7 +663,7 @@ class LiveMapper:
                 yaw, pitch = self.orientation(t)
             except Exception:
                 pass
-        return dict(x=x, y=self.cam_h, z=z, yaw=yaw, pitch=pitch, source=src, score=sc, frame=fr)
+        return dict(x=x, y=self.cam_h + y_floor, z=z, yaw=yaw, pitch=pitch, source=src, score=sc, frame=fr, floor_y=y_floor, tilt_deg=math.degrees(self.tilt_now))
 
     def status(self):
         c = self.counts
@@ -665,7 +676,7 @@ class LiveMapper:
 
     def path(self):
         with self.lock:
-            return dict(x=[round(v, 3) for v in self.rec["x"]], z=[round(v, 3) for v in self.rec["z"]], source=list(self.rec["source"]))
+            return dict(x=[round(v, 3) for v in self.rec["x"]], z=[round(v, 3) for v in self.rec["z"]], y=[round(v, 3) for v in self.rec["y"]], source=list(self.rec["source"]))
 
     def frame_jpeg(self, world=None):
         with self.lock:
@@ -693,7 +704,7 @@ class LiveMapper:
             return
         x = np.array(r["x"]); z = np.array(r["z"])
         L = float(np.hypot(np.diff(x), np.diff(z)).sum()) if len(x) > 1 else 0.0
-        (self.md / "odometry.json").write_text(json.dumps(dict(t_ns=r["t_ns"], x=r["x"], z=r["z"], yaw=r["yaw"], pitch=r["pitch"], source=r["source"],
+        (self.md / "odometry.json").write_text(json.dumps(dict(t_ns=r["t_ns"], x=r["x"], y=r["y"], z=r["z"], tilt=r["tilt"], yaw=r["yaw"], pitch=r["pitch"], source=r["source"],
                                                                 score=r["score"], stream_frame=r["frame"], keyframes=kf, path_m=L, cam_h=self.cam_h,
                                                                 pitch0_rad=self.pitch0, live=True, source_dir=str(self.args.source)), indent=0))
         c = self.counts
@@ -804,6 +815,8 @@ def main():
     ap.add_argument("--kf-dist", type=float, default=1.0); ap.add_argument("--kf-turn", type=float, default=15.0)
     ap.add_argument("--odo-width", type=int, default=640); ap.add_argument("--min-score", type=float, default=0.3)
     ap.add_argument("--gun-grow", type=int, default=16)
+    ap.add_argument("--tilt-margin", type=float, default=0.04, help="a sloped floor must beat the level one by this much consensus before the slope is believed (0 keeps the floor flat)")
+    ap.add_argument("--tilt-every", type=int, default=3, help="test the floor's slope every this many measured steps")
     ap.add_argument("--span", type=int, default=3, help="stereo: match a keyframe with this many previous ones")
     ap.add_argument("--build-every", type=float, default=20.0, help="seconds between merges of the whole map (at least twice the last merge's duration)")
     ap.add_argument("--port", type=int, default=8765); ap.add_argument("--no-server", action="store_true")

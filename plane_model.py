@@ -152,7 +152,7 @@ def to_world(rec, pose, args, depth_scale=1.0):
     """Camera-frame cache record → world-space record for this pose.  Planes
     placed by depth (quality 0/1) are scaled about the camera by depth_scale
     (fit_walk.py's per-burst estimate); floor and contact walls are exact."""
-    cam_pos = np.array([pose[0], args.cam_h + (pose[1] if args.tracker_y else 0.0), pose[2]])
+    cam_pos = np.array([pose[0], args.cam_h + float(pose[1]), pose[2]])       # pose y = floor height under the camera
     yaw, pitch = float(pose[3]), float(pose[4])
     qc = rec["quads_cam"].astype(np.float64)
     if depth_scale != 1.0:
@@ -167,8 +167,10 @@ def to_world(rec, pose, args, depth_scale=1.0):
         cent = q.reshape(-1, 3).mean(0)
         if n @ (cent - cam_pos) < 0:
             n = -n
+        base_rel = pl[7] if len(pl) > 7 else np.nan                 # base (wall) or level (floor) height above the camera's floor
         planes.append([n[0], n[1], n[2], float(n @ cent), cent[0], cent[1], cent[2], pl[3], pl[4],
-                       pl[5] if len(pl) > 5 else 0.0, pl[6] if len(pl) > 6 else np.nan, float(i)])
+                       pl[5] if len(pl) > 5 else 0.0, pl[6] if len(pl) > 6 else np.nan, float(i),
+                       float(pose[1]) + base_rel if np.isfinite(base_rel) else np.nan])
     return dict(quads=quads, cols=rec["cols"], pid=rec["pid"], planes=np.array(planes, np.float64),
                 burst=rec["burst"], cam=cam_pos, yaw=np.float64(yaw), pitch=np.float64(pitch))
 
@@ -180,8 +182,9 @@ def level_frame(pitch):
     return np.array([[1.0, 0.0, 0.0], [0.0, -cp, sp], [0.0, sp, cp]])
 
 
-def floor_contact_plane(region, floor_mask, Ki, pitch, cam_h, min_pts=25, min_span=1.0, tol=0.15):
-    """Wall plane from where it meets the floor.  Returns (n_cam, d, info) or None."""
+def floor_contact_plane(region, floor_mask, Ki, pitch, cam_h, min_pts=25, min_span=1.0, tol=0.15, max_dist=15.0):
+    """Wall plane from where it meets the floor (a level plane cam_h below the camera).
+    Returns (n_cam, d, info) or None; info has the contact's median distance."""
     import cv2
     near = cv2.dilate(floor_mask.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
     ys, xs = np.nonzero(region & near)
@@ -197,7 +200,7 @@ def floor_contact_plane(region, floor_mask, Ki, pitch, cam_h, min_pts=25, min_sp
     P = dirs[down] * t[:, None]
     P2 = P[:, [0, 2]]
     dist = np.linalg.norm(P2, axis=1)
-    keep = (dist > 0.8) & (dist < 15.0)
+    keep = (dist > 0.8) & (dist < max_dist)
     P2 = P2[keep]
     if len(P2) < min_pts:
         return None
@@ -229,7 +232,8 @@ def floor_contact_plane(region, floor_mask, Ki, pitch, cam_h, min_pts=25, min_sp
     d = float(nrm @ c)
     n_level = np.array([nrm[0], 0.0, nrm[1]])
     n_cam = M.T @ n_level
-    return n_cam, d, dict(n_pts=int(inl.sum()), span=span, rms=float(np.sqrt(np.mean(((Q - c) @ nrm) ** 2))))
+    return n_cam, d, dict(n_pts=int(inl.sum()), span=span, rms=float(np.sqrt(np.mean(((Q - c) @ nrm) ** 2))),
+                          dist=float(np.median(np.linalg.norm(Q, axis=1))), h=float(cam_h))
 
 
 def lines_heading(segs, region, K, pitch, min_inl=15, min_share=0.4):
@@ -279,7 +283,8 @@ def cache_sig(md, b, args):
                            d_max=args.d_max, fov=args.fov, min_px=args.min_px,
                            flow=args.flow_scale, wall_slope=args.wall_slope, cam_h=round(float(args.cam_h), 4),
                            cvp=args.contact_vp_deg, st=(0 if args.no_stereo or not sp0.exists() else int(sp0.stat().st_mtime)),
-                           smin=args.stereo_min, ssp=args.stereo_spread, v=20))
+                           smin=args.stereo_min, ssp=args.stereo_spread, sstrong=args.stereo_strong,
+                           cmax=args.contact_max, cmin=args.contact_min_pts, v=21))
 
 
 def cache_hit(md, b, args):
@@ -349,19 +354,46 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
         if floor_px.any() and region.sum() >= args.min_px and (ov >= 0.5 * floor_px.sum() or ov >= 0.6 * region.sum()):
             floor_groups.add(rep_)
     floor_mask = np.isin(lab, [k for r_ in floor_groups for k in groups[r_]]) if floor_groups else np.zeros_like(lab, bool)
+    # binocular points of this keyframe (stereo_points.py): metric depth that owes nothing to DepthAnything
+    stereo = None
+    sp = md / "frames" / f"burst_{b:04d}" / "stereo.npz"
+    if sp.exists() and not args.no_stereo:
+        zs = np.load(sp, allow_pickle=False)
+        if len(zs["xc"]) >= 8:
+            su = np.round(zs["uv"][:, 0] * (W / float(view.K_full[0, 2] * 2))).astype(int)
+            sv = np.round(zs["uv"][:, 1] * (H / float(view.K_full[1, 2] * 2))).astype(int)
+            okp = (su >= 0) & (su < W) & (sv >= 0) & (sv < H)
+            stereo = dict(xc=zs["xc"][okp].astype(np.float64), u=su[okp], v=sv[okp])
     # pavements and kerbs: level planes within 0.4 m of the floor also count as
-    # floor for the contact test (a building stands on the pavement, not the road)
+    # floor for the contact test (a building stands on the pavement, not the road).
+    # Each floor-like group remembers how far below the camera it lies: the main floor
+    # cam_h exactly; a pavement by its triangulated points when it has them, else by
+    # DepthAnything.  A wall's contact line is back-projected onto the level it touches.
     M_lv = level_frame(pitch)
+    floor_like = [(floor_mask.copy(), float(args.cam_h))]
+    level_h = {}                                   # group -> height below the camera (level planes)
     for rep_, members in groups.items():
         if rep_ in floor_groups:
-            continue
+            level_h[rep_] = float(args.cam_h); continue
         p_, n_, d_ = view.fusion.params(members)
         n_lv = M_lv @ n_
         if abs(n_lv[1]) > 0.9 and d_ > 0:
             # height of that plane under the camera: along world-down the distance is d_/|n·down|
             h_ = d_ / max(abs(float(n_ @ n_floor_cam)), 1e-6)
+            src_h = "DA"
+            if stereo is not None:
+                reg_ = np.isin(lab, list(members))
+                sel_ = reg_[stereo["v"], stereo["u"]]
+                if sel_.sum() >= 8:
+                    y_lv = (stereo["xc"][sel_] @ M_lv.T)[:, 1]            # level frame, y up: floor points are negative
+                    hs = -np.median(y_lv); mad = float(np.median(np.abs(-y_lv - hs)))
+                    if hs > 0.2 and mad < 0.12:
+                        h_ = float(hs); src_h = f"stereo({int(sel_.sum())})"
+            level_h[rep_] = (h_, src_h)
             if abs(h_ - args.cam_h) < 0.4:
-                floor_mask |= np.isin(lab, list(members))
+                m_ = np.isin(lab, list(members))
+                floor_mask |= m_
+                floor_like.append((m_, float(h_)))
     segs = None
     if not args.no_lines:
         try:
@@ -374,17 +406,48 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
             segs = None
     M_level = level_frame(pitch)
     quality_count = {"contact": 0, "stereo": 0, "lines": 0, "depth": 0}
-    # binocular points of this keyframe (stereo_points.py): metric depth that owes nothing to DepthAnything
-    stereo = None
-    sp = md / "frames" / f"burst_{b:04d}" / "stereo.npz"
-    if sp.exists() and not args.no_stereo:
-        zs = np.load(sp, allow_pickle=False)
-        if len(zs["xc"]) >= 8:
-            su = np.round(zs["uv"][:, 0] * (W / float(view.K_full[0, 2] * 2))).astype(int)
-            sv = np.round(zs["uv"][:, 1] * (H / float(view.K_full[1, 2] * 2))).astype(int)
-            okp = (su >= 0) & (su < W) & (sv >= 0) & (sv < H)
-            stereo = dict(xc=zs["xc"][okp].astype(np.float64), u=su[okp], v=sv[okp])
     yy_px, xx_px = np.mgrid[0:H, 0:W]
+    near_k = np.ones((7, 7), np.uint8)
+    floor_like_near = [(cv2.dilate(m_.astype(np.uint8), near_k) > 0, h_) for m_, h_ in floor_like]
+
+    def contact_level(region):
+        """Height below the camera of the floor-like surface this region touches most."""
+        best_n, best_h = 0, float(args.cam_h)
+        for near_, h_ in floor_like_near:
+            n_ = int((region & near_).sum())
+            if n_ > best_n:
+                best_n, best_h = n_, h_
+        return best_h
+
+    def stereo_fit(region, n_default, upright):
+        """Plane through the triangulated points inside the region: (n, d, n_pts, spread) or None.
+        Heading from the region's own edges when upright, else from the points when they
+        spread in two directions, else DepthAnything's."""
+        if stereo is None:
+            return None
+        sel_s = region[stereo["v"], stereo["u"]]
+        if sel_s.sum() < args.stereo_min:
+            return None
+        Xs = stereo["xc"][sel_s]
+        n_s = None
+        if upright and segs is not None:
+            n_l = lines_heading(segs, region, K, pitch)
+            if n_l is not None:
+                n_s = M_level.T @ n_l
+        if n_s is None and sel_s.sum() >= 20:
+            c_s = Xs.mean(0); _, sv_, vt_ = np.linalg.svd(Xs - c_s, full_matrices=False)
+            if sv_[1] > 3.0 * sv_[2] and sv_[1] > 0.5:
+                n_s = vt_[2]
+        if n_s is None:
+            n_s = n_default.copy()
+        if float(n_s @ Xs.mean(0)) < 0:
+            n_s = -n_s
+        offs = Xs @ n_s
+        d_s = float(np.median(offs))
+        spread = float(np.median(np.abs(offs - d_s))) / max(d_s, 1e-6)
+        if d_s <= 0.3 or spread >= args.stereo_spread:
+            return None
+        return n_s, d_s, int(sel_s.sum()), spread
     # pass 1: which planes touch the floor, and the walls' own raw -> 1/z line
     contact = {}
     pairs_raw, pairs_inv = [], []
@@ -398,7 +461,7 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
         n_level = M_level @ n_
         if abs(n_level[1]) >= 0.8:
             continue
-        ex = floor_contact_plane(region, floor_mask, Ki, pitch, args.cam_h)
+        ex = floor_contact_plane(region, floor_mask, Ki, pitch, contact_level(region), min_pts=args.contact_min_pts, max_dist=args.contact_max)
         if ex is None:
             continue
         contact[rep_] = ex
@@ -445,9 +508,9 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
         # plane's region can be much bigger than the inlier set), or is
         # mostly made of them (a second floor fragment)
         is_floor = rep in floor_groups
-        quality = 0; scale_hint = np.nan; stereo_note = ""
+        quality = 0; scale_hint = np.nan; stereo_note = ""; base_rel = np.nan
         if is_floor:
-            n, d = n_floor_cam, d_floor_cam; quality = 3
+            n, d = n_floor_cam, d_floor_cam; quality = 3; base_rel = 0.0
         else:
             n_level = M_level @ n
             upright = abs(n_level[1]) < 0.35
@@ -465,57 +528,63 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
                     if off > args.contact_vp_deg:
                         drops["contact_vs_lines"] = drops.get("contact_vs_lines", 0) + 1
                         exact = None
-            if exact is None:
-                # depth-placed plane: convert its ramp with the walls' own line
-                n, d = PV.plane_from_ramp(p, a_w, b_w, K)
-                n_level = M_level @ n
-                upright = abs(n_level[1]) < 0.35
-            if exact is not None:
-                # how far the DA plane put this wall vs. where the floor contact puts it,
-                # along the ray through the region's centre: this burst's depth scale hint
-                ys_c, xs_c = np.nonzero(region)
-                ray_c = Ki @ np.array([float(np.median(xs_c)), float(np.median(ys_c)), 1.0])
-                n_da, d_da = PV.plane_from_ramp(p, a_w, b_w, K)      # where the walls' line puts it
-                t_da = d_da / float(ray_c @ n_da) if abs(float(ray_c @ n_da)) > 1e-6 else np.nan
+            # where DepthAnything (through the walls' own line) puts this plane: the fallback,
+            # and the reference for this keyframe's depth-scale hint
+            n_da, d_da = PV.plane_from_ramp(p, a_w, b_w, K)
+            n_level_da = M_level @ n_da
+            upright = abs(n_level_da[1]) < 0.35
+            ys_c, xs_c = np.nonzero(region)
+            ray_c = Ki @ np.array([float(np.median(xs_c)), float(np.median(ys_c)), 1.0])
+
+            def along_centre(n_, d_):
+                den_ = float(ray_c @ n_)
+                return d_ / den_ if abs(den_) > 1e-6 else np.nan
+
+            t_da = along_centre(n_da, d_da)
+            st = stereo_fit(region, n_da, upright)
+            strong = st is not None and st[2] >= args.stereo_strong
+            if strong:
+                # enough triangulated points: they place the wall (metric, no floor assumption).
+                # A contact line then measures the height of the floor the wall stands on,
+                # relative to the floor under the camera (a pavement +0.15, a landing +1.2, ...)
+                n, d = st[0], st[1]; quality = 2; stereo_note = f" stereo({st[2]})"
+                if exact is not None:
+                    near = cv2.dilate(floor_mask.astype(np.uint8), near_k) > 0
+                    ys_b, xs_b = np.nonzero(region & near)
+                    if len(xs_b) >= 10:
+                        rays_b = np.stack([xs_b, ys_b, np.ones(len(xs_b))], -1).astype(np.float64) @ Ki.T
+                        den_b = rays_b @ n
+                        okb = den_b > 1e-6
+                        if okb.sum() >= 10:
+                            Xb = rays_b[okb] * (d / den_b[okb])[:, None]
+                            y_lv = (Xb @ M_level.T)[:, 1]                          # level frame, y up, camera at 0
+                            base_rel = float(np.median(y_lv)) + float(args.cam_h)
+                            if abs(base_rel) < 0.08:
+                                base_rel = 0.0
+                            stereo_note += f" base{base_rel:+.2f}"
+                elif not upright:
+                    nl_s = M_level @ n
+                    if abs(float(nl_s[1])) > 0.7:                        # the plane's height on the camera's vertical, relative to the camera's floor
+                        base_rel = float(args.cam_h) + d / float(nl_s[1])
+                t_st = along_centre(n, d)
+                if np.isfinite(t_da) and np.isfinite(t_st) and t_da > 0 and t_st > 0:
+                    scale_hint = float(t_st / t_da)
+            elif exact is not None:
                 n, d, _info = exact; quality = 2
-                t_ex = d / float(ray_c @ n) if abs(float(ray_c @ n)) > 1e-6 else np.nan
+                base_rel = float(args.cam_h) - float(_info.get("h", args.cam_h))        # the level the contact was back-projected onto
+                t_ex = along_centre(n, d)
                 if np.isfinite(t_da) and np.isfinite(t_ex) and t_da > 0 and t_ex > 0:
                     scale_hint = float(t_ex / t_da)
             else:
+                n, d = n_da, d_da; n_level = n_level_da
                 if d <= 0:
                     drops["behind"] += 1; continue
-                if stereo is not None:
-                    # points triangulated with the neighbouring keyframes inside this region
-                    # fix its distance; the heading comes from its own edges when they
-                    # speak, else from the points themselves if they spread, else DepthAnything
-                    sel_s = region[stereo["v"], stereo["u"]]
-                    if sel_s.sum() >= args.stereo_min:
-                        Xs = stereo["xc"][sel_s]
-                        n_s = None
-                        if upright and segs is not None:
-                            n_l = lines_heading(segs, region, K, pitch)
-                            if n_l is not None:
-                                n_s = M_level.T @ n_l
-                        if n_s is None and sel_s.sum() >= 20:
-                            c_s = Xs.mean(0); _, sv_, vt_ = np.linalg.svd(Xs - c_s, full_matrices=False)
-                            if sv_[1] > 3.0 * sv_[2] and sv_[1] > 0.5:          # the points spread in two directions
-                                n_s = vt_[2]
-                        if n_s is None:
-                            n_s = n.copy()
-                        if float(n_s @ Xs.mean(0)) < 0:
-                            n_s = -n_s
-                        offs = Xs @ n_s
-                        d_s = float(np.median(offs))
-                        spread = float(np.median(np.abs(offs - d_s))) / max(d_s, 1e-6)
-                        if d_s > 0.3 and spread < args.stereo_spread:
-                            # how far DepthAnything had it along the region's centre ray: this burst's scale hint
-                            ys_c, xs_c = np.nonzero(region)
-                            ray_c = Ki @ np.array([float(np.median(xs_c)), float(np.median(ys_c)), 1.0])
-                            t_da = d / float(ray_c @ n) if abs(float(ray_c @ n)) > 1e-6 else np.nan
-                            t_st = d_s / float(ray_c @ n_s) if abs(float(ray_c @ n_s)) > 1e-6 else np.nan
-                            if np.isfinite(t_da) and np.isfinite(t_st) and t_da > 0 and t_st > 0:
-                                scale_hint = float(t_st / t_da)
-                            n, d = n_s, d_s; quality = 2; stereo_note = f" stereo({int(sel_s.sum())})"
+                if st is not None:
+                    # fewer points, but enough to fix the distance
+                    n, d = st[0], st[1]; quality = 2; stereo_note = f" stereo({st[2]})"
+                    t_st = along_centre(n, d)
+                    if np.isfinite(t_da) and np.isfinite(t_st) and t_da > 0 and t_st > 0:
+                        scale_hint = float(t_st / t_da)
                 if quality != 2 and upright:
                     n_l = lines_heading(segs, region, K, pitch)
                     if n_l is not None:
@@ -529,6 +598,14 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
                             if n_new @ Xc_c.mean(0) < 0:
                                 n_new = -n_new
                             n, d = n_new, float(n_new @ Xc_c.mean(0)); quality = 1
+                if not upright and not np.isfinite(base_rel):
+                    nl_ = M_level @ n
+                    if abs(float(nl_[1])) > 0.7 and d > 0:
+                        lh = level_h.get(rep)
+                        if isinstance(lh, tuple):
+                            base_rel = float(args.cam_h) - lh[0]           # pavement height (stereo when it had points)
+                        else:
+                            base_rel = float(args.cam_h) + d / float(nl_[1])
         scale_note = " floor" if is_floor else ({2: " contact", 1: " lines", 0: ""}[quality] if not stereo_note else stereo_note)
         if quality == 2 and np.isfinite(scale_hint):
             scale_note += f"(DA x{scale_hint:.2f})"
@@ -581,7 +658,7 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
         pid.append(np.full(len(Xq), len(planes), np.int32))
         e1 = Xq[:, 1] - Xq[:, 0]; e2 = Xq[:, 3] - Xq[:, 0]
         area = float(np.linalg.norm(np.cross(e1, e2), axis=1).sum())
-        planes.append([n[0], n[1], n[2], area, float(np.nanmedian(zc[ok])), float(quality), scale_hint])
+        planes.append([n[0], n[1], n[2], area, float(np.nanmedian(zc[ok])), float(quality), scale_hint, base_rel])
         notes.append(f"{float(np.nanmedian(zc[ok])):.1f}m{scale_note}")
     if not quads:
         log(f"burst {b}: no plane survived (dropped {drops})")
@@ -590,6 +667,7 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
                planes_cam=np.array(planes, np.float64), burst=np.int32(b))
     cache.parent.mkdir(exist_ok=True)
     np.savez_compressed(cache, sig=sig, **rec)
+    lv = [f"{k_}:{v_[1]}" for k_, v_ in level_h.items() if isinstance(v_, tuple) and v_[1] != "DA"]
     log(f"burst {b}: {len(planes)} planes kept ({', '.join(notes)}); walls by contact/stereo/lines/depth "
         f"{quality_count['contact']}/{quality_count['stereo']}/{quality_count['lines']}/{quality_count['depth']}; dropped {drops['behind']} behind, "
         f"{drops['far']} far, {drops['small']} small; {drops.get('contact_vs_lines', 0)} contact lines overruled by the wall's own edges; "
@@ -1062,7 +1140,7 @@ def merge_across(per_burst, args, log=print, floaters=()):
         for i, pl in enumerate(pb["planes"]):
             q = pb["quads"][pb["pid"] == i]
             recs.append(dict(k=k, b=b, i=i, n=pl[:3], d=pl[3], c=pl[4:7], area=pl[7], q=q,
-                             quality=int(pl[9]) if len(pl) > 9 else 0,
+                             quality=int(pl[9]) if len(pl) > 9 else 0, level_y=float(pl[12]) if len(pl) > 12 else np.nan,
                              dist=float(np.linalg.norm(pl[4:7] - pb["cam"])),
                              upright=bool(pl[9] < 3 and abs(pl[1]) < 0.5)))
     index = {(r["b"], r["i"]): m for m, r in enumerate(recs)}
@@ -1087,8 +1165,11 @@ def merge_across(per_burst, args, log=print, floaters=()):
                 continue
             if abs(float(a["n"] @ c["n"])) < cos_t:
                 continue
-            md_ = args.merge_dist if (a["quality"] >= 2 and c["quality"] >= 2) else 3 * args.merge_dist
+            both_exact = a["quality"] >= 2 and c["quality"] >= 2
+            md_ = (min(args.merge_dist, args.level_tol) if both_exact else 3 * args.merge_dist)
             if abs(float(a["n"] @ c["c"]) - a["d"]) > md_ or abs(float(c["n"] @ a["c"]) - c["d"]) > md_:
+                continue
+            if both_exact and np.isfinite(a["level_y"]) and np.isfinite(c["level_y"]) and abs(a["level_y"] - c["level_y"]) > args.level_tol:
                 continue
             pa, ta = trees[i]; pc, tc = trees[j]
             dd, _ = tc.query(pa, k=1, distance_upper_bound=args.merge_gap)
@@ -1107,6 +1188,8 @@ def merge_across(per_burst, args, log=print, floaters=()):
     groups = {}
     for k in range(len(recs)):
         groups.setdefault(uf.find(k), []).append(k)
+    lv_ = np.array([r["level_y"] for r in recs if not r["upright"] and np.isfinite(r["level_y"])])
+    log(f"levels: {len(lv_)} level planes with a measured height, {np.min(lv_) if len(lv_) else 0:+.2f}..{np.max(lv_) if len(lv_) else 0:+.2f} m")
     log(f"merge: {len(recs)} planes from {len(per_burst)} bursts; {len(pairs)} wall pairs (offsets median "
         f"{np.median(offs) if len(offs) else 0:.2f} m, {int((offs > 0.9).sum())} beyond the old 0.9 m band) and "
         f"{n_pairs} floor/level pairs -> {len(groups)} surfaces")
@@ -1157,7 +1240,7 @@ def merge_across(per_burst, args, log=print, floaters=()):
             q = np.concatenate([q] + pushed_q); c = np.concatenate([c] + pushed_c); bb = np.concatenate([bb] + pushed_b)
         quads.append(q.astype(np.float32)); cols.append(c.astype(np.uint8))
         gid.append(np.full(len(q), len(surf), np.int32)); bursts.append(bb.astype(np.int32))
-        surf.append([n[0], n[1], n[2], d, wsum, len(members)])
+        surf.append([n[0], n[1], n[2], d, wsum, len(members), recs[best]["level_y"], float(recs[best]["quality"])])
     if n_raster:
         log(f"rasterised {n_raster} merged surfaces into single layers ({args.cell * 100:.0f} cm cells); "
             f"{n_moved:,} tiles re-projected onto their surface's best placement")
@@ -1265,6 +1348,10 @@ def build_parser():
     ap.add_argument("--no-stereo", action="store_true", help="ignore stereo_points.py's triangulated points")
     ap.add_argument("--stereo-min", type=int, default=8, help="triangulated points a region needs before they place it")
     ap.add_argument("--stereo-spread", type=float, default=0.12, help="median spread of the points about the plane, as a fraction of its distance")
+    ap.add_argument("--stereo-strong", type=int, default=20, help="with at least this many well-fitting triangulated points a wall is placed by them even when it has a floor contact; the contact then measures the height of the floor it stands on")
+    ap.add_argument("--contact-max", type=float, default=10.0, help="a floor contact farther than this (m) does not place a wall")
+    ap.add_argument("--contact-min-pts", type=int, default=40, help="contact pixels (working resolution) a wall needs before its contact line counts")
+    ap.add_argument("--level-tol", type=float, default=0.15, help="two exactly placed level surfaces merge only when their heights agree within this (m): storeys stay apart")
     ap.add_argument("--contact-vp-deg", type=float, default=30.0, help="a contact line whose heading disagrees with the wall's own vanishing point by more than this is dropped (the region is two walls fused)")
     ap.add_argument("--tracker-y", action="store_true", help="use the recorded camera heights instead of a flat floor")
     ap.add_argument("--merge-span", type=int, default=3, help="merge planes only between bursts this close in sequence")
