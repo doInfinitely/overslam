@@ -43,7 +43,7 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 import carto_geom as G
-from floor_odometry import Odometer, desktop_frames
+from floor_odometry import Odometer, desktop_frames, integrate_keys
 from floor_speed import key_states
 
 DA_MODEL = "depth-anything/Depth-Anything-V2-Small-hf"
@@ -169,16 +169,13 @@ def main():
     odo = Odometer(K, cam_h0, valid, tile=max(16, int(round(24 * Wo / 640))))
 
     def held_in(t0, t1):
+        """Hold seconds per key in [t0, t1], plus F/L (seconds along forward/right with the game's
+        normalised diagonal) and T (seconds of requested motion): see integrate_keys."""
         st_ = {"W": False, "A": False, "S": False, "D": False}; i = 0
-        tot = {k: 0.0 for k in st_}; t = t0
         while i < len(keys) and keys[i][0] <= t0:
             st_[keys[i][1]] = keys[i][2]; i += 1
-        while i < len(keys) and keys[i][0] <= t1:
-            for k, v in st_.items():
-                if v: tot[k] += (keys[i][0] - t) * 1e-9
-            t = keys[i][0]; st_[keys[i][1]] = keys[i][2]; i += 1
-        for k, v in st_.items():
-            if v: tot[k] += (t1 - t) * 1e-9
+        tot, F, L, T, _ = integrate_keys(keys, i, st_, t0, t1)
+        tot["F"] = F; tot["L"] = L; tot["T"] = T
         return tot
 
     src = ["start"]; scores = [1.0]
@@ -195,7 +192,7 @@ def main():
         dt = (t_ns[i] - t_ns[i - 1]) * 1e-9
         h = held_in(int(t_ns[i - 1]), int(t_ns[i])); holds.append(h)
         yaw0 = float(yaw[i - 1]); fwd_w = np.array([math.sin(yaw0), math.cos(yaw0)]); right_w = np.array([math.cos(yaw0), -math.sin(yaw0)])
-        moving = (h["W"] + h["S"] + h["A"] + h["D"]) > 0.02
+        moving = h["T"] > 0.02
         if not moving:
             steps.append(np.zeros(2)); src.append("still"); scores.append(1.0); n_still += 1; tilts.append(tilt_now); dys.append(0.0)
         else:
@@ -249,7 +246,7 @@ def main():
     pos = np.zeros((n, 2)); reck = np.zeros((n, 2)); hgt = np.zeros(n)
     for i in range(1, n):
         yaw0 = float(yaw[i - 1]); fwd_w = np.array([math.sin(yaw0), math.cos(yaw0)]); right_w = np.array([math.cos(yaw0), -math.sin(yaw0)])
-        h = holds[i]; key_step = (h["W"] - h["S"]) * speed * fwd_w + (h["D"] - h["A"]) * strafe_speed * right_w
+        h = holds[i]; key_step = speed * (h["F"] * fwd_w + h["L"] * right_w)        # one speed in every direction (integrate_keys)
         reck[i] = reck[i - 1] + key_step
         pos[i] = pos[i - 1] + (key_step if steps[i] is None else scale * steps[i])
         hgt[i] = hgt[i - 1] + scale * dys[i]

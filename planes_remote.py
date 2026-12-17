@@ -74,8 +74,14 @@ def worker_main(idx, args):
                     except urllib.error.HTTPError:
                         pass
             # fresh poses every job (the file grows), the keyframe and the previous ones it is matched with
-            _, data = http(f"{base}/api/work/file?path=burst_poses.npy"); (md / "burst_poses.npy").write_bytes(data)
-            poses = np.load(md / "burst_poses.npy").astype(np.float64)
+            for attempt in range(3):          # the server serves the poses from memory now; an older server could hand out a half-written file
+                _, data = http(f"{base}/api/work/file?path=burst_poses.npy"); (md / "burst_poses.npy").write_bytes(data)
+                try:
+                    poses = np.load(md / "burst_poses.npy").astype(np.float64); break
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    time.sleep(1.0)
             for j in [k] + list(job["prev"]):
                 if j in have:
                     continue

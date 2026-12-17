@@ -85,12 +85,20 @@ class Odometer:
         v = np.sort(v)[::-1]
         return float(np.clip(v[:max(self.min_tiles, len(v) // 2)], -1, 1).mean())
 
-    def pair(self, g0, g1, yaw0, pitch0, yaw1, pitch1, tilt=0.0):
+    def pair(self, g0, g1, yaw0, pitch0, yaw1, pitch1, tilt=0.0, hp=None):
         """Everything that does not depend on the candidate step.  tilt: slope of the floor
         along the view direction (radians, uphill ahead positive); the floor plane leans by
-        it, the camera stands cam_h*cos(tilt) off it, and a forward step runs up it."""
-        hp0 = self.filt(g0); hp1 = self.filt(g1)
+        it, the camera stands cam_h*cos(tilt) off it, and a forward step runs up it.
+        hp: the two filtered frames when the caller already has them (they do not depend on
+        the tilt).  Only the band of rows that holds floor is scored: frame 1 is warped into
+        that band alone, which is a third of the frame or less."""
+        hp0, hp1 = hp if hp is not None else (self.filt(g0), self.filt(g1))
         floor = self.valid & self.floor_rows(pitch0, tilt)
+        rows = np.flatnonzero(floor.any(axis=1))
+        if len(rows):
+            r0 = int(rows[0]); r1 = min(self.H, r0 + ((int(rows[-1]) + 1 - r0 + self.tile - 1) // self.tile) * self.tile)
+        else:
+            r0 = r1 = 0
         R0 = rot_cam_to_world(yaw0, pitch0); R1 = rot_cam_to_world(yaw1, pitch1)
         cp, sp = math.cos(pitch0), math.sin(pitch0)
         # floor normal in the y-down camera frame: level (0, cos p, -sin p), leaning back by tilt
@@ -100,14 +108,17 @@ class Odometer:
         n0 = -(M.T @ n_lvl)
         fwd_h = np.array([math.sin(yaw0), 0.0, math.cos(yaw0)])
         fwd = np.array([fwd_h[0] * ct, stt, fwd_h[2] * ct])
-        return dict(hp0=hp0, hp1=hp1, w0=floor.astype(np.float32), floor=floor,
+        band = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, float(r0)], [0.0, 0.0, 1.0]])     # band row -> frame row
+        return dict(hp0=hp0[r0:r1], hp1=hp1, w0=floor[r0:r1].astype(np.float32), floor=floor, r0=r0, r1=r1, band=band,
                     Rrel=R1.T @ R0, R1=R1, n0=n0, h=self.cam_h * ct, tilt=tilt,
                     fwd=fwd, right=np.array([math.cos(yaw0), 0.0, -math.sin(yaw0)]))
 
     def score(self, P, s_f, s_l):
+        if P["r1"] <= P["r0"]:
+            return np.nan
         dc = P["R1"].T @ (s_f * P["fwd"] + s_l * P["right"])
         Hm = self.K @ (P["Rrel"] - np.outer(dc, P["n0"]) / P.get("h", self.cam_h)) @ self.Ki
-        warped = cv2.warpPerspective(P["hp1"], Hm, (self.W, self.H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        warped = cv2.warpPerspective(P["hp1"], Hm @ P["band"], (self.W, P["r1"] - P["r0"]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                      borderMode=cv2.BORDER_CONSTANT, borderValue=np.nan)
         w = P["w0"] * np.isfinite(warped)
         ncc, ok = self._tiles(P["hp0"], np.nan_to_num(warped), w)
@@ -117,8 +128,9 @@ class Odometer:
         """Consensus of a known step under each floor tilt: (best tilt, its score, the level score).
         A real slope beats the level floor by a margin; on a flat floor the level wins."""
         best = (0.0, -np.inf); level = np.nan
+        hp = (self.filt(g0), self.filt(g1))
         for t in tilts:
-            P = self.pair(g0, g1, yaw0, pitch0, yaw1, pitch1, tilt=t)
+            P = self.pair(g0, g1, yaw0, pitch0, yaw1, pitch1, tilt=t, hp=hp)
             if P["floor"].sum() < 4 * self.tile * self.tile:
                 continue
             sc = self.score(P, s_f, s_l)
@@ -152,6 +164,34 @@ class Odometer:
         zero = self.score(P, 0.0, 0.0)
         return dict(fwd=best[1], lat=best[2], score=best[0], zero=float(zero) if np.isfinite(zero) else np.nan,
                     grid=fs, profile=np.nanmax(prof, axis=1), n_tiles=int(np.isfinite(prof).any() and P["floor"].sum() // (self.tile ** 2)))
+
+
+MOVE_KEYS = ("W", "A", "S", "D")
+
+
+def integrate_keys(keys, i, st, t0, t1):
+    """Walk the move-key events (t_ns, name, down) from index i, with st the key state at t0
+    (updated in place), through [t0, t1].  Returns (hold seconds per key, F, L, T, i): F and L
+    are the seconds walked along forward and right with the game's normalised diagonal - W
+    with D moves at the walking speed along the diagonal, not at sqrt(2) times it - and T the
+    seconds the keys asked for any motion (W with S cancel).  i is the first event after t1."""
+    tot = {k: 0.0 for k in MOVE_KEYS}; acc = [0.0, 0.0, 0.0]
+    t = t0
+
+    def add(d):
+        if d <= 0:
+            return
+        for k, v in st.items():
+            if v:
+                tot[k] += d
+        f = (1 if st["W"] else 0) - (1 if st["S"] else 0); l = (1 if st["D"] else 0) - (1 if st["A"] else 0)
+        if f or l:
+            n = math.hypot(f, l); acc[0] += d * f / n; acc[1] += d * l / n; acc[2] += d
+
+    while i < len(keys) and keys[i][0] <= t1:
+        add((keys[i][0] - t) * 1e-9); t = keys[i][0]; st[keys[i][1]] = keys[i][2]; i += 1
+    add((t1 - t) * 1e-9)
+    return tot, acc[0], acc[1], acc[2], i
 
 
 def desktop_frames(paths, strip=0.025, same=8.0, min_bright=140.0, uniform=0.6):

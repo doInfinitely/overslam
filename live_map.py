@@ -65,7 +65,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import carto_geom as G
-from floor_odometry import Odometer
+from floor_odometry import Odometer, integrate_keys
 from floor_speed import pitch_from_verticals
 
 RE_MOUSE = re.compile(r'"t_wall_ns":(\d+),"type":"mouse_move","dx":(-?\d+),"dy":(-?\d+)')
@@ -77,9 +77,36 @@ def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
 
 
-def atomic_save(path: Path, arr):
+def atomic_save(path: Path, arr, tries=40):
+    """np.save to a temp file, then swap it in.  On Windows the swap fails while a reader holds
+    the file open (the planes worker loading the poses, the map server serving them), so it is
+    retried for a couple of seconds; as a last resort the file is written in place."""
     tmp = path.with_suffix(".tmp.npy")
-    np.save(tmp, arr); os.replace(tmp, path)
+    np.save(tmp, arr)
+    for _ in range(tries):
+        try:
+            os.replace(tmp, path); return True
+        except OSError:
+            time.sleep(0.05)
+    try:
+        np.save(path, arr); tmp.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return False
+
+
+def boost_thread(level):
+    """Windows: raise the calling thread's priority, so the odometer gets a core ahead of the
+    game's threads when they compete (the game stays at normal priority; one thread of ours
+    taking precedence costs it little)."""
+    if os.name != "nt" or level == "normal":
+        return False
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        return bool(k.SetThreadPriority(k.GetCurrentThread(), {"above": 1, "high": 2}[level]))
+    except Exception:
+        return False
 
 
 # ----------------------------------------------------------------------------- the input log
@@ -160,24 +187,19 @@ class InputTail:
             return int(self.mt[self.mn - 1]) if self.mn else None
 
     def hold_times(self, t0, t1):
-        """Seconds each move key was held inside [t0, t1].  Calls must come with t0 non-decreasing."""
+        """Seconds each move key was held inside [t0, t1], plus "F" and "L": seconds walked along
+        forward and right with the game's normalised diagonal (see integrate_keys), and "T": seconds
+        of requested motion.  Calls must come with t0 non-decreasing."""
         with self.lock:
             keys = self.keys
-            i = self._ki; st = self._kst
+            i = self._ki; st = dict(self._kst)
             if self._kt is None or t0 < self._kt:        # (re)start from the beginning
                 i = 0; st = {k: False for k in MOVE_KEYS}
             while i < len(keys) and keys[i][0] <= t0:
                 st[keys[i][1]] = keys[i][2]; i += 1
             self._ki, self._kst, self._kt = i, dict(st), t0
-            tot = {k: 0.0 for k in MOVE_KEYS}; t = t0
-            while i < len(keys) and keys[i][0] <= t1:
-                for k, v in st.items():
-                    if v:
-                        tot[k] += (keys[i][0] - t) * 1e-9
-                t = keys[i][0]; st[keys[i][1]] = keys[i][2]; i += 1
-            for k, v in st.items():
-                if v:
-                    tot[k] += (t1 - t) * 1e-9
+            tot, F, L, T, _ = integrate_keys(keys, i, st, t0, t1)
+            tot["F"] = F; tot["L"] = L; tot["T"] = T
             return tot
 
 
@@ -403,7 +425,7 @@ class LiveMapper:
         self.remote_seen = {}; self.remote_done = 0; self.local_done = 0; self.job_fails = {}
         self.kf_written_all = False; self.worker_closed = False; self.started = False
         self.odo = None; self.valid1280 = None; self.K1280 = None; self.Wo = args.odo_width
-        self.odo_times = []; self.last_dt = 0.0
+        self.odo_times = []; self.timing = []; self.t_stall_said = 0.0; self.last_dt = 0.0
 
     # ---- orientation
     def orientation(self, t_ns):
@@ -465,11 +487,14 @@ class LiveMapper:
         if masks is None:
             print("warning: no masks.npz (HUD/weapon); the odometry will be worse - run make_masks.py on an earlier map and --from it", flush=True)
 
-    def measure_step(self, g0, g1, yaw0, pitch0, yaw1, pitch1, fr, lr, coarse=0.06, fine=0.01, zero_test=False):
-        """Odometer.step, cheaper: a forward sweep when only W/S is held (as offline); when A/D is
-        held too, a joint grid at twice the coarse spacing over the side the key allows, then the
-        neighbourhood at the coarse spacing, then fine steps - about 250 warps instead of the
-        ~2000 of the full joint grid.  Ranges and results are in the odometer's reference height."""
+    def measure_step(self, g0, g1, yaw0, pitch0, yaw1, pitch1, fr, lr, zero_test=False, fast=False):
+        """Odometer.step, cheaper, over the window the keys predict.  Straight (W/S only): a
+        forward sweep at 6 cm, then 1 cm around the best.  Strafing: a joint grid at 15 cm, then
+        each axis at 3 cm around the best (coordinate descent from scratch got strafes badly
+        wrong; from the joint grid's best it is fine) - about 100 warps, where the old joint
+        grid took 200 and stalled the live odometer for a second per strafing frame.  fast (the
+        odometer is behind the capture): 10 / 2 cm straight, 20 / 5 cm strafing.  Ranges and
+        results are in the odometer's reference height."""
         odo = self.odo
         P = odo.pair(g0, g1, yaw0, pitch0, yaw1, pitch1, tilt=self.tilt_now)
         if P["floor"].sum() < 4 * odo.tile * odo.tile:
@@ -486,29 +511,52 @@ class LiveMapper:
                         bf, bl, best = float(f), float(l), float(sc)
 
         if not lateral:
-            grid(np.arange(fr[0], fr[1] + 1e-9, coarse), [0.0])
+            c, f_ = (0.1, 0.02) if fast else (0.06, 0.01)
+            grid(np.arange(fr[0], fr[1] + 1e-9, c), [0.0])
+            if not np.isfinite(best):
+                return None
+            grid(np.arange(bf - c, bf + c + 1e-9, f_), [0.0])
         else:
-            grid(np.arange(fr[0], fr[1] + 1e-9, 2 * coarse), np.arange(lr[0], lr[1] + 1e-9, 2 * coarse))
-            if np.isfinite(best):
-                grid(np.arange(bf - 2 * coarse, bf + 2 * coarse + 1e-9, coarse), np.arange(bl - 2 * coarse, bl + 2 * coarse + 1e-9, coarse))
-        if not np.isfinite(best):
-            return None
-        for f in np.arange(bf - coarse, bf + coarse + 1e-9, fine):
-            s = odo.score(P, f, bl)
-            if np.isfinite(s) and s > best:
-                best, bf = float(s), float(f)
-        if lateral:
-            for l in np.arange(bl - coarse, bl + coarse + 1e-9, 2 * fine):
-                s = odo.score(P, bf, l)
-                if np.isfinite(s) and s > best:
-                    best, bl = float(s), float(l)
+            c, f_ = (0.2, 0.05) if fast else (0.15, 0.03)
+            grid(np.arange(fr[0], fr[1] + 1e-9, c), np.arange(lr[0], lr[1] + 1e-9, c))
+            if not np.isfinite(best):
+                return None
+            grid(np.arange(bf - c, bf + c + 1e-9, f_), [bl])
+            grid([bf], np.arange(bl - c, bl + c + 1e-9, f_))
         if zero_test and not (fr[0] <= 0.0 <= fr[1] and lr[0] <= 0.0 <= lr[1]):
             s0 = odo.score(P, 0.0, 0.0)                               # pressed against something: no motion wins
             if np.isfinite(s0) and s0 > best:
                 best, bf, bl = float(s0), 0.0, 0.0
         return dict(fwd=bf, lat=bl, score=best)
 
+    def next_frame(self, item, prev_t):
+        """Live, with newer frames already queued behind `item`: skip forward, but only as far
+        as the floor can still measure the step (two capture periods, under 2 m); more than
+        floor_max_dt behind, jump to the newest frame and let the key log bridge the gap.
+        Returns the frame to process and how many frames are still waiting after it."""
+        q = self.frames_q
+        with q.mutex:
+            newer = list(q.queue)
+        if not newer:
+            return item, 0
+        if prev_t is None or (newer[-1][1] - prev_t) * 1e-9 > self.args.floor_max_dt:
+            take = len(newer)
+        else:
+            limit = 2.2 / max(self.args.fps, 1.0); take = 0
+            for j, it in enumerate(newer):
+                if (it[1] - prev_t) * 1e-9 <= limit:
+                    take = j + 1
+                else:
+                    break
+        for _ in range(take):
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+        return item, len(newer) - take
+
     def odometry_loop(self):
+        boost_thread(self.args.odo_priority if not self.replay else "normal")
         prev = None                                  # (t_ns, gray640, idx)
         pos = np.zeros(2); hgt = 0.0; n_since_vote = 0
         while True:
@@ -519,14 +567,12 @@ class LiveMapper:
                     if self.frames_q.empty():
                         break
                 continue
-            if self.skip_old:                        # live: take the newest frame, skip the rest
-                while True:
-                    try:
-                        item = self.frames_q.get_nowait()
-                    except queue.Empty:
-                        break
+            behind = 0
+            if self.skip_old:                        # live: behind the capture? skip forward (next_frame)
+                item, behind = self.next_frame(item, prev[0] if prev is not None else None)
             i, t_ns, bgr = item
-            t_proc = time.time()
+            t_proc = time.time(); t_m0 = None
+            fast = behind > 0 or (prev is not None and (t_ns - prev[0]) * 1e-9 > 1.5 / max(self.args.fps, 1.0) and self.skip_old)
             self.inp.pump()
             if self.odo is None:
                 self.setup_odometry(bgr)
@@ -547,9 +593,12 @@ class LiveMapper:
                 dt = (t_ns - t0) * 1e-9
                 h = self.inp.hold_times(int(t0), int(t_ns))
                 fwd_w = np.array([math.sin(yaw0), math.cos(yaw0)]); right_w = np.array([math.cos(yaw0), -math.sin(yaw0)])
-                moving = (h["W"] + h["S"] + h["A"] + h["D"]) > 0.02
-                key_step = (h["W"] - h["S"]) * self.speed * fwd_w + (h["D"] - h["A"]) * self.speed * right_w
-                key_len = self.speed * (h["W"] + h["S"] + h["A"] + h["D"])
+                moving = h["T"] > 0.02
+                # the game walks at one speed whatever the direction: W with D is the walking speed
+                # along the diagonal, not sqrt(2) times it (integrate_keys); the old sum of the two
+                # keys made every circle-strafed step 41% too long
+                key_step = self.speed * (h["F"] * fwd_w + h["L"] * right_w)
+                key_len = self.speed * h["T"]
                 if not moving:
                     src = "still"
                 elif dt > self.args.floor_max_dt or key_len > self.args.floor_max_step:
@@ -561,8 +610,8 @@ class LiveMapper:
                     # prediction (a full scan from zero takes 3x longer and, on a periodic floor,
                     # can lock onto the wrong repeat) plus an explicit zero-motion test for "blocked"
                     win = self.args.floor_window / self.odo_scale
-                    pf = (h["W"] - h["S"]) * self.speed / self.odo_scale
-                    pl = (h["D"] - h["A"]) * self.speed / self.odo_scale
+                    pf = self.speed * h["F"] / self.odo_scale
+                    pl = self.speed * h["L"] / self.odo_scale
                     if win > 0:
                         fr = (pf - win, pf + win)
                         lr = (pl - win, pl + win) if (h["A"] + h["D"]) > 0.02 else (0.0, 0.0)
@@ -573,9 +622,9 @@ class LiveMapper:
                             lr = (-reach, reach) if (h["A"] > 0.02 and h["D"] > 0.02) else ((0.0, reach) if h["D"] > h["A"] else (-reach, 0.0))
                         else:
                             lr = (0.0, 0.0)
-                    r = None
+                    r = None; t_m0 = time.time()
                     try:
-                        r = self.measure_step(g0, g, yaw0, pitch0, yaw1, pitch1, fr, lr, zero_test=win > 0)
+                        r = self.measure_step(g0, g, yaw0, pitch0, yaw1, pitch1, fr, lr, zero_test=win > 0, fast=fast)
                     except Exception as e:
                         self.errors += 1
                     if r is not None and r["score"] >= self.args.min_score:
@@ -583,7 +632,7 @@ class LiveMapper:
                         if abs(r["fwd"]) < 0.05 and abs(r["lat"]) < 0.05:
                             src = "blocked"
                         else:
-                            if self.args.tilt_margin > 0 and abs(r["fwd"]) >= 0.3 and r["score"] >= 0.4:
+                            if self.args.tilt_margin > 0 and abs(r["fwd"]) >= 0.3 and r["score"] >= 0.4 and not fast:
                                 self.n_tilt += 1
                                 if self.n_tilt % max(1, self.args.tilt_every) == 0:
                                     t_best, s_best, s_level = self.odo.tilt_test(g0, g, yaw0, pitch0, yaw1, pitch1, r["fwd"], r["lat"])
@@ -614,12 +663,31 @@ class LiveMapper:
                     self.kf_frames.append(len(self.rec["x"]) - 1)
                 self.kf_q.put((bgr, np.array([pos[0], hgt, pos[1], yaw1, pitch1], np.float32), int(t_ns)))
                 self.n_kf += 1
-            prev = (t_ns, g, i)
-            self.odo_times.append(time.time() - t_proc)
-            if len(self.odo_times) > 30:
-                self.odo_times.pop(0)
             self.last_dt = (t_ns - prev[0]) * 1e-9 if prev is not None else 0.0
+            prev = (t_ns, g, i)
+            tot = time.time() - t_proc; t_meas = (time.time() - t_m0) if t_m0 else 0.0
+            self.timing.append((tot, t_meas, (t_proc - t_ns * 1e-9) if not self.replay else 0.0, fast))
+            if len(self.timing) > 60:
+                self.timing.pop(0)
+            if fast:
+                self.counts["fast"] = self.counts.get("fast", 0) + 1
+            if tot > 0.5 and time.time() - self.t_stall_said > 5:
+                self.t_stall_said = time.time()
+                print(f"  odometer: {tot:.2f}s on frame {i} ({src}; measuring {t_meas:.2f}s; {behind} frames waiting)", flush=True)
         self.finished_odo = True
+
+    def odometer_text(self):
+        """How the odometer keeps up: seconds per frame (of it measuring), how old the frame was
+        when taken, the share of frames done in fast mode."""
+        if not self.timing:
+            return None
+        T = np.array([(a, b, c) for a, b, c, _ in self.timing]); nf = sum(1 for *_, f in self.timing if f)
+        s = f"{np.median(T[:, 0]):.2f} s/frame (measuring {np.median(T[:, 1]):.2f}, worst {T[:, 0].max():.2f})"
+        if not self.replay:
+            s += f", frame age {np.median(T[:, 2]):.2f} s"
+        if nf:
+            s += f", fast {100 * nf / len(T):.0f}%"
+        return s
 
     # ---- keyframes: DepthAnything + files, then hand to the worker
     def keyframe_loop(self):
@@ -635,22 +703,32 @@ class LiveMapper:
                 if self.finished_odo and self.kf_q.empty():
                     break
                 continue
-            d = self.md / "frames" / f"burst_{k:04d}"; d.mkdir(exist_ok=True)
-            cv2.imwrite(str(d / "f00.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            arrs = dict(depth=np.full(bgr.shape[:2], np.nan, np.float16), pose=pose, frame_t_ns=np.array([t_ns], np.int64),
-                        frame_yaw=np.array([pose[3]], np.float64), frame_pitch=np.array([pose[4]], np.float64))
-            if da is not None:
-                try:
-                    arrs["da_raw"] = da.raw(bgr).astype(np.float16)
-                except Exception as e:
-                    print(f"DepthAnything failed on keyframe {k}: {e!r}", flush=True)
-            np.savez_compressed(d / "depth.npz", **arrs)
-            with self.lock:
+            d = self.md / "frames" / f"burst_{k:04d}"; wrote = False
+            try:
+                d.mkdir(exist_ok=True)
+                cv2.imwrite(str(d / "f00.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                arrs = dict(depth=np.full(bgr.shape[:2], np.nan, np.float16), pose=pose, frame_t_ns=np.array([t_ns], np.int64),
+                            frame_yaw=np.array([pose[3]], np.float64), frame_pitch=np.array([pose[4]], np.float64))
+                if da is not None:
+                    try:
+                        arrs["da_raw"] = da.raw(bgr).astype(np.float16)
+                    except Exception as e:
+                        print(f"DepthAnything failed on keyframe {k}: {e!r}", flush=True)
+                np.savez_compressed(d / "depth.npz", **arrs)
+                wrote = "da_raw" in arrs
+            except Exception as e:
+                self.errors += 1
+                print(f"keyframe {k}: writing its files failed: {e!r}", flush=True)
+            with self.lock:                          # the pose is kept whatever happened: pose k is burst_k
                 self.poses.append(pose)
                 P = np.array(self.poses, np.float32)
-            atomic_save(self.md / "burst_poses.npy", P)
-            atomic_save(self.md / "trajectory.npy", P[:, [0, 2]])
-            if self.w_in is not None and "da_raw" in arrs:
+            try:
+                atomic_save(self.md / "burst_poses.npy", P)
+                atomic_save(self.md / "trajectory.npy", P[:, [0, 2]])
+            except Exception as e:
+                self.errors += 1
+                print(f"keyframe {k}: saving the poses failed: {e!r}", flush=True)
+            if self.w_in is not None and wrote:
                 with self.jlock:
                     self.jobs_pending.append(k)
             k += 1
@@ -703,6 +781,12 @@ class LiveMapper:
             (rel.startswith("frames/burst_") and rel.split("/")[-1] in ("f00.jpg", "depth.npz") and ".." not in rel)
         if not ok:
             return None
+        if rel == "burst_poses.npy":                 # from memory: the file on disk is being replaced as keyframes arrive
+            import io
+            with self.lock:
+                P = np.array(self.poses, np.float32).reshape(-1, 5)
+            buf = io.BytesIO(); np.save(buf, P)
+            return buf.getvalue()
         p = self.md / rel
         if not p.is_file():
             return None
@@ -799,7 +883,7 @@ class LiveMapper:
                     frames=f"{self.n_processed} of {self.n_received}", odometry=f"floor {c['floor']} · keys {c['keys']} · still {c['still']} · blocked {c['blocked']}",
                     pitch0=f"{math.degrees(self.pitch0):+.1f}° {'locked' if self.pitch_locked else f'({len(self.pitch_votes)} votes)'}",
                     camera=f"{self.cam_h:.2f} m",
-                    odometry_s=(float(np.mean(self.odo_times)) if self.odo_times else None), frame_gap_s=round(self.last_dt, 2), last_build=self.last_build_info,
+                    odometer=self.odometer_text(), frame_gap_s=round(self.last_dt, 2), keyframe_backlog=(self.kf_q.qsize() or None), last_build=self.last_build_info,
                     workers=(f"{len(self.remote_active())} remote ({self.remote_done} done) + local ({self.local_done} done)" if self.remote_seen else f"local ({self.local_done} done)"),
                     state=("finished" if self.finished_all else "stopping" if self.stopping else
                            (f"mapping ({self.args.toggle_key} pauses, {self.args.save_key} saves)" if self.capturing else
@@ -913,7 +997,8 @@ class LiveMapper:
                 if time.time() - t_last >= 10 and self.started:
                     t_last = time.time(); p = self.pose()
                     print(f"  {t_last - t_start:5.0f}s  frames {self.n_processed}/{self.n_received}  x {p['x']:.1f} z {p['z']:.1f} yaw {math.degrees(p['yaw']):.0f}  "
-                          f"keyframes {self.n_kf} (planes done {self.kf_done}, builds {self.builds}; {self.status()['workers']})  {self.status()['odometry']}", flush=True)
+                          f"keyframes {self.n_kf} (planes done {self.kf_done}, builds {self.builds}; {self.status()['workers']})  {self.status()['odometry']}"
+                          f"  odometer {self.odometer_text() or '-'}" + (f"  keyframe backlog {self.kf_q.qsize()}" if self.kf_q.qsize() > 3 else ""), flush=True)
                 if self.stopping and self.finished_odo and not kf_t.is_alive() and not getattr(self, "_summary_written", False):
                     self._summary_written = True
                     self.write_summary()
@@ -974,6 +1059,7 @@ def main():
     ap.add_argument("--kf-dist", type=float, default=1.0); ap.add_argument("--kf-turn", type=float, default=15.0)
     ap.add_argument("--odo-width", type=int, default=480, help="frame width for the floor search (stream_map uses 640 offline; 480 keeps the live odometer near 3 frames a second)")
     ap.add_argument("--min-score", type=float, default=0.3)
+    ap.add_argument("--odo-priority", default="above", choices=("normal", "above", "high"), help="Windows thread priority of the live odometer (above: it gets a core before the game's threads when they compete)")
     ap.add_argument("--gun-grow", type=int, default=16)
     ap.add_argument("--tilt-margin", type=float, default=0.04, help="a sloped floor must beat the level one by this much consensus before the slope is believed (0 keeps the floor flat)")
     ap.add_argument("--tilt-every", type=int, default=3, help="test the floor's slope every this many measured steps")
