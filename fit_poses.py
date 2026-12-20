@@ -142,6 +142,29 @@ class PoseFit:
         return self.poses(th), th.reshape(self.n, 4), info, hist
 
 
+def write_fitted_path(md, P, Pf, log=print):
+    """odometry_fit.json: the per-frame odometry (odometry.json) carried along with its keyframes'
+    corrections, interpolated in time between keyframes, so the viewer's path and marker follow
+    the fit (position, height and heading); the original stays untouched."""
+    import json
+    src = md / "odometry.json"
+    if not src.exists():
+        return
+    o = json.loads(src.read_text()); kf = np.asarray(o.get("keyframes", []), int); n = len(o["x"])
+    if len(kf) == 0 or len(Pf) < len(kf):
+        return
+    kf = np.clip(kf[:len(Pf)], 0, n - 1)
+    d = np.asarray(Pf, np.float64)[:len(kf), :4] - np.asarray(P, np.float64)[:len(kf), :4]      # dx, dy, dz, dyaw per keyframe
+    d[:, 3] = np.angle(np.exp(1j * d[:, 3]))
+    idx = np.arange(n)
+    corr = np.stack([np.interp(idx, kf, d[:, c]) for c in range(4)], 1)
+    for key, c in (("x", 0), ("y", 1), ("z", 2), ("yaw", 3)):
+        o[key] = (np.asarray(o[key], np.float64) + corr[:, c]).round(4).tolist()
+    o["fitted"] = True
+    (md / "odometry_fit.json").write_text(json.dumps(o, indent=0))
+    log(f"-> {md / 'odometry_fit.json'} (the frame path carried along with the fit; the viewer prefers it)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--map", required=True); ap.add_argument("--maps-dir", default="maps")
@@ -180,6 +203,7 @@ def main():
           f"a step is {np.median(np.linalg.norm(s0, axis=1)):.2f} m)")
     if a.out:
         np.save(md / a.out, Pf.astype(np.float32)); print(f"-> {md / a.out}")
+        write_fitted_path(md, P, Pf)
     FE.report("the fitted poses", bank, corr, Pf, top=4)
     if a.truth:
         T = np.load(md / a.truth).astype(np.float64)
