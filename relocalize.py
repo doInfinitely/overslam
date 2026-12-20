@@ -105,8 +105,14 @@ class LandmarkBank:
             self.kf.pop(k, None); return 0
         cam = SP.keyframe_cam(pose, self.cam_h, self.K)
         X = cam["C"] + xc[ok] @ cam["R"]                 # X_world = C + R^T x_cam
-        self.kf[k] = dict(X=X.astype(np.float32), des=des[idx[ok]].astype(np.float32), C=cam["C"].copy(), yaw=float(pose[3]))
+        self.kf[k] = dict(X=X.astype(np.float32), des=des[idx[ok]].astype(np.float32), C=cam["C"].copy(), yaw=float(pose[3]),
+                          xc=xc[ok].astype(np.float32), uv=uv[ok].astype(np.float32), pose=np.asarray(pose, np.float64).copy())
         return int(ok.sum())
+
+    def place(self, k, pose):
+        """Keyframe k's landmarks in the world under another pose for it (they ride with the camera)."""
+        cam = SP.keyframe_cam(pose, self.cam_h, self.K)
+        return cam["C"] + self.kf[k]["xc"].astype(np.float64) @ cam["R"]
 
     def total(self):
         return int(sum(len(v["X"]) for v in self.kf.values()))
