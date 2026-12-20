@@ -207,10 +207,11 @@ class InputTail:
 class ScreenSource(threading.Thread):
     """Grabs the screen at fps, saves stream/sNNNNNN.jpg + stream.jsonl, queues (i, t_ns, bgr)."""
 
-    def __init__(self, out_dir: Path, q, fps=6.0, width=1280, jpeg_q=85):
+    def __init__(self, out_dir: Path, q, fps=6.0, width=1280, jpeg_q=85, min_free_gb=10.0):
         super().__init__(daemon=True, name="screen")
         self.out_dir = Path(out_dir); self.q = q; self.fps = fps; self.width = width; self.jpeg_q = jpeg_q
         self.stop_evt = threading.Event(); self.pause_evt = threading.Event(); self.n = 0; self.done = False
+        self.min_free_gb = min_free_gb; self.disk_low = False; self._t_disk = 0.0; self.n_unsaved = 0
 
     def run(self):
         import mss
@@ -233,9 +234,21 @@ class ScreenSource(threading.Thread):
                 img = cv2.cvtColor(np.asarray(shot), cv2.COLOR_BGRA2BGR)
                 h = int(round(img.shape[0] * self.width / img.shape[1]))
                 img = cv2.resize(img, (self.width, h), interpolation=cv2.INTER_AREA)
+                if time.time() - self._t_disk > 5.0:        # a mapper left running fills a drive at ~5 GB/h: stop saving frames before it does
+                    self._t_disk = time.time()
+                    free_gb = shutil.disk_usage(self.out_dir).free / 1e9
+                    if free_gb < self.min_free_gb and not self.disk_low:
+                        self.disk_low = True
+                        print(f"\nonly {free_gb:.1f} GB free on {self.out_dir.drive or self.out_dir}: stream frames are no longer saved "
+                              f"(the odometry and the keyframes continue; --min-free-gb sets the floor)", flush=True)
+                    elif free_gb >= self.min_free_gb + 2.0 and self.disk_low:
+                        self.disk_low = False; print(f"\n{free_gb:.1f} GB free again: stream frames are saved again", flush=True)
                 name = f"s{self.n:06d}.jpg"
-                cv2.imwrite(str(self.out_dir / name), img, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_q])
-                idx.write(json.dumps({"i": self.n, "t_wall_ns": t_ns, "file": name}) + "\n"); idx.flush()
+                if self.disk_low:
+                    self.n_unsaved += 1
+                else:
+                    cv2.imwrite(str(self.out_dir / name), img, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_q])
+                    idx.write(json.dumps({"i": self.n, "t_wall_ns": t_ns, "file": name}) + "\n"); idx.flush()
                 try:
                     self.q.put_nowait((self.n, t_ns, img))
                 except queue.Full:
@@ -413,6 +426,7 @@ class LiveMapper:
         self.n_received = 0; self.n_processed = 0; self.t_latest = None; self.latest_bgr = None; self.latest_idx = -1
         self._jpeg_cache = (-1, None)
         self.stopping = False; self.finished_odo = False; self.finished_all = False
+        self.last_motion_t = time.time()      # the capture pauses itself after --idle-pause-min without a move key
         # planes worker
         self.n_kf = 0; self.kf_done = 0; self.worker_msgs = []; self.builds = 0; self.last_build_t = None; self.last_build_info = ""
         self.errors = 0
@@ -596,6 +610,8 @@ class LiveMapper:
                 h = self.inp.hold_times(int(t0), int(t_ns))
                 fwd_w = np.array([math.sin(yaw0), math.cos(yaw0)]); right_w = np.array([math.cos(yaw0), -math.sin(yaw0)])
                 moving = h["T"] > 0.02
+                if moving:
+                    self.last_motion_t = time.time()
                 # the game walks at one speed whatever the direction: W with D is the walking speed
                 # along the diagonal, not sqrt(2) times it (integrate_keys); the old sum of the two
                 # keys made every circle-strafed step 41% too long
@@ -970,7 +986,7 @@ class LiveMapper:
         if self.replay:
             self.source = StreamSource(Path(a.source), self.frames_q, speed=(1.0 if a.realtime else a.replay_speed), tail=a.tail, max_frames=a.max_frames, skip=a.replay_skip)
         else:
-            self.source = ScreenSource(self.md / "stream", self.frames_q, fps=a.fps, width=a.width)
+            self.source = ScreenSource(self.md / "stream", self.frames_q, fps=a.fps, width=a.width, min_free_gb=a.min_free_gb)
         if not a.no_planes:
             ctx = mp.get_context("spawn")
             self.w_in = ctx.Queue(); self.w_out = ctx.Queue()
@@ -1008,7 +1024,7 @@ class LiveMapper:
         threading.Thread(target=self.pitch_thread, daemon=True, name="pitch").start()
         kf_t = threading.Thread(target=self.keyframe_loop, daemon=True, name="keyframes"); kf_t.start()
         if not wait_key:
-            self.source.start(); self.started = True; self.capturing = True; self.t_started = time.time()
+            self.source.start(); self.started = True; self.capturing = True; self.t_started = self.last_motion_t = time.time()
         t_last = time.time(); t_start = t_last; last_toggle = 0
         try:
             while True:
@@ -1019,14 +1035,18 @@ class LiveMapper:
                     if tog != last_toggle:
                         last_toggle = tog
                         if not self.started:
-                            self.source.start(); self.started = True; self.capturing = True; self.t_started = time.time(); t_start = time.time()
+                            self.source.start(); self.started = True; self.capturing = True; self.t_started = self.last_motion_t = time.time(); t_start = time.time()
                             print(f"\n[{a.toggle_key}] capture started", flush=True)
                         elif self.capturing:
                             self.source.pause_evt.set(); self.capturing = False
                             print(f"\n[{a.toggle_key}] paused ({a.toggle_key} resumes, {a.save_key} saves); stand still, the odometry continues from here", flush=True)
                         else:
-                            self.source.pause_evt.clear(); self.capturing = True
+                            self.source.pause_evt.clear(); self.capturing = True; self.last_motion_t = time.time()
                             print(f"\n[{a.toggle_key}] resumed", flush=True)
+                    if self.capturing and a.idle_pause_min > 0 and time.time() - self.last_motion_t > a.idle_pause_min * 60:
+                        self.source.pause_evt.set(); self.capturing = False
+                        print(f"\nno move key for {a.idle_pause_min:g} min: capture paused ({a.toggle_key} resumes, {a.save_key} saves); "
+                              f"a mapper left running otherwise fills the drive at ~5 GB an hour", flush=True)
                     if self.inp.hot.get(a.save_key, 0) >= 1:
                         print(f"\n[{a.save_key}] save requested from the game", flush=True); self.stop()
                 if not self.stopping and self.started and self.source.done:
@@ -1089,6 +1109,8 @@ def main():
     ap.add_argument("--floor-window", type=float, default=0.5, help="search the floor this far (m) either side of the step the keys predict, plus a zero-motion test; 0 scans the whole range like stream_map")
     ap.add_argument("--floor-max-step", type=float, default=3.0, help="the floor search never looks farther than this per step (m); a periodic floor matches the wrong repeat beyond it")
     ap.add_argument("--fps", type=float, default=6.0); ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--min-free-gb", type=float, default=10.0, help="stop saving stream frames when the map drive has less than this free (the mapping goes on)")
+    ap.add_argument("--idle-pause-min", type=float, default=20.0, help="pause the capture by itself after this many minutes without a move key (0: never)")
     ap.add_argument("--fov", type=float, default=103.0)
     ap.add_argument("--cam-h", type=float, default=None, help="camera height (default: --from map's calibrated value, else 1.32)")
     ap.add_argument("--speed", type=float, default=5.5, help="the game's walking speed (m/s) for the key-log fallback")
