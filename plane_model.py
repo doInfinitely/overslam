@@ -290,12 +290,16 @@ def cache_sig(md, b, args):
     height and the stereo points.  A different signature means a rebuild (15-40 s per
     keyframe; rebuild_cache.py does them in parallel)."""
     sp0 = md / "frames" / f"burst_{b:04d}" / "stereo.npz"
-    return json.dumps(dict(tol=args.tol, fuse=args.fuse, share=args.fuse_share, block=args.block, res=args.res,
-                           d_max=args.d_max, fov=args.fov, min_px=args.min_px,
-                           flow=args.flow_scale, wall_slope=args.wall_slope, cam_h=round(float(args.cam_h), 4),
-                           cvp=args.contact_vp_deg, st=(0 if args.no_stereo else stereo_digest(sp0)),
-                           smin=args.stereo_min, ssp=args.stereo_spread, sstrong=args.stereo_strong,
-                           cmax=args.contact_max, cmin=args.contact_min_pts, v=22))
+    sig = dict(tol=args.tol, fuse=args.fuse, share=args.fuse_share, block=args.block, res=args.res,
+               d_max=args.d_max, fov=args.fov, min_px=args.min_px,
+               flow=args.flow_scale, wall_slope=args.wall_slope, cam_h=round(float(args.cam_h), 4),
+               cvp=args.contact_vp_deg, st=(0 if args.no_stereo else stereo_digest(sp0)),
+               smin=args.stereo_min, ssp=args.stereo_spread, sstrong=args.stereo_strong,
+               cmax=args.contact_max, cmin=args.contact_min_pts, v=22)
+    dense_file = md / "frames" / f"burst_{b:04d}" / "stereo_dense.npz"
+    if dense_file.exists() and not getattr(args, "no_dense", False):
+        sig.update(dense=stereo_digest(dense_file), dv=2)           # only maps that have dense depth get a new signature; the others keep their caches
+    return json.dumps(sig)
 
 
 def cache_hit(md, b, args):
@@ -375,6 +379,13 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
             sv = np.round(zs["uv"][:, 1] * (H / float(view.K_full[1, 2] * 2))).astype(int)
             okp = (su >= 0) & (su < W) & (sv >= 0) & (sv < H)
             stereo = dict(xc=zs["xc"][okp].astype(np.float64), u=su[okp], v=sv[okp])
+    # dense_stereo.py's depth from the stream frames around the keyframe: metric points by the thousand, kept apart from
+    # the SIFT ones because they only count for a region they actually cover (every 2nd pixel at 480 wide = about
+    # (W/480)^2 * 4 work pixels each)
+    stereo_dense = None; dense_px = 1.0
+    if not args.no_stereo and not getattr(args, "no_dense", False):
+        from dense_stereo import load_dense_points
+        stereo_dense = load_dense_points(md, b, W, H); dense_px = 4.0 * (W / 480.0) ** 2
     # pavements and kerbs: level planes within 0.4 m of the floor also count as
     # floor for the contact test (a building stands on the pavement, not the road).
     # Each floor-like group remembers how far below the camera it lies: the main floor
@@ -434,18 +445,36 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
         """Plane through the triangulated points inside the region: (n, d, n_pts, spread) or None.
         Heading from the region's own edges when upright, else from the points when they
         spread in two directions, else DepthAnything's."""
-        if stereo is None:
+        Xs = np.zeros((0, 3)); n_pts = 0
+        if stereo is not None:
+            sel_s = region[stereo["v"], stereo["u"]]; Xs = stereo["xc"][sel_s]; n_pts = int(sel_s.sum())
+        dense_used = False
+        if stereo_dense is not None:
+            sel_d = region[stereo_dense["v"], stereo_dense["u"]]
+            if sel_d.sum() >= 150 and sel_d.sum() * dense_px >= 0.15 * region.sum():     # the points must cover the region, not just touch it
+                Xs = np.vstack([Xs, stereo_dense["xc"][sel_d]]); n_pts += int(sel_d.sum()); dense_used = True
+        if n_pts < args.stereo_min:
             return None
-        sel_s = region[stereo["v"], stereo["u"]]
-        if sel_s.sum() < args.stereo_min:
-            return None
-        Xs = stereo["xc"][sel_s]
         n_s = None
-        if upright and segs is not None:
+        if dense_used:
+            # covered by triangulated points: they give the normal too (DepthAnything's and the line heading both tilt)
+            c_s = Xs.mean(0); _, sv_, vt_ = np.linalg.svd(Xs - c_s, full_matrices=False)
+            if sv_[1] > 3.0 * sv_[2] and sv_[1] > 0.5:
+                n_s = vt_[2]
+                for _ in range(2):                                   # robust refit: the plane through the points within 10% of its distance
+                    if float(n_s @ c_s) < 0:
+                        n_s = -n_s
+                    d0 = float(np.median(Xs @ n_s)); inl = np.abs(Xs @ n_s - d0) < 0.1 * max(d0, 0.5)
+                    if inl.sum() < 50:
+                        break
+                    c_s = Xs[inl].mean(0); _, sv2, vt2 = np.linalg.svd(Xs[inl] - c_s, full_matrices=False)
+                    if sv2[1] > 3.0 * sv2[2] and sv2[1] > 0.5:
+                        n_s = vt2[2]
+        if n_s is None and upright and segs is not None:
             n_l = lines_heading(segs, region, K, pitch)
             if n_l is not None:
                 n_s = M_level.T @ n_l
-        if n_s is None and sel_s.sum() >= 20:
+        if n_s is None and n_pts >= 20:
             c_s = Xs.mean(0); _, sv_, vt_ = np.linalg.svd(Xs - c_s, full_matrices=False)
             if sv_[1] > 3.0 * sv_[2] and sv_[1] > 0.5:
                 n_s = vt_[2]
@@ -458,7 +487,7 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
         spread = float(np.median(np.abs(offs - d_s))) / max(d_s, 1e-6)
         if d_s <= 0.3 or spread >= args.stereo_spread:
             return None
-        return n_s, d_s, int(sel_s.sum()), spread
+        return n_s, d_s, n_pts, spread
     # pass 1: which planes touch the floor, and the walls' own raw -> 1/z line
     contact = {}
     pairs_raw, pairs_inv = [], []
@@ -1404,6 +1433,7 @@ def build_parser():
     ap.add_argument("--no-contact", action="store_true", help="do not place walls from their floor contact line")
     ap.add_argument("--no-lines", action="store_true", help="do not take wall headings from vanishing points")
     ap.add_argument("--no-stereo", action="store_true", help="ignore stereo_points.py's triangulated points")
+    ap.add_argument("--no-dense", action="store_true", help="ignore dense_stereo.py's depth (frames/burst_NNNN/stereo_dense.npz)")
     ap.add_argument("--stereo-min", type=int, default=8, help="triangulated points a region needs before they place it")
     ap.add_argument("--stereo-spread", type=float, default=0.12, help="median spread of the points about the plane, as a fraction of its distance")
     ap.add_argument("--stereo-strong", type=int, default=20, help="with at least this many well-fitting triangulated points a wall is placed by them even when it has a floor contact; the contact then measures the height of the floor it stands on")
