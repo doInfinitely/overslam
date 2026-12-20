@@ -12,7 +12,8 @@ What runs, and where:
   orientation  yaw and pitch integrated from the mouse log; yaw 0 = where Mei looked at the first
                frame; the starting pitch from the lean of vertical edges in the first frames,
                nudged by them afterwards
-  odometry     each new frame against the previous one through the floor homography
+  odometry     a process of its own (capture, input tail, floor odometer: nothing else runs in
+               it): each new frame against the previous one through the floor homography
                (floor_odometry.Odometer); the keys gate it and the 5.5 m/s key-log step is the
                fallback when the floor gives no answer
   keyframes    every --kf-dist m or --kf-turn deg: f00.jpg + depth.npz (DepthAnything on the GPU)
@@ -474,71 +475,121 @@ def reloc_worker(md, cam_h, fov, in_q, out_q):
                 out_q.put(("error", f"relocalizing frame {i}: {e!r}"))
 
 
-# ----------------------------------------------------------------------------- the live mapper
-class LiveMapper:
-    def __init__(self, args):
-        self.args = args
-        self.md = Path(args.maps_dir) / args.map
-        self.md.mkdir(parents=True, exist_ok=True); (self.md / "frames").mkdir(exist_ok=True)
-        tpl = Path(args.maps_dir) / args.from_map if args.from_map else None
-        for name in ("calibration.json", "masks.npz"):
-            if not (self.md / name).exists():
-                if tpl and (tpl / name).exists():
-                    shutil.copy(tpl / name, self.md / name)
-                elif name == "calibration.json":
-                    raise SystemExit(f"{self.md / name} missing: give --from <map that has calibration.json>")
-        cal = json.loads((self.md / "calibration.json").read_text())
-        self.k_yaw = float(cal["mouse_rad_per_px"]); self.k_pitch = float(cal.get("pitch_rad_per_px", self.k_yaw))
-        if args.cam_h is None:
-            args.cam_h = G.camera_height(self.md, G.camera_height(tpl, 1.32) if tpl else 1.32)
-        self.cam_h = float(args.cam_h)
-        (self.md / "floor_speed.json").write_text(json.dumps(dict(speed=args.speed, cam_h=self.cam_h, pitch_offset_rad=0.0,
-                                                                  note="live_map: pitch already corrected in the poses"), indent=1))
-        for stale in ("burst_poses_fixed.npy", "burst_scales.npy", "stereo_tracks.npz"):
-            if (self.md / stale).exists():
-                (self.md / stale).unlink()
+# ----------------------------------------------------------------------------- the odometry (own process)
+class OdoCore:
+    """The odometry alone in its process: the screen capture (or the replay), the input tail
+    and the floor odometer.  Nothing else runs here, so no other work of the mapper can hold
+    this interpreter's lock while a frame is being measured (with everything in one process,
+    kr4 had 58 frames over 0.5 s, 51 of them right after a keyframe).
+    To the mapper (out queue): ("rec", t_ns, pose5, source, score, frame, tilt, proc_s) per frame,
+    ("kf", jpeg, pose5, t_ns), ("frame", i, t_ns, jpeg, pose5) about once a second, ("pitch",
+    grey jpeg, t_ns, mouse dy) for the vertical-edge vote, ("look", yaw, pitch) 10x a second from
+    the mouse, ("hot", counts), ("stat", dict) once a second, ("source_done",), ("finished_odo",).
+    From the mapper (cmd queue): ("start",), ("pause",), ("resume",), ("stop",), ("pitch0", value, locked)."""
+
+    def __init__(self, args, md, cam_h, k_yaw, k_pitch, out_q, cmd_q):
+        self.args = args; self.md = Path(md); self.cam_h = float(cam_h); self.k_yaw = float(k_yaw); self.k_pitch = float(k_pitch)
+        self.out = out_q; self.cmd = cmd_q
         self.speed = float(args.speed)
         self.replay = args.source != "screen"
         self.skip_old = (not self.replay) or args.realtime        # live: always take the newest frame
         self.inp = InputTail(args.log, from_start=self.replay, hotkeys=(args.toggle_key, args.save_key))
-        self.capturing = False
         self.frames_q = queue.Queue(maxsize=8)
-        self.kf_q = queue.Queue()
-        # odometry state
-        self.lock = threading.Lock()
-        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[], proc=[])
         self.tilt_now = 0.0; self.tilt_hist = []; self.n_tilt = 0
         self.counts = dict(floor=0, keys=0, still=0, blocked=0, resume=0)
-        self.kf_frames = []               # indices into rec of the keyframes
-        self.poses = []                   # keyframe poses written (x, 0, z, yaw, pitch)
         self.pitch0 = math.radians(args.pitch0) if args.pitch0 is not None else 0.0
-        self.pitch_votes = []; self.pitch_locked = args.pitch0 is not None
-        self.pitch_slot = None; self.pitch_busy = False      # the vertical-edge vote runs in its own thread
+        self.pitch_locked = args.pitch0 is not None; self.pitch_busy = False
         self.cx0 = self.cy0 = None; self.t_first = None
-        self.n_received = 0; self.n_processed = 0; self.t_latest = None; self.latest_bgr = None; self.latest_idx = -1
-        self._jpeg_cache = (-1, None)
-        self.stopping = False; self.finished_odo = False; self.finished_all = False
-        self.last_motion_t = time.time()      # the capture pauses itself after --idle-pause-min without a move key
-        # planes worker
-        self.n_kf = 0; self.kf_done = 0; self.worker_msgs = []; self.builds = 0; self.last_build_t = None; self.last_build_info = ""
-        self.errors = 0
-        self.worker = None; self.w_in = None; self.w_out = None
-        self.last_kf_pose = None
-        # the job board: keyframes waiting for their planes, claimed (by "local" or a remote
-        # worker), done; remote workers pull through /api/work/* on the map server
-        self.jlock = threading.Lock()
-        self.jobs_pending = []; self.jobs_claimed = {}; self.jobs_done = set()
-        self.remote_seen = {}; self.remote_done = 0; self.local_done = 0; self.job_fails = {}
-        self.kf_stereo = {}; self.refreshes = {}; self.refresh_checked = 0       # stereo point counts; re-runs of keyframes that had none
-        self.kf_counted = set()
-        self.kf_written_all = False; self.worker_closed = False; self.started = False
-        self.kf_proc = None; self.kfp_in = self.kfp_out = None; self.kf_sent = 0; self.kf_got = 0      # the keyframe writer process
-        self.rl_proc = None; self.rl_in = self.rl_out = None; self.rl_bank_kf = 0; self.rl_bank_n = 0  # the relocalizer process
-        self.reloc_last = None; self.rec_reloc = []; self.t_reloc_sent = 0.0; self.rl_sent = 0; self.rl_got = 0; self.rl_none = 0
-        self.odo = None; self.valid1280 = None; self.K1280 = None; self.Wo = args.odo_width
-        self.odo_times = []; self.timing = []; self.t_stall_said = 0.0; self.last_dt = 0.0
+        self.n_received = 0; self.n_processed = 0; self.t_latest = None
+        self.stopping = False; self.started = False; self.said_done = False
+        self.last_kf_pose = None; self.n_kf = 0
+        self.odo = None; self.Wo = args.odo_width
+        self.odo_times = []; self.timing = []; self.t_stall_said = 0.0; self.last_dt = 0.0; self.errors = 0
+        self.frame_every = 1.0; self.t_frame_sent = 0.0; self.t_stat = 0.0; self.hot_seen = dict(self.inp.hot)
+        a = args
+        if self.replay:
+            self.source = StreamSource(Path(a.source), self.frames_q, speed=(1.0 if a.realtime else a.replay_speed), tail=a.tail, max_frames=a.max_frames, skip=a.replay_skip)
+        else:
+            self.source = ScreenSource(self.md / "stream", self.frames_q, fps=a.fps, width=a.width, min_free_gb=a.min_free_gb)
+        orig_put = self.frames_q.put                   # count arrivals (only when the frame went in)
+        def counted_put(item, *aa, **kw):
+            r = orig_put(item, *aa, **kw); self.n_received += 1; self.t_latest = item[1]; return r
+        self.frames_q.put = counted_put
+        orig_put_nowait = self.frames_q.put_nowait
+        def counted_put_nowait(item):
+            r = orig_put_nowait(item); self.n_received += 1; self.t_latest = item[1]; return r
+        self.frames_q.put_nowait = counted_put_nowait
 
-    # ---- orientation
+    def send_pitch(self, g1280, t_ns):
+        """A frame for the mapper's vertical-edge pitch vote, with the mouse's vertical count."""
+        ok, buf = cv2.imencode(".jpg", g1280, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            cx, cy = self.inp.mouse_at(t_ns)
+            self.pitch_busy = True
+            self.out.put(("pitch", buf.tobytes(), int(t_ns), int(cy - (self.cy0 or 0))))
+
+    def stat(self):
+        return dict(counts=dict(self.counts), odometer=self.odometer_text(), last_dt=round(self.last_dt, 2), n_received=self.n_received,
+                    n_processed=self.n_processed, tilt_deg=math.degrees(self.tilt_now), errors=self.errors, n_kf=self.n_kf, started=self.started)
+
+    def command_thread(self):
+        while True:
+            m = self.cmd.get()
+            if m is None or m[0] == "stop":
+                self.stopping = True
+                if not self.started:
+                    self.started = True; self.source.done = True
+                if hasattr(self.source, "pause_evt"):
+                    self.source.pause_evt.clear()
+                self.source.stop_evt.set()
+            elif m[0] == "start":
+                if not self.started:
+                    self.source.start(); self.started = True
+            elif m[0] == "pause":
+                if hasattr(self.source, "pause_evt"):
+                    self.source.pause_evt.set()
+            elif m[0] == "resume":
+                if hasattr(self.source, "pause_evt"):
+                    self.source.pause_evt.clear()
+            elif m[0] == "pitch0":
+                self.pitch0 = float(m[1]); self.pitch_locked = bool(m[2]); self.pitch_busy = False
+
+    def pump_thread(self):
+        """Tails the input log between frames too (hotkeys while paused, the heading between frames)."""
+        while not (self.stopping and self.source.done):
+            time.sleep(0.1)
+            try:
+                self.inp.pump()
+            except Exception:
+                self.errors += 1
+            if self.inp.hot != self.hot_seen:
+                self.hot_seen = dict(self.inp.hot); self.out.put(("hot", dict(self.hot_seen)))
+            if self.cx0 is not None:
+                t = self.t_latest if self.replay else self.inp.latest_t()
+                if t is not None:
+                    try:
+                        yaw, pitch = self.orientation(t); self.out.put(("look", float(yaw), float(pitch)))
+                    except Exception:
+                        pass
+            if self.started and self.source.done and not self.said_done:
+                self.said_done = True; self.out.put(("source_done",))
+
+    def run(self):
+        self.out.put(("hello", os.getpid()))
+        if self.replay:
+            t_p = time.time(); self.inp.pump_all()
+            print(f"  input log read: {self.inp.mn:,} mouse events, {len(self.inp.keys)} move-key events ({time.time() - t_p:.0f}s)", flush=True)
+        threading.Thread(target=self.command_thread, daemon=True, name="commands").start()
+        threading.Thread(target=self.pump_thread, daemon=True, name="input").start()
+        if self.replay or self.args.no_wait:
+            self.source.start(); self.started = True
+        try:
+            self.odometry_loop()
+        except Exception as e:
+            self.errors += 1
+            print(f"odometry process failed: {e!r}", flush=True)
+            self.out.put(("stat", self.stat())); self.out.put(("finished_odo",))
+
     def orientation(self, t_ns):
         cx, cy = self.inp.mouse_at(t_ns)
         if self.cx0 is None:
@@ -547,36 +598,6 @@ class LiveMapper:
         pitch = float(np.clip(-self.k_pitch * (cy - self.cy0) + self.pitch0, math.radians(-89), math.radians(89)))
         return yaw, pitch
 
-    def pitch_thread(self):
-        """Vertical-edge pitch votes off the odometry thread: a frame full of facades can take
-        a second here, and the odometer must not wait for it."""
-        while not self.finished_odo:
-            slot = self.pitch_slot
-            if slot is None:
-                time.sleep(0.05); continue
-            self.pitch_slot = None; self.pitch_busy = True
-            try:
-                self.vote_pitch(*slot)
-            except Exception:
-                self.errors += 1
-            self.pitch_busy = False
-
-    def vote_pitch(self, gray1280, t_ns):
-        r = pitch_from_verticals(gray1280, self.valid1280, self.K1280)
-        if r is None or r[1] < 15:
-            return
-        cx, cy = self.inp.mouse_at(t_ns)
-        vote = r[0] + self.k_pitch * (cy - self.cy0)        # pitch0 that makes the integrated pitch match the verticals
-        if not self.pitch_locked:
-            self.pitch_votes.append(vote)
-            self.pitch0 = float(np.median(self.pitch_votes))
-            if len(self.pitch_votes) >= 5:
-                self.pitch_locked = True
-                print(f"pitch: locked from vertical edges in {len(self.pitch_votes)} frames: starting pitch {math.degrees(self.pitch0):+.1f} deg", flush=True)
-        elif abs(vote - self.pitch0) < math.radians(12):
-            self.pitch0 += 0.1 * (vote - self.pitch0)
-
-    # ---- odometry
     def setup_odometry(self, bgr):
         H0, W0 = bgr.shape[:2]
         Wo = self.Wo; Ho = int(round(H0 * Wo / W0))
@@ -591,10 +612,6 @@ class LiveMapper:
         self.odo = Odometer(K, self.odo_h0, valid, tile=max(16, int(round(24 * Wo / 640))))
         self.odo_scale = self.cam_h / self.odo_h0
         self.Ho = Ho
-        m1280 = G.load_screen_masks(self.md / "masks.npz", (H0, W0))
-        v = np.ones((H0, W0), bool) if m1280 is None else ~m1280["any"]
-        v[int(0.68 * H0):int(0.76 * H0), int(0.44 * W0):int(0.56 * W0)] = False
-        self.valid1280 = v; self.K1280 = G.intrinsics(G.focal_from_fov(self.args.fov, W0), W0, H0)
         if masks is None:
             print("warning: no masks.npz (HUD/weapon); the odometry will be worse - run make_masks.py on an earlier map and --from it", flush=True)
 
@@ -667,6 +684,8 @@ class LiveMapper:
         return item, len(newer) - take
 
     def odometry_loop(self):
+        """Frame by frame: the step from the previous frame through the floor homography, the key log
+        as the fallback; every record goes to the mapper, keyframes and the newest view as JPEGs."""
         boost_thread(self.args.odo_priority if not self.replay else "normal")
         prev = None                                  # (t_ns, gray640, idx)
         pos = np.zeros(2); hgt = 0.0; n_since_vote = 0
@@ -692,7 +711,7 @@ class LiveMapper:
             if self.cx0 is None:
                 self.orientation(t_ns); self.t_first = t_ns
             if (not self.pitch_locked or n_since_vote >= 10) and not self.pitch_busy:
-                self.pitch_slot = (g1280, t_ns); n_since_vote = 0
+                self.send_pitch(g1280, t_ns); n_since_vote = 0
             n_since_vote += 1
             yaw1, pitch1 = self.orientation(t_ns)
             src = "start"; score = 1.0
@@ -705,8 +724,6 @@ class LiveMapper:
                 h = self.inp.hold_times(int(t0), int(t_ns))
                 fwd_w = np.array([math.sin(yaw0), math.cos(yaw0)]); right_w = np.array([math.cos(yaw0), -math.sin(yaw0)])
                 moving = h["T"] > 0.02
-                if moving:
-                    self.last_motion_t = time.time()
                 # the game walks at one speed whatever the direction: W with D is the walking speed
                 # along the diagonal, not sqrt(2) times it (integrate_keys); the old sum of the two
                 # keys made every circle-strafed step 41% too long
@@ -759,18 +776,14 @@ class LiveMapper:
                         score = r["score"] if r else 0.0
                         pos = pos + key_step; src = "keys"
                 self.counts[src] = self.counts.get(src, 0) + 1
-            with self.lock:
-                for k, v in (("t_ns", int(t_ns)), ("x", float(pos[0])), ("y", float(hgt)), ("z", float(pos[1])), ("yaw", float(yaw1)), ("pitch", float(pitch1)),
-                             ("source", src), ("score", float(score)), ("frame", int(i)), ("tilt", float(self.tilt_now)),
-                             ("proc", round(time.time() - t_proc, 4))):
-                    self.rec[k].append(v)
-                self.n_processed += 1
-                self.latest_bgr = bgr; self.latest_idx = i
-            if self.rl_in is not None and self.rl_bank_kf > 0 and behind <= 2 and time.time() - self.t_reloc_sent >= self.args.reloc_every:
-                self.t_reloc_sent = time.time()
+            pose5 = [float(pos[0]), float(hgt), float(pos[1]), float(yaw1), float(pitch1)]
+            self.out.put(("rec", int(t_ns), pose5, src, float(score), int(i), float(self.tilt_now), round(time.time() - t_proc, 4)))
+            self.n_processed += 1
+            if behind <= 2 and time.time() - self.t_frame_sent >= self.frame_every:        # the newest view, for the viewer and the relocalizer
+                self.t_frame_sent = time.time()
                 ok_, buf_ = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 if ok_:
-                    self.rl_in.put(("frame", int(i), int(t_ns), buf_.tobytes(), [float(pos[0]), float(hgt), float(pos[1]), float(yaw1), float(pitch1)])); self.rl_sent += 1
+                    self.out.put(("frame", int(i), int(t_ns), buf_.tobytes(), pose5))
             # keyframe?
             take = self.last_kf_pose is None
             if not take:
@@ -778,10 +791,11 @@ class LiveMapper:
                 take = math.hypot(pos[0] - lx, pos[1] - lz) >= self.args.kf_dist or abs(math.degrees(wrap(yaw1 - lyaw))) >= self.args.kf_turn
             if take:
                 self.last_kf_pose = (pos[0], pos[1], yaw1)
-                with self.lock:
-                    self.kf_frames.append(len(self.rec["x"]) - 1)
-                self.kf_q.put((bgr, np.array([pos[0], hgt, pos[1], yaw1, pitch1], np.float32), int(t_ns)))
-                self.n_kf += 1
+                ok_, buf_ = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])    # the keyframe process writes these bytes as f00.jpg
+                if ok_:
+                    self.out.put(("kf", buf_.tobytes(), pose5, int(t_ns))); self.n_kf += 1
+                else:
+                    self.errors += 1
             self.last_dt = (t_ns - prev[0]) * 1e-9 if prev is not None else 0.0
             prev = (t_ns, g, i)
             tot = time.time() - t_proc; t_meas = (time.time() - t_m0) if t_m0 else 0.0
@@ -790,10 +804,12 @@ class LiveMapper:
                 self.timing.pop(0)
             if fast:
                 self.counts["fast"] = self.counts.get("fast", 0) + 1
+            if time.time() - self.t_stat >= 1.0:
+                self.t_stat = time.time(); self.out.put(("stat", self.stat()))
             if tot > 0.5 and time.time() - self.t_stall_said > 5:
                 self.t_stall_said = time.time()
                 print(f"  odometer: {tot:.2f}s on frame {i} ({src}; measuring {t_meas:.2f}s; {behind} frames waiting)", flush=True)
-        self.finished_odo = True
+        self.out.put(("stat", self.stat())); self.out.put(("finished_odo",))
 
     def odometer_text(self):
         """How the odometer keeps up: seconds per frame (of it measuring), how old the frame was
@@ -809,6 +825,176 @@ class LiveMapper:
         return s
 
     # ---- keyframes: DepthAnything + files, then hand to the worker
+
+
+def boost_process(level):
+    """Windows: raise the whole process's priority class (the odometry process)."""
+    if os.name != "nt" or level == "normal":
+        return False
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        return bool(k.SetPriorityClass(k.GetCurrentProcess(), {"above": 0x8000, "high": 0x80}[level]))
+    except Exception:
+        return False
+
+
+def odometry_process(args, md, cam_h, k_yaw, k_pitch, out_q, cmd_q):
+    boost_process(args.odo_priority if args.source == "screen" else "normal")
+    try:
+        cv2.setNumThreads(max(2, (os.cpu_count() or 4) // 2))
+    except Exception:
+        pass
+    OdoCore(args, md, cam_h, k_yaw, k_pitch, out_q, cmd_q).run()
+
+
+# ----------------------------------------------------------------------------- the live mapper
+class LiveMapper:
+    def __init__(self, args):
+        self.args = args
+        self.md = Path(args.maps_dir) / args.map
+        self.md.mkdir(parents=True, exist_ok=True); (self.md / "frames").mkdir(exist_ok=True)
+        tpl = Path(args.maps_dir) / args.from_map if args.from_map else None
+        for name in ("calibration.json", "masks.npz"):
+            if not (self.md / name).exists():
+                if tpl and (tpl / name).exists():
+                    shutil.copy(tpl / name, self.md / name)
+                elif name == "calibration.json":
+                    raise SystemExit(f"{self.md / name} missing: give --from <map that has calibration.json>")
+        cal = json.loads((self.md / "calibration.json").read_text())
+        self.k_yaw = float(cal["mouse_rad_per_px"]); self.k_pitch = float(cal.get("pitch_rad_per_px", self.k_yaw))
+        if args.cam_h is None:
+            args.cam_h = G.camera_height(self.md, G.camera_height(tpl, 1.32) if tpl else 1.32)
+        self.cam_h = float(args.cam_h)
+        (self.md / "floor_speed.json").write_text(json.dumps(dict(speed=args.speed, cam_h=self.cam_h, pitch_offset_rad=0.0,
+                                                                  note="live_map: pitch already corrected in the poses"), indent=1))
+        for stale in ("burst_poses_fixed.npy", "burst_scales.npy", "stereo_tracks.npz"):
+            if (self.md / stale).exists():
+                (self.md / stale).unlink()
+        self.speed = float(args.speed)
+        self.replay = args.source != "screen"
+        self.skip_old = (not self.replay) or args.realtime        # live: always take the newest frame
+        if not os.path.exists(args.log):
+            raise SystemExit(f"input log {args.log} not found (start the input logger, or --log)")
+        self.capturing = False
+        self.kf_q = queue.Queue()
+        # the odometry process and what it tells us
+        self.odo_proc = None; self.odo_out = None; self.odo_cmd = None; self.odo_stat = {}; self.hot = {}
+        self.look = None; self.latest_jpg = None; self._frame_cache = (-1, None); self.source_done = False
+        self.pitch_q = queue.Queue(); self.valid1280 = None; self.K1280 = None
+        # odometry state
+        self.lock = threading.Lock()
+        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[], proc=[])
+        self.counts = dict(floor=0, keys=0, still=0, blocked=0, resume=0)
+        self.kf_frames = []               # indices into rec of the keyframes
+        self.poses = []                   # keyframe poses written (x, 0, z, yaw, pitch)
+        self.pitch0 = math.radians(args.pitch0) if args.pitch0 is not None else 0.0
+        self.pitch_votes = []; self.pitch_locked = args.pitch0 is not None
+        self.n_processed = 0
+        self.stopping = False; self.finished_odo = False; self.finished_all = False
+        self.last_motion_t = time.time()      # the capture pauses itself after --idle-pause-min without a move key
+        # planes worker
+        self.n_kf = 0; self.kf_done = 0; self.worker_msgs = []; self.builds = 0; self.last_build_t = None; self.last_build_info = ""
+        self.errors = 0
+        self.worker = None; self.w_in = None; self.w_out = None
+        self.last_kf_pose = None
+        # the job board: keyframes waiting for their planes, claimed (by "local" or a remote
+        # worker), done; remote workers pull through /api/work/* on the map server
+        self.jlock = threading.Lock()
+        self.jobs_pending = []; self.jobs_claimed = {}; self.jobs_done = set()
+        self.remote_seen = {}; self.remote_done = 0; self.local_done = 0; self.job_fails = {}
+        self.kf_stereo = {}; self.refreshes = {}; self.refresh_checked = 0       # stereo point counts; re-runs of keyframes that had none
+        self.kf_counted = set()
+        self.kf_written_all = False; self.worker_closed = False; self.started = False
+        self.kf_proc = None; self.kfp_in = self.kfp_out = None; self.kf_sent = 0; self.kf_got = 0      # the keyframe writer process
+        self.rl_proc = None; self.rl_in = self.rl_out = None; self.rl_bank_kf = 0; self.rl_bank_n = 0  # the relocalizer process
+        self.reloc_last = None; self.rec_reloc = []; self.t_reloc_sent = 0.0; self.rl_sent = 0; self.rl_got = 0; self.rl_none = 0
+
+    # ---- the odometry process: its messages, and the pitch vote it asks for
+    def odo_reader(self):
+        """Everything the odometry process reports, as it comes."""
+        moving = ("floor", "keys", "blocked")
+        while True:
+            try:
+                m = self.odo_out.get(timeout=0.5)
+            except queue.Empty:
+                if self.finished_odo:
+                    break
+                if self.odo_proc is not None and not self.odo_proc.is_alive():
+                    self.errors += 1; print(f"the odometry process died (exit code {self.odo_proc.exitcode})", flush=True)
+                    self.finished_odo = True; self.source_done = True; break
+                continue
+            kind = m[0]
+            if kind == "rec":
+                _, t_ns, p5, src, score, fr, tilt, proc = m
+                with self.lock:
+                    for k, v in (("t_ns", t_ns), ("x", p5[0]), ("y", p5[1]), ("z", p5[2]), ("yaw", p5[3]), ("pitch", p5[4]),
+                                 ("source", src), ("score", score), ("frame", fr), ("tilt", tilt), ("proc", proc)):
+                        self.rec[k].append(v)
+                    self.n_processed += 1
+                if src in moving:
+                    self.last_motion_t = time.time()
+            elif kind == "kf":
+                _, jpg, p5, t_ns = m
+                with self.lock:
+                    self.kf_frames.append(len(self.rec["x"]) - 1)
+                self.kf_q.put((jpg, np.array(p5, np.float32), int(t_ns))); self.n_kf += 1
+            elif kind == "frame":
+                _, i, t_ns, jpg, p5 = m
+                self.latest_jpg = (int(i), jpg)
+                if self.rl_in is not None and self.rl_bank_kf > 0 and time.time() - self.t_reloc_sent >= self.args.reloc_every:
+                    self.t_reloc_sent = time.time(); self.rl_in.put(("frame", int(i), int(t_ns), jpg, list(p5))); self.rl_sent += 1
+            elif kind == "look":
+                self.look = (time.time(), m[1], m[2])
+            elif kind == "pitch":
+                self.pitch_q.put(m)
+            elif kind == "hot":
+                self.hot = dict(m[1])
+            elif kind == "stat":
+                self.odo_stat = m[1]; self.counts = dict(m[1].get("counts", self.counts))
+            elif kind == "source_done":
+                self.source_done = True
+            elif kind == "finished_odo":
+                self.finished_odo = True
+            elif kind == "hello":
+                print(f"  odometry process started (pid {m[1]})", flush=True)
+
+    def pitch_thread(self):
+        """Vertical-edge pitch votes on the frames the odometry process sends (every 10th until
+        locked, then one in ten): a frame full of facades can take a second here, which is why
+        it is not done next to the odometer."""
+        while not self.finished_odo:
+            try:
+                _, jpg, t_ns, dcy = self.pitch_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                self.vote_pitch(cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_GRAYSCALE), int(dcy))
+            except Exception:
+                self.errors += 1
+            if self.odo_cmd is not None:
+                self.odo_cmd.put(("pitch0", float(self.pitch0), bool(self.pitch_locked)))
+
+    def vote_pitch(self, gray1280, dcy):
+        if self.valid1280 is None:
+            H0, W0 = gray1280.shape
+            m1280 = G.load_screen_masks(self.md / "masks.npz", (H0, W0))
+            v = np.ones((H0, W0), bool) if m1280 is None else ~m1280["any"]
+            v[int(0.68 * H0):int(0.76 * H0), int(0.44 * W0):int(0.56 * W0)] = False
+            self.valid1280 = v; self.K1280 = G.intrinsics(G.focal_from_fov(self.args.fov, W0), W0, H0)
+        r = pitch_from_verticals(gray1280, self.valid1280, self.K1280)
+        if r is None or r[1] < 15:
+            return
+        vote = r[0] + self.k_pitch * dcy                     # pitch0 that makes the integrated pitch match the verticals
+        if not self.pitch_locked:
+            self.pitch_votes.append(vote)
+            self.pitch0 = float(np.median(self.pitch_votes))
+            if len(self.pitch_votes) >= 5:
+                self.pitch_locked = True
+                print(f"pitch: locked from vertical edges in {len(self.pitch_votes)} frames: starting pitch {math.degrees(self.pitch0):+.1f} deg", flush=True)
+        elif abs(vote - self.pitch0) < math.radians(12):
+            self.pitch0 += 0.1 * (vote - self.pitch0)
+
     def keyframe_loop(self):
         """Keyframes: the pose goes into burst_poses.npy here (pose k is burst_k, whatever
         happens to its files), the frame goes to the keyframe process as a JPEG, and that
@@ -821,7 +1007,7 @@ class LiveMapper:
         while True:
             self.keyframe_pump()
             try:
-                bgr, pose, t_ns = self.kf_q.get(timeout=0.2)
+                jpg, pose, t_ns = self.kf_q.get(timeout=0.2)
             except queue.Empty:
                 if self.finished_odo and self.kf_q.empty() and self.kf_got >= self.kf_sent:
                     break
@@ -840,12 +1026,11 @@ class LiveMapper:
             except Exception as e:
                 self.errors += 1
                 print(f"keyframe {k}: saving the poses failed: {e!r}", flush=True)
-            ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])   # encoding releases the lock; the process writes the bytes as f00.jpg
-            if ok and self.kf_proc.is_alive():
-                self.kfp_in.put((k, buf.tobytes(), [float(v) for v in pose], int(t_ns))); self.kf_sent += 1
+            if self.kf_proc.is_alive():
+                self.kfp_in.put((k, jpg, [float(v) for v in pose], int(t_ns))); self.kf_sent += 1
             else:
                 self.errors += 1
-                print(f"keyframe {k}: not written ({'the encode failed' if not ok else 'the keyframe process is gone'})", flush=True)
+                print(f"keyframe {k}: not written (the keyframe process is gone)", flush=True)
             k += 1
         try:
             self.kfp_in.put(None)
@@ -1102,13 +1287,9 @@ class LiveMapper:
             x, z = self.rec["x"][-1], self.rec["z"][-1]; src = self.rec["source"][-1]; sc = self.rec["score"][-1]; fr = self.rec["frame"][-1]
             y_floor = self.rec["y"][-1]
             yaw, pitch = self.rec["yaw"][-1], self.rec["pitch"][-1]
-        t = self.t_latest if self.replay else self.inp.latest_t()
-        if t is not None and self.cx0 is not None:
-            try:
-                yaw, pitch = self.orientation(t)
-            except Exception:
-                pass
-        out = dict(x=x, y=self.cam_h + y_floor, z=z, yaw=yaw, pitch=pitch, source=src, score=sc, frame=fr, floor_y=y_floor, tilt_deg=math.degrees(self.tilt_now))
+        if self.look is not None and time.time() - self.look[0] < 1.0:      # the mouse between frames
+            yaw, pitch = self.look[1], self.look[2]
+        out = dict(x=x, y=self.cam_h + y_floor, z=z, yaw=yaw, pitch=pitch, source=src, score=sc, frame=fr, floor_y=y_floor, tilt_deg=self.odo_stat.get("tilt_deg", 0.0))
         if self.reloc_last is not None and time.time() - self.reloc_last[0] < 15.0:
             t_r, rr = self.reloc_last
             if rr["ok"]:
@@ -1123,31 +1304,35 @@ class LiveMapper:
         c = self.counts
         return dict(mode="replay" if self.replay else "live", keyframes_total=self.n_kf, keyframes_done=self.kf_done,
                     backlog=self.n_kf - self.kf_done, building=False, last_build_s=(time.time() - self.last_build_t) if self.last_build_t else None,
-                    frames=f"{self.n_processed} of {self.n_received}", odometry=f"floor {c['floor']} · keys {c['keys']} · still {c['still']} · blocked {c['blocked']}",
+                    frames=f"{self.odo_stat.get('n_processed', self.n_processed)} of {self.odo_stat.get('n_received', 0)}", odometry=f"floor {c['floor']} · keys {c['keys']} · still {c['still']} · blocked {c['blocked']}",
                     pitch0=f"{math.degrees(self.pitch0):+.1f}° {'locked' if self.pitch_locked else f'({len(self.pitch_votes)} votes)'}",
                     camera=f"{self.cam_h:.2f} m",
-                    odometer=self.odometer_text(), frame_gap_s=round(self.last_dt, 2), keyframe_backlog=(self.kf_backlog() or None), last_build=self.last_build_info,
+                    odometer=self.odo_stat.get("odometer"), frame_gap_s=self.odo_stat.get("last_dt"), keyframe_backlog=(self.kf_backlog() or None), last_build=self.last_build_info,
                     reloc=self.reloc_text(),
                     workers=(f"{len(self.remote_active())} remote ({self.remote_done} done) + local ({self.local_done} done)" if self.remote_seen else f"local ({self.local_done} done)"),
                     state=("finished" if self.finished_all else "stopping" if self.stopping else
                            (f"mapping ({self.args.toggle_key} pauses, {self.args.save_key} saves)" if self.capturing else
                             (f"paused ({self.args.toggle_key} resumes, {self.args.save_key} saves)" if self.started else f"waiting: tap {self.args.toggle_key} in the game to start"))),
-                    errors=self.errors or None)
+                    errors=(self.errors + int(self.odo_stat.get("errors", 0))) or None)
 
     def path(self):
         with self.lock:
             return dict(x=[round(v, 3) for v in self.rec["x"]], z=[round(v, 3) for v in self.rec["z"]], y=[round(v, 3) for v in self.rec["y"]], source=list(self.rec["source"]))
 
     def frame_jpeg(self, world=None):
-        with self.lock:
-            bgr, i = self.latest_bgr, self.latest_idx
-        if bgr is None:
+        """The newest view the odometry process sent, at 640 wide."""
+        lj = self.latest_jpg
+        if lj is None:
             return None
-        if self._jpeg_cache[0] != i:
+        i, jpg = lj
+        if self._frame_cache[0] != i:
+            bgr = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+            if bgr is None:
+                return self._frame_cache[1]
             small = cv2.resize(bgr, (640, int(round(bgr.shape[0] * 640 / bgr.shape[1]))), interpolation=cv2.INTER_AREA)
             ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 70])
-            self._jpeg_cache = (i, buf.tobytes() if ok else None)
-        return self._jpeg_cache[1]
+            self._frame_cache = (i, buf.tobytes() if ok else None)
+        return self._frame_cache[1]
 
     def waypoints(self):
         p = self.md / "waypoints.json"
@@ -1174,12 +1359,11 @@ class LiveMapper:
     # ---- run
     def run(self):
         a = self.args
-        if self.replay:
-            self.source = StreamSource(Path(a.source), self.frames_q, speed=(1.0 if a.realtime else a.replay_speed), tail=a.tail, max_frames=a.max_frames, skip=a.replay_skip)
-        else:
-            self.source = ScreenSource(self.md / "stream", self.frames_q, fps=a.fps, width=a.width, min_free_gb=a.min_free_gb)
+        ctx = mp.get_context("spawn")
+        self.odo_out = ctx.Queue(); self.odo_cmd = ctx.Queue()
+        self.odo_proc = ctx.Process(target=odometry_process, args=(a, str(self.md), self.cam_h, self.k_yaw, self.k_pitch, self.odo_out, self.odo_cmd), daemon=True)
+        self.odo_proc.start()
         if not a.no_planes:
-            ctx = mp.get_context("spawn")
             self.w_in = ctx.Queue(); self.w_out = ctx.Queue()
             self.worker = ctx.Process(target=planes_worker, args=(str(self.md), self.cam_h, a.fov, a.span, a.build_every, a.map, self.w_in, self.w_out), daemon=True)
             self.worker.start()
@@ -1191,66 +1375,48 @@ class LiveMapper:
         if not a.no_server:
             import map_server as MS
             srv = MS.serve(self.md, self, a.map, a.port, background=True)
-        # the frame counter: wrap the queue put to count arrivals
-        orig_put = self.frames_q.put
-        def counted_put(item, *aa, **kw):
-            r = orig_put(item, *aa, **kw)          # counts only when the frame went in (a full queue raises)
-            self.n_received += 1; self.t_latest = item[1]
-            return r
-        self.frames_q.put = counted_put
-        orig_put_nowait = self.frames_q.put_nowait
-        def counted_put_nowait(item):
-            r = orig_put_nowait(item)
-            self.n_received += 1; self.t_latest = item[1]
-            return r
-        self.frames_q.put_nowait = counted_put_nowait
         wait_key = (not self.replay) and not a.no_wait
         print(f"{'replaying ' + str(a.source) if self.replay else 'capturing the screen'} -> {self.md}  (camera {self.cam_h:.2f} m, keyframes every {a.kf_dist} m / {a.kf_turn} deg)", flush=True)
         if wait_key:
             print(f"  waiting: switch to the game and tap {a.toggle_key} to START the capture ({a.toggle_key} again pauses/resumes); {a.save_key} saves and finishes", flush=True)
         elif not self.replay:
             print(f"  in the game: {a.toggle_key} pauses/resumes, {a.save_key} saves and finishes", flush=True)
-        if self.replay:
-            t_p = time.time(); self.inp.pump_all()
-            print(f"  input log read: {self.inp.mn:,} mouse events, {len(self.inp.keys)} move-key events ({time.time() - t_p:.0f}s)", flush=True)
-        else:
-            self.inp.pump()
-        odo_t = threading.Thread(target=self.odometry_loop, daemon=True, name="odometry"); odo_t.start()
+        threading.Thread(target=self.odo_reader, daemon=True, name="odometry-reader").start()
         threading.Thread(target=self.pitch_thread, daemon=True, name="pitch").start()
         kf_t = threading.Thread(target=self.keyframe_loop, daemon=True, name="keyframes"); kf_t.start()
-        if not wait_key:
-            self.source.start(); self.started = True; self.capturing = True; self.t_started = self.last_motion_t = time.time()
+        if not wait_key:                                 # the odometry process starts its source by itself in this case
+            self.started = True; self.capturing = True; self.t_started = self.last_motion_t = time.time()
         t_last = time.time(); t_start = t_last; last_toggle = 0
         try:
             while True:
                 time.sleep(0.25)
-                self.inp.pump(); self.worker_pump(); self.job_pump(); self.reloc_pump()
+                self.worker_pump(); self.job_pump(); self.reloc_pump()
                 if not self.replay and not self.stopping:
-                    tog = self.inp.hot.get(a.toggle_key, 0)
+                    tog = self.hot.get(a.toggle_key, 0)
                     if tog != last_toggle:
                         last_toggle = tog
                         if not self.started:
-                            self.source.start(); self.started = True; self.capturing = True; self.t_started = self.last_motion_t = time.time(); t_start = time.time()
+                            self.odo_cmd.put(("start",)); self.started = True; self.capturing = True; self.t_started = self.last_motion_t = time.time(); t_start = time.time()
                             print(f"\n[{a.toggle_key}] capture started", flush=True)
                         elif self.capturing:
-                            self.source.pause_evt.set(); self.capturing = False
+                            self.odo_cmd.put(("pause",)); self.capturing = False
                             print(f"\n[{a.toggle_key}] paused ({a.toggle_key} resumes, {a.save_key} saves); stand still, the odometry continues from here", flush=True)
                         else:
-                            self.source.pause_evt.clear(); self.capturing = True; self.last_motion_t = time.time()
+                            self.odo_cmd.put(("resume",)); self.capturing = True; self.last_motion_t = time.time()
                             print(f"\n[{a.toggle_key}] resumed", flush=True)
                     if self.capturing and a.idle_pause_min > 0 and time.time() - self.last_motion_t > a.idle_pause_min * 60:
-                        self.source.pause_evt.set(); self.capturing = False
+                        self.odo_cmd.put(("pause",)); self.capturing = False
                         print(f"\nno move key for {a.idle_pause_min:g} min: capture paused ({a.toggle_key} resumes, {a.save_key} saves); "
                               f"a mapper left running otherwise fills the drive at ~5 GB an hour", flush=True)
-                    if self.inp.hot.get(a.save_key, 0) >= 1:
+                    if self.hot.get(a.save_key, 0) >= 1:
                         print(f"\n[{a.save_key}] save requested from the game", flush=True); self.stop()
-                if not self.stopping and self.started and self.source.done:
+                if not self.stopping and self.started and self.source_done:
                     self.stop()
                 if time.time() - t_last >= 10 and self.started:
                     t_last = time.time(); p = self.pose()
-                    print(f"  {t_last - t_start:5.0f}s  frames {self.n_processed}/{self.n_received}  x {p['x']:.1f} z {p['z']:.1f} yaw {math.degrees(p['yaw']):.0f}  "
+                    print(f"  {t_last - t_start:5.0f}s  frames {self.odo_stat.get('n_processed', self.n_processed)}/{self.odo_stat.get('n_received', 0)}  x {p['x']:.1f} z {p['z']:.1f} yaw {math.degrees(p['yaw']):.0f}  "
                           f"keyframes {self.n_kf} (planes done {self.kf_done}, builds {self.builds}; {self.status()['workers']})  {self.status()['odometry']}"
-                          f"  odometer {self.odometer_text() or '-'}" + (f"  keyframe backlog {self.kf_backlog()}" if self.kf_backlog() > 3 else "")
+                          f"  odometer {self.odo_stat.get('odometer') or '-'}" + (f"  keyframe backlog {self.kf_backlog()}" if self.kf_backlog() > 3 else "")
                           + (f"  reloc {self.reloc_text()}" if self.rl_in is not None else ""), flush=True)
                 if self.stopping and self.finished_odo and not kf_t.is_alive() and not getattr(self, "_summary_written", False):
                     self._summary_written = True
@@ -1277,18 +1443,16 @@ class LiveMapper:
                 except KeyboardInterrupt:
                     pass
         finally:
-            for pr in (self.worker, self.kf_proc, self.rl_proc):
+            for pr in (self.worker, self.kf_proc, self.rl_proc, self.odo_proc):
                 if pr is not None and pr.is_alive():
                     pr.terminate()
             if srv is not None:
                 srv.shutdown()
 
     def stop(self):
-        self.stopping = True; self.capturing = False
-        if not self.started:
-            self.started = True; self.source.done = True
-        self.source.pause_evt.clear() if hasattr(self.source, "pause_evt") else None
-        self.source.stop_evt.set()
+        self.stopping = True; self.capturing = False; self.started = True
+        if self.odo_cmd is not None:
+            self.odo_cmd.put(("stop",))
 
 
 def main():
