@@ -35,11 +35,17 @@ import carto_geom as G
 import relocalize as RL
 
 
-def pair_correspondences(bank, k, j, ratio=0.75, thr=1.5, min_inl=6):
-    """Landmarks of keyframes k and j that are the same physical point: descriptor match (ratio
-    test, mutual best), then only the matches agreeing with the one translation most of them
-    agree on (within thr m).  Returns (idx_k, idx_j, shift) or None; shift is the mean of
-    X_j - X_k over the kept matches: how far keyframe j's view sits from keyframe k's."""
+def pair_correspondences(bank, k, j, ratio=0.75, thr=1.5, min_inl=8, max_shift=None, min_extent=1.0, ambiguity=0.5):
+    """Landmarks of keyframes k and j that are the same physical point.  Single SIFT matches
+    never count: descriptor matches (ratio test, mutual best) are kept only as a group that
+    agrees on one translation between the two placements (within thr m), and the group must be
+      - large: min_inl matches,
+      - extended: its points span min_extent m (a window is not a landmark, a facade is),
+      - unambiguous: no second group of half its size agrees on another translation (a
+        repeating facade offers one at every period),
+      - plausible: its shift is under max_shift m (what the odometry can have drifted between
+        the two keyframes, from the path walked between them).
+    Returns (idx_k, idx_j, shift) or None; shift is the mean of X_j - X_k over the group."""
     a, b = bank.kf[k], bank.kf[j]
     if len(a["des"]) < min_inl or len(b["des"]) < min_inl:
         return None
@@ -51,21 +57,34 @@ def pair_correspondences(bank, k, j, ratio=0.75, thr=1.5, min_inl=6):
     pairs = np.array([(i, t) for i, t in good.items() if back.get(t) == i], int).reshape(-1, 2)
     if len(pairs) < min_inl:
         return None
-    D = b["X"][pairs[:, 1]].astype(np.float64) - a["X"][pairs[:, 0]].astype(np.float64)
+    Xa = a["X"][pairs[:, 0]].astype(np.float64); D = b["X"][pairs[:, 1]].astype(np.float64) - Xa
     dist = np.linalg.norm(D[:, None, :] - D[None, :, :], axis=2)
-    seed = int(np.argmax((dist < thr).sum(1)))
+    support = (dist < thr).sum(1)
+    seed = int(np.argmax(support))
     inl = dist[seed] < thr
     for _ in range(2):
         t = D[inl].mean(0); inl = np.linalg.norm(D - t, axis=1) < thr
     if inl.sum() < min_inl:
         return None
-    return pairs[inl, 0], pairs[inl, 1], D[inl].mean(0)
+    rest = ~inl
+    if rest.sum() >= min_inl and support[rest].max() >= max(min_inl, ambiguity * inl.sum()):
+        return None                                              # another translation explains almost as many: a repeat
+    ext = Xa[inl].max(0) - Xa[inl].min(0)
+    if max(ext[0], ext[1], ext[2]) < min_extent:
+        return None
+    shift = D[inl].mean(0)
+    if max_shift is not None and np.linalg.norm(shift) > max_shift:
+        return None
+    return pairs[inl, 0], pairs[inl, 1], shift
 
 
-def build_correspondences(bank, poses, radius=25.0, max_turn=75.0, ratio=0.75, thr=1.5, min_inl=6, log=print):
+def build_correspondences(bank, poses, radius=25.0, max_turn=75.0, ratio=0.75, thr=1.5, min_inl=8, drift_base=1.0, drift_rate=0.12, log=print):
     """All keyframe pairs in reach of each other, matched.  Returns a list of
-    dict(k, j, ik, ij, shift) and the number of pairs examined."""
+    dict(k, j, ik, ij, shift) and the number of pairs examined.  A pair's shift may not
+    exceed drift_base + drift_rate * (path walked between the two keyframes)."""
     ks = sorted(bank.kf)
+    P = np.asarray(poses, np.float64)
+    cum = np.r_[0.0, np.cumsum(np.hypot(np.diff(P[:, 0]), np.diff(P[:, 2])))]       # path length up to each keyframe
     out = []; n_pairs = 0; t0 = time.time()
     for a_i, k in enumerate(ks):
         for j in ks[a_i + 1:]:
@@ -74,7 +93,7 @@ def build_correspondences(bank, poses, radius=25.0, max_turn=75.0, ratio=0.75, t
             if abs(math.degrees(RL.wrap(bank.kf[k]["yaw"] - bank.kf[j]["yaw"]))) > max_turn:
                 continue
             n_pairs += 1
-            r = pair_correspondences(bank, k, j, ratio, thr, min_inl)
+            r = pair_correspondences(bank, k, j, ratio, thr, min_inl, max_shift=drift_base + drift_rate * abs(cum[j] - cum[k]))
             if r is not None:
                 out.append(dict(k=k, j=j, ik=r[0], ij=r[1], shift=r[2]))
     log(f"  {n_pairs} keyframe pairs in reach, {len(out)} with {min_inl}+ consistent matches, "
@@ -122,7 +141,8 @@ def main():
     ap.add_argument("--fov", type=float, default=103.0); ap.add_argument("--cam-h", type=float, default=None)
     ap.add_argument("--radius", type=float, default=25.0); ap.add_argument("--max-turn", type=float, default=75.0)
     ap.add_argument("--thr", type=float, default=1.5, help="matches must agree with the pair's consensus shift within this (m)")
-    ap.add_argument("--min-inliers", type=int, default=6)
+    ap.add_argument("--min-inliers", type=int, default=8)
+    ap.add_argument("--drift-rate", type=float, default=0.12, help="a pair's shift may not exceed 1 m + this share of the path walked between its keyframes")
     ap.add_argument("--save", default=None, help="write the correspondences here (npz) for the fitting step")
     a = ap.parse_args()
     md = Path(a.maps_dir) / a.map
@@ -133,7 +153,7 @@ def main():
     for k in range(len(P)):
         n_land += bank.add_keyframe(k, P[k])
     print(f"{a.map}: {len(bank.kf)} keyframes with landmarks, {n_land:,} landmarks, camera {cam_h:.2f} m ({time.time() - t0:.0f}s)")
-    corr, n_pairs = build_correspondences(bank, P, a.radius, a.max_turn, thr=a.thr, min_inl=a.min_inliers)
+    corr, n_pairs = build_correspondences(bank, P, a.radius, a.max_turn, thr=a.thr, min_inl=a.min_inliers, drift_rate=a.drift_rate)
     report(a.poses, bank, corr, P)
     for other in a.also:
         Q = np.load(md / other).astype(np.float64)
