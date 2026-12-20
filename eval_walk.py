@@ -35,7 +35,10 @@ def load_truth(truth_dir, pose_file=None, truth_y="camera", cam_h=1.32):
     pj = truth_dir / "poses.json"
     if pose_file is None and pj.exists():
         d = json.loads(pj.read_text())
-        rows = d if isinstance(d, list) else [dict(zip(d.keys(), v)) for v in zip(*d.values())]
+        if isinstance(d, dict) and "poses" in d:                 # the simulator's file: a header plus the list
+            rows = d["poses"]
+        else:
+            rows = d if isinstance(d, list) else [dict(zip(d.keys(), v)) for v in zip(*d.values())]
         t = np.array([r["t_ns"] for r in rows], float) / 1e9
         y = np.array([r["y"] for r in rows], float)
         if truth_y == "camera":
