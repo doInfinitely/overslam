@@ -904,7 +904,8 @@ class LiveMapper:
                 rec = dict(t_ns=int(t_ns), frame=int(i), odo=pose, ok=bool(r.get("ok")), n_candidates=r.get("n_candidates", 0),
                            n_matches=r.get("n_matches", 0), n_inliers=r.get("n_inliers", 0), seconds=round(float(r.get("seconds", 0.0)), 3))
                 if r.get("ok"):
-                    rec.update(pos=r["pos"], odo_cam=r["odo"], d=r["d"], rms_px=round(r["rms_px"], 2), keyframes=r["keyframes"])
+                    rec.update(pos=r["pos"], odo_cam=r["odo"], d=r["d"], rms_px=round(r["rms_px"], 2), keyframes=r["keyframes"],
+                               method=r.get("method"), weak=bool(r.get("weak")), known_r=r.get("known_r"))
                     if "pnp" in r:
                         rec["pnp"] = r["pnp"]
                 self.rec_reloc.append(rec); self.reloc_last = (time.time(), rec)
