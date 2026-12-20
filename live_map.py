@@ -508,7 +508,7 @@ class OdoCore:
         self.frame_every = 1.0; self.t_frame_sent = 0.0; self.t_stat = 0.0; self.hot_seen = dict(self.inp.hot)
         self.resumed = False; self.last_proc = 0.0
         self.trk = None; self.vo_n = 0                   # tracked corners for the direction of motion (motion_direction)
-        self.stairs_t = None; self.stairs_t_time = 0.0; self.last_slope = None   # stairs mode: the last good direction, kept briefly while the tracks die
+        self.stairs_t = None; self.stairs_t_time = 0.0; self.last_slope = None; self.last_key_len = 0.0; self.recent_steps = []   # stairs mode state
         a = args
         if self.replay:
             self.source = StreamSource(Path(a.source), self.frames_q, speed=(1.0 if a.realtime else a.replay_speed), tail=a.tail, max_frames=a.max_frames, skip=a.replay_skip, start=a.start_frame)
@@ -551,17 +551,18 @@ class OdoCore:
         if trk is not None and not reset:
             Hrot = K @ (R @ trk["R"].T) @ Ki                 # where the turn alone puts each point
             guess = cv2.perspectiveTransform(trk["pts"].astype(np.float64), Hrot).astype(np.float32)
-            p1, st, err = cv2.calcOpticalFlowPyrLK(trk["g"], g, trk["pts"], guess, winSize=(21, 21), maxLevel=3, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
-                                                   criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03))
+            p1, st, err = cv2.calcOpticalFlowPyrLK(trk["g"], g, trk["pts"], guess, winSize=(25, 25), maxLevel=4, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                                                   criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
             keep = np.zeros(len(trk["pts"]), bool)
             if p1 is not None:
                 u1 = p1.reshape(-1, 2)
-                keep = (st.ravel() == 1) & (err.ravel() < 25) & (u1[:, 0] > 2) & (u1[:, 0] < Wo - 3) & (u1[:, 1] > 2) & (u1[:, 1] < Ho - 3)
-            if keep.sum() < 30:
+                keep = (st.ravel() == 1) & (err.ravel() < 30) & (u1[:, 0] > 2) & (u1[:, 0] < Wo - 3) & (u1[:, 1] > 2) & (u1[:, 1] < Ho - 3)
+            if keep.sum() < 20:
                 trk = None
             else:
                 trk["pts"] = p1[keep]; trk["ref"] = trk["ref"][keep]; trk["g"] = g; trk["R"] = R
-                trk["b"] = trk["b"] + np.asarray(step_h, np.float64); trk["k"] = trk["k"] + np.asarray(kdir, np.float64)
+                trk["k"] = trk["k"] + np.asarray(kdir, np.float64)
+                trk["b"] = trk["k"] * self.speed                      # the key log's own path since the reference: reliable where the floor is not (stairs)
                 base = float(np.hypot(*trk["b"]))
                 if base >= (0.3 if self.stairs_t is not None else 0.5):   # enough baseline for the parallax to mean something
                     u0 = trk["ref"].reshape(-1, 2).astype(np.float64); u1 = trk["pts"].reshape(-1, 2).astype(np.float64)
@@ -569,7 +570,7 @@ class OdoCore:
                     d1 = (np.c_[u1, np.ones(len(u1))] @ Ki.T); d1 /= np.linalg.norm(d1, axis=1, keepdims=True); d1 = d1 @ R
                     n = np.cross(d0, d1)                              # |n| = sin(parallax): far points weigh little by themselves
                     nn = np.linalg.norm(n, axis=1); ok = nn > math.sin(math.radians(0.5))
-                    if ok.sum() >= 12:
+                    if ok.sum() >= 10:
                         n = n[ok]; thr = math.sin(math.radians(0.25))  # an angular error of a quarter degree in the rays
                         rng = np.random.default_rng(len(n)); best_t = None; best_n = 0
                         for _ in range(80):
@@ -580,11 +581,10 @@ class OdoCore:
                             t /= tn; cnt = int((np.abs(n @ t) < thr).sum())
                             if cnt > best_n:
                                 best_n, best_t = cnt, t
-                        if best_t is not None and best_n >= 20:
+                        if best_t is not None and best_n >= 12:
                             inl = np.abs(n @ best_t) < thr
                             w, v = np.linalg.eigh(n[inl].T @ n[inl]); t = v[:, 0]
-                            ref = trk["k"] if np.hypot(*trk["k"]) > 0.05 else trk["b"]       # the keys say which way is forward
-                            if t[0] * ref[0] + t[2] * ref[1] < 0:
+                            if t[0] * trk["k"][0] + t[2] * trk["k"][1] < 0:                     # the keys say which way is forward
                                 t = -t
                             th = math.hypot(t[0], t[2])
                             if th > 0.77:                              # a climb under 40 degrees: steeper is a drop, a lift or a wrong answer
@@ -851,21 +851,32 @@ class OdoCore:
                 try:
                     R1 = SP_rot_world_to_cam(float(yaw1), float(pitch1))
                     vo = self.motion_direction(g, R1, pos - pos_prev, kdir, hgt_prev, reset=(src in ("start", "resume") or prev is None))
-                    good = vo is not None and vo["n"] >= 30 and vo["out"] < 0.5
+                    good = vo is not None and vo["n"] >= 20 and vo["out"] < 0.85       # repetitive texture gives many bad tracks; the agreeing count is what matters
                     slope = vo["slope"] if good else None
-                    # stairs: two consecutive solves steeper than 17 degrees enter the mode; a solve flatter than 8 degrees
-                    # leaves it; between solves (the tracks die in a turn) the last direction holds for up to a second
-                    if good and abs(slope) > 0.3 and self.last_slope is not None and abs(self.last_slope) > 0.3 and np.sign(self.last_slope) == np.sign(slope):
-                        self.stairs_t = vo["t"].copy(); self.stairs_t_time = time.time() if not self.replay else t_ns * 1e-9
-                    elif good and abs(slope) < 0.15:
+                    now_s = time.time() if not self.replay else t_ns * 1e-9
+                    # stairs: two consecutive solves steeper than 17 degrees that agree within 0.2 enter the mode (the first
+                    # of them is credited too); a solve flatter than 8 degrees leaves it; between solves (the tracks die in
+                    # a turn) the last direction holds for up to a second
+                    entered = False
+                    if good and abs(slope) > 0.2 and self.last_slope is not None and abs(self.last_slope) > 0.2 and abs(self.last_slope - slope) < 0.2:
+                        entered = self.stairs_t is None
+                        self.stairs_t = vo["t"].copy(); self.stairs_t_time = now_s
+                    elif good and abs(slope) < 0.1:
                         self.stairs_t = None
-                    elif self.stairs_t is not None and ((time.time() if not self.replay else t_ns * 1e-9) - self.stairs_t_time) > 1.0:
+                    elif self.stairs_t is not None and now_s - self.stairs_t_time > 1.0:
                         self.stairs_t = None
                     if good:
                         self.last_slope = slope
+                    if entered:                                      # the frames just before were on the stairs too: credit the steep ones
+                        for kl, sl_ in self.recent_steps:
+                            if kl > 0.02 and sl_ is not None and abs(sl_) > 0.1:
+                                hgt += kl * float(self.stairs_t[1])
+                    self.recent_steps = (self.recent_steps + [(key_len, slope)])[-2:]
                     if self.stairs_t is not None and src in ("floor", "keys", "blocked") and key_len > 0.02:
                         # on stairs the floor model is wrong on the treads (kr5: 48 m across one turn of a spiral staircase):
                         # the step is the view's direction with the key log's length
+                        if entered:
+                            self.recent_steps = []                   # this frame is credited below, the earlier ones were just now
                         t3 = self.stairs_t; new_step = key_len * np.array([t3[0], t3[2]])
                         if self.trk is not None:
                             self.trk["b"] = self.trk["b"] + (new_step - (pos - pos_prev))
@@ -874,6 +885,7 @@ class OdoCore:
                 except Exception as e:
                     self.errors += 1; self.trk = None
             self.vo_n = vo["n"] if vo else 0
+            self.last_key_len = key_len
             if prev is not None:
                 self.counts[src] = self.counts.get(src, 0) + 1
             pose5 = [float(pos[0]), float(hgt), float(pos[1]), float(yaw1), float(pitch1)]

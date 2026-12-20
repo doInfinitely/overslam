@@ -504,6 +504,7 @@ def main():
     ap.add_argument("--msaa", type=int, default=4)
     ap.add_argument("--t0-ns", type=int, default=None, help="wall-clock origin (ns) of the synthetic capture")
     ap.add_argument("--no-floor", action="store_true", help="do not follow the floor height (use start_y)")
+    ap.add_argument("--floor-npz", default=None, help="follow the floor of this mesh (e.g. the collision geometry) instead of the rendered one")
     ap.add_argument("--max-frames", type=int, default=None)
     args = ap.parse_args()
     if not args.script and not args.poses:
@@ -524,7 +525,11 @@ def main():
         floor = None
         if not args.no_floor:
             log("building floor index")
-            floor = FloorQuery(R.V, R.F)
+            if args.floor_npz:
+                fz = np.load(args.floor_npz, allow_pickle=False); floor = FloorQuery(fz["vertices"], fz["faces"])
+                log(f"floor from {args.floor_npz}: {len(fz['faces'])} triangles")
+            else:
+                floor = FloorQuery(R.V, R.F)
         ticks, events = simulate_script(script, floor=floor, map_from_pose=map_from_pose)
         poses = sample_poses(ticks, args.fps)
         log("script: %d ticks, %.1f s, %d input events, %d frames" % (len(ticks), ticks[-1][0], len(events), len(poses)))
