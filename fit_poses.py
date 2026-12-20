@@ -2,7 +2,8 @@
 """Fit the keyframe poses to the landmarks: minimise the fit energy (fit_energy.py) by moving
 and turning Mei in the history.
 
-Each keyframe k gets a perturbation (dx, dy, dz, dyaw) of its pose; its landmarks ride with
+Each keyframe k gets a perturbation (dx, dz, dyaw) of its pose (dy too with --fit-y; the floor
+odometry measures the height directly, and fitting it let the floor drift); its landmarks ride with
 it rigidly, X = C_k' + R_k'^T x_cam, so the whole view of the keyframe moves as one.  The
 objective is
 
@@ -149,7 +150,8 @@ def main():
     ap.add_argument("--fov", type=float, default=103.0); ap.add_argument("--cam-h", type=float, default=None)
     ap.add_argument("--huber", type=float, default=0.5); ap.add_argument("--w-rel", type=float, default=1.0); ap.add_argument("--w-abs", type=float, default=0.0)
     ap.add_argument("--step-sigma", type=float, default=0.3, help="odometry step uncertainty (m)"); ap.add_argument("--yaw-sigma", type=float, default=0.5, help="per step (deg)")
-    ap.add_argument("--no-y", action="store_true", help="keep the heights"); ap.add_argument("--iters", type=int, default=300)
+    ap.add_argument("--fit-y", action="store_true", help="fit the heights too (default: held, the floor odometry measures them directly; on kr4 fitting them drifted the floor up 0.5 m)")
+    ap.add_argument("--iters", type=int, default=300)
     ap.add_argument("--min-inliers", type=int, default=8); ap.add_argument("--thr", type=float, default=1.5)
     a = ap.parse_args()
     md = Path(a.maps_dir) / a.map
@@ -167,7 +169,7 @@ def main():
         print(f"  {len(corr)} keyframe pairs, {o:,} correspondences from {a.corr}")
     else:
         corr, _ = FE.build_correspondences(bank, P, thr=a.thr, min_inl=a.min_inliers)
-    fit = PoseFit(bank, corr, P, cam_h, huber=a.huber, w_rel=a.w_rel, w_abs=a.w_abs, sp=a.step_sigma, sy_deg=a.yaw_sigma, fit_y=not a.no_y)
+    fit = PoseFit(bank, corr, P, cam_h, huber=a.huber, w_rel=a.w_rel, w_abs=a.w_abs, sp=a.step_sigma, sy_deg=a.yaw_sigma, fit_y=a.fit_y)
     Pf, th, info, hist = fit.fit(maxiter=a.iters)
     mv = np.hypot(th[:, 0], th[:, 2]); print(f"  pose changes: horizontal median {np.median(mv):.2f} m, max {mv.max():.2f} m (keyframe {int(np.argmax(mv))}); "
                                            f"height max {np.abs(th[:, 1]).max():.2f} m; yaw median {math.degrees(np.median(np.abs(th[:, 3]))):.2f}°, max {math.degrees(np.abs(th[:, 3]).max()):.2f}°")
