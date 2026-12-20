@@ -1,0 +1,16 @@
+{
+ "_comment": "The grand staircase in the theatre/hotel lobby on the main street (red carpet, bannisters, desk). Flight: bottom (16.0, 6.75) y=1.00 -> top (22.0, 6.75) y=4.00, 12 risers of 0.25 m on 0.50 m treads, heading 90 deg (east); landing at y=4.00 from x=22 to x=25.5. Walk: start 6 m before the bottom at (10, 6.75) facing east, straight up, 3 m onto the landing (the landing ends 3.5 m past the top), turn 180 deg, back down to the start.",
+ "start": [10.0, 6.75],
+ "start_y": 1.0,
+ "yaw_deg": 90.0,
+ "pitch_deg": 0.0,
+ "eye": 1.32,
+ "segments": [
+  {"t": 1.0, "keys": ""},
+  {"t": 2.73, "keys": "W"},
+  {"t": 1.0, "keys": ""},
+  {"t": 2.0, "keys": "", "turn_deg": 180},
+  {"t": 2.73, "keys": "W"},
+  {"t": 1.0, "keys": ""}
+ ]
+}

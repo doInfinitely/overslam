@@ -10,8 +10,9 @@ Writes
   <out>/<name>.obj/.mtl plain OBJ + MTL (same grouping)
   <out>/<name>_scene.json  the tables as JSON (material paths, instances, stats)
 
-World frame of the output = the export's own frame: right-handed, **Y up**,
-units are metres (verified in REPORT.md).  Nothing is re-oriented here.
+World frame of the output = the game's frame as the OWMAP records use it: right-handed,
+**Y up**, metres.  OWMDL vertex data is Z-up (DataTool writes (X, -Z, Y)); it is converted
+back to the game frame (x, z, -y) before the record transform is applied.
 """
 import argparse
 import json
@@ -169,8 +170,15 @@ class Builder:
             if mesh["vertex_count"] == 0 or mesh["index_count"] == 0:
                 continue
             mid = self.material_id(mat, mesh["material_key"])
-            v = mesh["vertices"].astype(np.float64) @ R.T + M[:3, 3]
-            n = mesh["normals"].astype(np.float64) @ NM.T
+            # OWMDL vertices are written by DataTool as (X, -Z, Y) of the game frame, i.e. the
+            # files are Z-up (Blender's frame); the OWMAP records are raw game-frame (Y-up)
+            # transforms.  Undo the file relabel first: game = (x_f, z_f, -y_f).
+            vf = mesh["vertices"].astype(np.float64)
+            nf = mesh["normals"].astype(np.float64)
+            vg = np.column_stack([vf[:, 0], vf[:, 2], -vf[:, 1]])
+            ng = np.column_stack([nf[:, 0], nf[:, 2], -nf[:, 1]])
+            v = vg @ R.T + M[:3, 3]
+            n = ng @ NM.T
             ln = np.linalg.norm(n, axis=1)
             ln[ln == 0] = 1
             n /= ln[:, None]

@@ -11,6 +11,10 @@ Two ways to give the path
   --poses poses.json   explicit camera poses [{"t": s, "x":, "y":, "z":, "yaw":, "pitch":}, ...]
                        (metres / radians, pose frame below); frames + poses.json only.
 
+Floor following (--floor-mode): "controller" (default) samples a 0.3 m disk, takes the
+median surface height and only accepts a new level once it has persisted for 0.4 m of
+travel (stairs register, 25 cm detail does not); "simple" is the old centre sample.
+
 Pose frame (poses.json and scripts): x east, y up, z north; yaw = right turn, positive,
 measured from north (+z); pitch up positive.  Heading at yaw psi is (sin psi, 0, cos psi).
 Relation to the map export's frame (right-handed, Y up): x_pose = x_map, y_pose = y_map,
@@ -147,8 +151,85 @@ class FloorQuery:
         return None
 
 
+class FloorController:
+    """Character-controller style floor following.
+
+    Each tick the floor is sampled on a disk (radius `radius`, `n_samples` points plus the
+    centre); for every sample the highest surface within [level - drop, level + step_up] is
+    taken and the per-tick candidate is the median of the samples.  The level only changes
+    when the candidate has been on the same side of the current level, by more than
+    `deadband`, for `persist` metres of travel - and then the level jumps to the latest
+    candidate.  A flight of 0.17 m steps every 0.28 m therefore registers as a climb (the
+    median rises steadily and is accepted every `persist_small` metres, then the level glides
+    to it at `glide` m per m), while periodic 25 cm detail (ribs, cobbles, a 0.6 m hole)
+    changes side before `persist_small` metres and is ignored.  Changes >= `small` metres
+    (a landing, a platform edge) are accepted after `persist` metres.  mode="simple" reproduces the
+    old behaviour (centre sample, +-step per tick, no persistence).
+    """
+
+    def __init__(self, floor, level, mode="controller", radius=0.3, n_samples=8, step_up=0.6, drop=1.0,
+                 deadband=0.08, persist=0.4, persist_small=1.0, small=0.3, glide=1.5):
+        self.floor = floor
+        self.level = float(level)
+        self.target = float(level)
+        self.mode = mode
+        self.radius = radius
+        self.step_up = step_up
+        self.drop = drop
+        self.deadband = deadband
+        self.persist = persist              # metres of travel before a change >= `small` is accepted
+        self.persist_small = persist_small  # ... before a change smaller than `small` is accepted
+        self.small = small
+        self.glide = glide                  # max level change per metre of travel once accepted
+        self.offsets = [(0.0, 0.0)] + [(radius * math.cos(2 * math.pi * k / n_samples), radius * math.sin(2 * math.pi * k / n_samples))
+                                       for k in range(n_samples)]
+        self._pending_sign = 0
+        self._pending_dist = 0.0
+        self._pending_value = None
+
+    def candidate(self, xm, zm):
+        hs = []
+        for dx, dz in self.offsets:
+            h = self.floor.floor_at(xm + dx, zm + dz, self.level, step_up=self.step_up, drop=self.drop, search=0.0)
+            if h is not None:
+                hs.append(h)
+        if len(hs) < max(3, len(self.offsets) // 3):
+            return None
+        return float(np.median(hs))
+
+    def update(self, xm, zm, travelled):
+        """xm, zm: map-frame position; travelled: metres moved since the last call."""
+        if self.mode == "simple":
+            f = self.floor.floor_at(xm, zm, self.level, step_up=0.35, drop=0.35)
+            if f is not None:
+                self.level = f
+            return self.level
+        c = self.candidate(xm, zm)
+        if c is not None:
+            diff = c - self.target
+            if abs(diff) <= self.deadband:
+                self._pending_sign = 0
+                self._pending_dist = 0.0
+            else:
+                sign = 1 if diff > 0 else -1
+                if sign != self._pending_sign:
+                    self._pending_sign = sign
+                    self._pending_dist = 0.0
+                self._pending_dist += travelled
+                need = self.persist if abs(diff) >= self.small else self.persist_small
+                if self._pending_dist >= need:
+                    self.target = c
+                    self._pending_sign = 0
+                    self._pending_dist = 0.0
+        # glide towards the accepted target (a staircase becomes a steady climb)
+        lim = self.glide * travelled
+        d = self.target - self.level
+        self.level += max(-lim, min(lim, d))
+        return self.level
+
+
 # ----------------------------------------------------------------------------- walk simulation
-def simulate_script(script, floor=None, units_per_m=1.0, map_from_pose=None):
+def simulate_script(script, floor=None, units_per_m=1.0, map_from_pose=None, floor_mode="controller"):
     """Return (ticks, events). ticks: list of (t, x, y, z, yaw, pitch) at 125 Hz in the pose frame
     (metres, eye position).  events: input-log events [(t, kind, payload)]."""
     k = MOUSE_RAD_PER_PX
@@ -173,6 +254,7 @@ def simulate_script(script, floor=None, units_per_m=1.0, map_from_pose=None):
             log("WARNING: no floor within 2.5 m of start_y=%.2f at the start; using start_y" % y_floor)
         else:
             y_floor = found
+    ctrl = FloorController(floor, y_floor, mode=floor_mode) if floor is not None else None
     ticks = []
     events = []
     t = 0.0
@@ -215,13 +297,8 @@ def simulate_script(script, floor=None, units_per_m=1.0, map_from_pose=None):
                 vz = (fwd * math.cos(yaw) - side * math.sin(yaw)) / L * WALK_SPEED
                 x += vx * dt
                 z += vz * dt
-                if floor is not None:
-                    # per 8 ms tick (4.4 cm of travel): step up/down at most 0.35 m, i.e. stairs
-                    # and curbs are followed, holes / basements seen through gaps / nothing at
-                    # all keep the last height
-                    f = floor.floor_at(*map_from_pose(x, z), y_ref=y_floor, step_up=0.35, drop=0.35)
-                    if f is not None:
-                        y_floor = f
+                if ctrl is not None:
+                    y_floor = ctrl.update(*map_from_pose(x, z), travelled=math.hypot(vx, vz) * dt)
             t += dt
             ticks.append((t, x, y_floor + eye, z, yaw, pitch))
     for kname in sorted(held):
@@ -504,6 +581,8 @@ def main():
     ap.add_argument("--msaa", type=int, default=4)
     ap.add_argument("--t0-ns", type=int, default=None, help="wall-clock origin (ns) of the synthetic capture")
     ap.add_argument("--no-floor", action="store_true", help="do not follow the floor height (use start_y)")
+    ap.add_argument("--floor-mode", default="controller", choices=["controller", "simple"],
+                    help="controller: disk-sampled median with persistence (default); simple: old centre-sample +-0.35 m per tick")
     ap.add_argument("--floor-npz", default=None, help="follow the floor of this mesh (e.g. the collision geometry) instead of the rendered one")
     ap.add_argument("--max-frames", type=int, default=None)
     args = ap.parse_args()
@@ -530,7 +609,7 @@ def main():
                 log(f"floor from {args.floor_npz}: {len(fz['faces'])} triangles")
             else:
                 floor = FloorQuery(R.V, R.F)
-        ticks, events = simulate_script(script, floor=floor, map_from_pose=map_from_pose)
+        ticks, events = simulate_script(script, floor=floor, map_from_pose=map_from_pose, floor_mode=args.floor_mode)
         poses = sample_poses(ticks, args.fps)
         log("script: %d ticks, %.1f s, %d input events, %d frames" % (len(ticks), ticks[-1][0], len(events), len(poses)))
     else:

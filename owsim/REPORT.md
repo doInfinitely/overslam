@@ -144,38 +144,53 @@ Outputs in `D:\ow_assets\kingsrow\`:
   group per material; V flipped for glTF/OBJ).
 - `kingsrow_tex512.npy` — the renderer's cached 512² RGBA texture array (890 layers).
 - floor plans / aerials: `floorplan_ground.png` (city, 0.1 m/px, 1 m grid),
-  `floorplan_street.png` (main street, 0.05 m/px), `top_city_aerial.png` / `top_ground_aerial.png`
-  (GPU orthographic textured aerials with grid), `top_pointA_aerial.png` (point A at 0.05 m/px).
+  `floorplan_street.png` (main street by the bus, 0.05 m/px), `top_city_aerial.png` (GPU
+  orthographic textured aerial, 0.1 m/px), `top_mainstreet_aerial.png` (0.05 m/px),
+  `heightmap_ground.npy` (0.25 m ground-level height map used by `stairs_find.py`).
 
-### Coordinate convention and scale
+### Coordinate convention and scale (corrected 2026-12-20, follow-up 1)
 
-- **Export frame (OWMAP/OWMDL, and the npz/GLB/OBJ as written): right-handed, Y up, metres.**
-  The Blender add-on maps it to Blender with `axis_conversion(from_forward='-Z', from_up='Y')`
-  (a pure +90° rotation about X), so Blender (x, y, z) = (x, -z, y)_export.
+- **Model files (OWMDL) are Z-up.**  OWLib's `TankLib/ExportFormats/OverwatchModel.cs` writes
+  every vertex/normal/tangent as `(X, -Z, Y)` of the game frame, i.e. Blender's frame (the
+  add-on uses the raw vertices as Blender coordinates).  Mei's body is 1.69 tall along file-z,
+  the clock tower 76 m along file-z.
+- **OWMAP records are raw game-frame transforms** (`DataTool/SaveLogic/Map.cs` writes
+  Translation, Scale, Rotation unchanged; `owm-formats/owmap.txt`): position (x, y, z), scale,
+  quaternion **xyzw, active rotation** (the Blender add-on relabels it with the same (x, -z, y)
+  map as positions; no conjugate).  The game frame is right-handed, **Y up**, metres.
+- Correct placement: `v_game = (x_f, z_f, -y_f)`, then `world = T(pos) · R(q) · S(scale) · v_game`.
+  The first build of `scene.py` skipped the file→game conversion, which rotated every object
+  90° about its own X axis: facades became slabs, floors became walls, the 76 m clock tower
+  (model 000000000B8C, object 4268, record pos (-17.7, 6.0, -45.5), scale 1, q = (0, 0.087, 0,
+  -0.996) = -10° about Y) lay along the street with its hollow shaft (the "seven 0.8 m strips at
+  y 1.47/1.72" = the tower's inner cornices) where the main street should be.  Fixed in
+  `scene.py`; `kingsrow.npz/.glb/.obj` rebuilt.  Evidence: `D:\ow_assets\renders\evidence\`
+  (`obj4268_alone.png` the tower rendered alone, `section_z20.png` before / `section_z20_fixed.png`
+  after, `B8C_albedos.png` its stone/clock/slate textures).
 - **Pose frame used by the simulator (the SLAM's convention): x east, y up, z north; yaw =
-  right turn, positive, from north; pitch up positive.**  Relation: x_pose = x_map, y_pose =
-  y_map, **z_pose = -z_map** (north = the export's "forward" -Z).  Heading at yaw ψ is
-  (sin ψ, 0, cos ψ) in the pose frame.  All plan/aerial images are drawn in the pose frame
-  (x to the right, z up the image).
-- **Scale: 1 export unit = 1 metre (factor 1.000).**  Verified three ways:
-  1. Mei's body model (`Heroes/Mei/.../Models/00000000DA8D.00C`, 355 bones) is 1.69 units tall
-     (feet at 0, Z-up rest pose) — Mei's canonical height is 1.68 m.
-  2. The capture-point box in `Areas.json` is 6.1 × 5.8 units in plan, 5.5 tall — the size of a
-     control point; a street width of ~10–12 units for the main street; floor-to-ceiling of the
-     payload arcade ≈ 8 units; curbs 0.15–0.3 units; the biggest facades 40–50 units tall.
-  3. Remy's own odometry (`D:\maps\kr4`, 341 m walked at the game's 5.5 m/s) spans 85 m along the
-     main street, the same length as the street in the mesh (z from −8 to +44 plus the square).
-  I could not identify the red double-decker bus by name (models are GUIDs only; no 11 m red
-  vehicle among the 7–15 m models in the Night-Hybrid layout), so the bus check is not done.
-- Ground level: the main street floor is at y ≈ 0 … 1.8 (slopes up towards point A at y ≈ 1.7);
-  the statue square ≈ 2.7; the station end ≈ 2.2.  Several roofs/canopies sit at 10–12 and 56.
-- Winding: some floor meshes are wound clockwise / have downward normals in the export (e.g.
-  the main road surface has vertex normals (0,-1,0)), so **render without back-face culling** and
-  treat floors as |n_y| > 0.6 (the floor query does).  Mirrored instances (negative determinant)
-  have their triangle order flipped in `scene.py`.
-- Landmarks in the pose frame: point A (-19, 34); the Mondatta statue (-5, 20); the payload start
-  just north of A in the arcade (-19, 40…60); the main street runs from about (-23, -10) north to
-  (-21, 44), 10–12 m wide, with a colonnade along its east side (x ≈ -18…-15).
+  right turn, positive, from north; pitch up positive.**  x_pose = x_map, y_pose = y_map,
+  **z_pose = -z_map**.  Heading at yaw ψ is (sin ψ, 0, cos ψ).  All plan/aerial images are
+  drawn in the pose frame (x to the right, z up the image).
+- **Scale: 1 unit = 1 metre (factor 1.000).**  Mei's body is 1.69 m tall (canonical 1.68);
+  the red double-decker bus is a 1.0-scale prop ~10.5 m long and ~4.5 m tall; the capture-point
+  box is 6.1 × 5.8 m; the clock tower is 76 m; the theatre lobby risers are 0.25 m on 0.50 m
+  treads; Remy's 341 m odometry fits the street.
+- Ground level: the main street road surface is at y = -0.10 ± 0.03 (flat over 30 m), the
+  pavements at +0.07 (a 0.17 m kerb), the theatre lobby at 1.00, the statue roundabout ring
+  at 0.0…0.1.
+- Winding: several meshes are wound clockwise or have inverted normals in the export, so
+  **render double-sided** and treat floors as |n_y| > 0.6 (the floor query does).
+- Landmarks (pose frame): the red bus parked at x -4…-1, z 0…7 (long axis N-S) on the west
+  side of the main street; the theatre/hotel with the curved steps and the red-carpet lobby
+  east of it (entrance x 4…8, z -2…6; lobby floor y 1.0; desk at x≈16, z≈2); the Mondatta
+  statue roundabout centred at (0, 22) (ring road y≈0); point A (-19, 34); the clock tower
+  footprint x -26…-9, z 37…53 (base y 0, top 76); the payload arcade north of A.
+- **Flat cobbled stretch for the SLAM:** the main street from **(0, -9) to (0, 21), heading
+  0° (north)**, road surface y = -0.10 ± 0.03 for the whole 30 m, the bus on the left
+  (x≈-2.5) between z 0 and 7 and the theatre steps on the right at z -2…2 — the view of
+  `D:\maps\kr5\stream\s002560.jpg`.  Parallel lines: x = 1.5 (pavement, y 0.05…0.09,
+  z -8…15) and x = 3 (y 0.04…0.11, z -8…17).  Beyond z 21 the ring road around the statue
+  continues at y ≈ 0 with 0.2 m kerbs.
 
 ## Stage D — hero models
 
@@ -249,16 +264,44 @@ Outputs of `--out <dir>`:
   yaw unwrapped, position = eye) plus the camera/frame conventions;
 - `contact_sheet.png` (every 20th frame).
 
-### Demo
+### Demo (re-made on the corrected scene)
 
-`D:\ow_assets\renders\demo_walk\` — 360 frames, 60 s at 6 fps, 93 MB.  Path (pose frame): start
-in the middle of the main street at its south end (-25.5, -8), face north, walk 44 m to point A,
-look down 12° and back, sidestep right 2 m, turn 180°, walk back south 41 m, jog 2 m west, turn
-north, walk 25 m, a full 360° look-around, look up 10° and back, walk on to point A, a diagonal
-step, about-turn, 16 m back, about-turn again, 19 m north, look left/right, stand.  The eye stays
-at street level (floor −0.3 … +1.6 m).  Where it is: the main street between the Underground
-entrance (south) and point A / the payload arcade (north); the attacker spawn itself is not
-pinned down (no spawn markers in the export) — the street is the one Remy's own capture walks.
+`D:\ow_assets\renders\demo_walk\` — 361 frames, 60 s at 6 fps.  Path (pose frame): start
+on the road at (0, -8) facing north with the bus on the left and the theatre steps on the right,
+walk 27 m north to the statue roundabout, look down 12°/up, sidestep right onto the pavement
+(+0.17 m kerb), about-turn and walk back, jog east, north again with a 360° look-around, look
+up 10°, two more legs, look left/right, stand.  Eye height 1.19…1.44 (road -0.10 / pavement
++0.07 plus 1.32).  The contact sheet shows the bus, the theatre steps and posters, the statue,
+the telephone box and the roundabout — the street of Remy's kr5 frames.
+
+### Floor following (follow-up 2)
+
+`--floor-mode controller` (default) is a character-controller style follower
+(`FloorController` in walk_render.py): 9 samples on a 0.3 m disk, per sample the highest
+surface within [level-1.0, level+0.6], candidate = median; a candidate more than 0.08 m from
+the current level must persist (same side) for 0.4 m of travel if the change is ≥ 0.3 m, or
+1.0 m if smaller, before it is accepted; the level then glides to it at ≤ 1.5 m per metre of
+travel.  Synthetic tests: a flight of 0.17 m steps every 0.28 m registers fully (2.04 m), a
+0.15 m kerb registers after 1 m, 0.25 m ribs every 0.8 m and a 0.6 m-wide hole are ignored, a
+0.9 m ledge is not climbed.  `--floor-mode simple` keeps the old centre-sample ±0.35 m/tick rule.
+
+### Staircases (follow-up 3)
+
+Found with `stairs_find.py` (stair-like slopes on a ground-level height map, rise ≥ 2 m) and
+checked with `peek.py`; all pose frame, metres:
+
+| flight | bottom (x, z, y) | top (x, z, y) | rise | risers | heading |
+|---|---|---|---|---|---|
+| **theatre/hotel lobby grand staircase** (red carpet, bannisters, desk; Remy's kr5 2600-2630) | (16.0, 6.75, 1.00) | (22.0, 6.75, 4.00); landing y 4.0 to x 25.5 | 3.0 m | 12 × 0.25 m on 0.50 m | 90° (east) |
+| straight stone flight in the big hall south of the street | (12.2, -33.5, 1.00) | landing (12.2, -25.0, 5.00), top (12.2, -21.0, 6.00) | 5.0 m | 16 + 4 × 0.25 m | 0° (north) |
+| wooden interior flight north of point A | (-6.2, 55.5, 1.00) | (-6.2, 45.5, 6.00) | 5.0 m | 20 × 0.25 m | 180° (south) |
+
+Walks: `stairs_walk.json` → `D:\ow_assets\renders\stairs_walk\` (lobby: start 6 m before
+the bottom at (10, 6.75) facing east, up the flight, 3 m onto the landing — it is only 3.5 m
+deep, so "6 m past the top" is not possible there — 180° turn, back down; 63 frames, eye
+2.32 → 5.32 → 2.32).  `stairs_walk_hallA.json` → `D:\ow_assets\renders\stairs_walk_hallA\`
+(the hall flight: 6 m before the bottom, 5.5 m past the top, back; 83 frames, eye 2.32 → 7.32).
+Both have `poses.json`, `input.jsonl`, `contact_sheet.png`.
 
 ### How to run
 ```
@@ -282,9 +325,9 @@ Script format: top level `start [x, z]`, `start_y` (expected floor height), `yaw
 - Replaying `input.jsonl` with the SLAM's own model (regex parse, 5.5 m/s while keys held,
   yaw = k·Σdx) reproduces `poses.json` to ≤ 0.02 rad in yaw, ≤ 0.003 rad in pitch and ≤ 4.4 cm in
   position (the residual is the 125 Hz tick vs. event-time integration).
-- The contact sheet (`contact_sheet.png`) shows the colonnade on the right, the shop fronts, the
-  payload cart at the arcade mouth growing as the walker approaches, the about-turns, the
-  look-around.  Lighting is flat/daylight, no night lamps, no characters, no HUD.
+- The contact sheet (`contact_sheet.png`) shows the bus, the theatre steps, the statue
+  roundabout and the shop fronts as in Remy's frames.  Lighting is flat/daylight, no night
+  lamps, no characters, no HUD.
 
 ## What is missing / known limits
 
@@ -300,8 +343,7 @@ Script format: top level `start [x, z]`, `start_y` (expected floor height), `yaw
 4. **No collision**: the walker goes through walls/props if the script sends it there; the floor
    follower only handles height.  Use `peek.py` / `floorplan_street.png` when scripting.
 5. **Spawn room not identified** (models are GUIDs; `Areas.json` only has the capture point); the
-   demo covers the main street from ~25 m south of point A to point A.  The red bus was not
-   identified either, so the 11 m bus check is replaced by Mei's 1.69 m and the objective box.
+   demo covers the main street by the bus (the street Remy's captures walk), not the spawn exit.
 6. Some floor meshes are wound/normal-flipped in the export; renderers that cull back faces will
    lose them (the GLB/OBJ are written as-is; disable culling or set double-sided).
 7. Only 7 heroes' default "Overwatch" skins were extracted (9.1 GB); all heroes would need

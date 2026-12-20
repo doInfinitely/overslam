@@ -5,9 +5,12 @@ The layouts follow the overtools formats (io_scene_owm is the reference
 reader).  All numbers are little-endian.  Strings are length-prefixed: one
 byte, or two if the first is > 128, length = (b1 % 128) + b2 * 128.
 
-Coordinate convention of the data (as exported): right-handed, Y up, -Z is
-the "forward" the Blender add-on maps to its own +Y.  Nothing here converts
-axes; see scene.py for the world frame used by the simulator.
+Coordinate conventions (from OWLib's OverwatchModel.cs and the Blender add-on):
+OWMDL vertices/normals are written as (X, -Z, Y) of the game frame, so the model
+files are Z-UP (Blender's frame).  OWMAP records (position, scale, quaternion
+xyzw) are the raw game-frame transforms, game frame = right-handed Y-up.  To
+place a model: v_game = (x_f, z_f, -y_f), then world = T(pos) R(q) S(scale) v_game.
+Nothing here converts axes; see scene.py.
 """
 import os
 import struct

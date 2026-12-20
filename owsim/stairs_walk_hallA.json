@@ -1,0 +1,16 @@
+{
+ "_comment": "Straight stone staircase in the big hall south of the main street: bottom (12.2, -33.5) y=1.00 -> landing (12.2, -25.0) y=5.00 (16 risers of 0.25 m on 0.5 m treads) -> top (12.2, -21.0) y=6.00 (4 more risers); total rise 5.0 m over 12.5 m, heading 0 deg (north). Walk: start 6 m before the bottom at (12.2, -39.5), straight up, 5.5 m past the top to (12.2, -15.5), turn 180 deg, back down.",
+ "start": [12.2, -39.5],
+ "start_y": 1.0,
+ "yaw_deg": 0.0,
+ "pitch_deg": 0.0,
+ "eye": 1.32,
+ "segments": [
+  {"t": 1.0, "keys": ""},
+  {"t": 4.36, "keys": "W"},
+  {"t": 1.0, "keys": ""},
+  {"t": 2.0, "keys": "", "turn_deg": 180},
+  {"t": 4.36, "keys": "W"},
+  {"t": 1.0, "keys": ""}
+ ]
+}
