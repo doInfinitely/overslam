@@ -72,6 +72,7 @@ if hasattr(sys.stdout, "reconfigure"):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import carto_geom as G
 from floor_odometry import Odometer, integrate_keys
+from flow_direction import FlowDirection
 from floor_speed import pitch_from_verticals
 
 RE_MOUSE = re.compile(r'"t_wall_ns":(\d+),"type":"mouse_move","dx":(-?\d+),"dy":(-?\d+)')
@@ -432,42 +433,6 @@ def keyframe_worker(md, use_da, in_q, out_q, small_w=480):
     out_q.put(("bye",))
 
 
-# ----------------------------------------------------------------------------- the depth service (own process)
-def depth_worker(in_q, out_q, small_w=480):
-    """DepthAnything for the odometry's dense vertical search: ("depth_req", i, jpeg) in, ("fdepth", i, small) out.
-    Only the newest pending request is served; the rest are stale by the time they would run."""
-    da = None
-    try:
-        import stream_map as SM
-        da = SM.DA()
-    except Exception as e:
-        out_q.put(("error", -1, f"depth service without DepthAnything: {e!r}"))
-    out_q.put(("hello", os.getpid(), da is not None))
-    while True:
-        item = in_q.get()
-        if item is None:
-            break
-        while True:
-            try:
-                nxt = in_q.get_nowait()
-            except queue.Empty:
-                break
-            if nxt is None:
-                item = None; break
-            item = nxt
-        if item is None:
-            break
-        if da is None:
-            continue
-        try:
-            bgr = cv2.imdecode(np.frombuffer(item[2], np.uint8), cv2.IMREAD_COLOR)
-            raw = da.raw(bgr); H0, W0 = raw.shape
-            small = cv2.resize(raw.astype(np.float32), (small_w, int(round(H0 * small_w / W0))), interpolation=cv2.INTER_AREA).astype(np.float16)
-            out_q.put(("fdepth", int(item[1]), small))
-        except Exception as e:
-            out_q.put(("error", -1, f"depth for frame {item[1]}: {e!r}"))
-
-
 # ----------------------------------------------------------------------------- the relocalizer (own process)
 def reloc_worker(md, cam_h, fov, in_q, out_q):
     """Own process around relocalize.LandmarkBank.
@@ -543,10 +508,8 @@ class OdoCore:
         self.odo_times = []; self.timing = []; self.t_stall_said = 0.0; self.last_dt = 0.0; self.errors = 0
         self.frame_every = 1.0; self.t_frame_sent = 0.0; self.t_stat = 0.0; self.hot_seen = dict(self.inp.hot)
         self.resumed = False; self.last_proc = 0.0
-        self.trk = None; self.vo_n = 0                   # tracked corners for the direction of motion (motion_direction)
-        self.stairs_t = None; self.stairs_t_time = 0.0; self.last_slope = None; self.last_key_len = 0.0; self.recent_steps = []   # stairs mode state
-        self.ring = []; self.fdepth_pending = []; self.fdepth_lock = threading.Lock(); self.dense_ab = None; self.dense_ab_t = 0.0   # dense vertical search
-        self.dense_last = None; self.dense_n = 0; self.depth_ready = False
+        self.flow = None; self.vo_n = 0; self.g_prev = None; self.R_prev = None     # the direction of motion from dense flow (flow_direction.py)
+        self.stairs_t = None; self.stairs_t_time = 0.0; self.stairs_run = 0; self.last_slope = None; self.last_key_len = 0.0; self.recent_steps = []   # stairs mode state
         a = args
         if self.replay:
             self.source = StreamSource(Path(a.source), self.frames_q, speed=(1.0 if a.realtime else a.replay_speed), tail=a.tail, max_frames=a.max_frames, skip=a.replay_skip, start=a.start_frame)
@@ -571,132 +534,7 @@ class OdoCore:
 
     def stat(self):
         return dict(counts=dict(self.counts), odometer=self.odometer_text(), last_dt=round(self.last_dt, 2), n_received=self.n_received,
-                    n_processed=self.n_processed, tilt_deg=math.degrees(self.tilt_now), errors=self.errors, n_kf=self.n_kf, started=self.started, vo_n=self.vo_n, dense_n=self.dense_n)
-
-    # ---- the dense vertical search: the whole frame says how far the camera rose
-    def dense_vertical(self, i, da):
-        """Depth for frame i arrived (DepthAnything, scaled by the floor): warp frame i-1 into frame i
-        through that depth for a range of vertical steps, with the horizontal step as measured, and
-        take the vertical step whose warp agrees best over the whole textured frame (tile NCC
-        consensus, as the floor odometer scores its band).  Walls, bannisters and the far room all
-        shift together when the camera rises, so this does not need any corner to survive.
-        Returns (dy, margin over dy = 0, tiles) or None."""
-        fr = {f["i"]: f for f in self.ring}
-        T = fr.get(i); S = fr.get(i - 1) if T is not None else None
-        self.dense_why = getattr(self, "dense_why", {})
-        def why(w):
-            self.dense_why[w] = self.dense_why.get(w, 0) + 1
-        if T is None or S is None or not T["moving"] or self.odo is None:
-            why("frame pair gone" if T is None or S is None else "not moving"); return None
-        if abs(math.degrees(wrap(T["yaw"] - S["yaw"]))) > 8.0:
-            why("turning"); return None
-        K = self.odo.K; Ki = np.linalg.inv(K); Ho, Wo = T["g"].shape
-        if da.shape != (Ho, Wo):
-            da = cv2.resize(da, (Wo, Ho), interpolation=cv2.INTER_AREA)
-        fit = G.fit_floor_disparity(da, K, cam_h=self.cam_h, step=4, pitch=float(T["pitch"]), min_pts=150)
-        if fit is not None and fit["frac"] >= 0.4 and fit["n"] >= 300:
-            self.dense_ab = (fit["a"], fit["b"]); self.dense_ab_t = T["t"]
-        if self.dense_ab is None or T["t"] - self.dense_ab_t > 8.0:
-            why("no floor scale"); return None                       # no trustworthy scale within the last 8 s
-        z = G.da_to_metric(da, self.dense_ab[0], self.dense_ab[1], d_min=0.5, d_max=40.0)
-        vv, uu = np.mgrid[0:Ho, 0:Wo]
-        rays = np.stack([uu, vv, np.ones_like(uu)], -1).reshape(-1, 3).astype(np.float64) @ Ki.T          # pixel rays of the target
-        zf = z.reshape(-1); okz = np.isfinite(zf)
-        xc = rays * np.where(okz, zf, 1.0)[:, None]                  # target-camera points
-        # world points for dy = 0: X = C_T0 + xc @ R_T ; in the source camera: x_s = R_S (X - C_S)
-        C_S = S["C"]; C_T0 = np.array([T["C"][0], S["C"][1], T["C"][2]])     # the target with the source's height: dy is what we search
-        Xw = C_T0 + xc @ T["R"]
-        xs0 = (Xw - C_S) @ S["R"].T
-        ey = S["R"][:, 1]                                              # a world rise of dy moves every point by dy * ey in the source camera
-        hp_T = T["hp"]; hp_S = S["hp"]
-        frows = np.asarray(self.odo.floor_rows(float(T["pitch"]))).reshape(-1)
-        walls = self.odo.valid & ~np.broadcast_to(frows[:, None], (Ho, Wo))
-        valid = walls.astype(np.float32)                              # the walls carry the vertical cue; the floor's depth errors would fake one
-        def score(dy):
-            xs = xs0 + dy * ey
-            zs = xs[:, 2]; good = okz & (zs > 0.3)
-            u = np.where(good, xs[:, 0] / np.where(good, zs, 1.0) * K[0, 0] + K[0, 2], -1.0); v = np.where(good, xs[:, 1] / np.where(good, zs, 1.0) * K[1, 1] + K[1, 2], -1.0)
-            mx = u.reshape(Ho, Wo).astype(np.float32); my = v.reshape(Ho, Wo).astype(np.float32)
-            warped = cv2.remap(hp_S, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=np.nan)
-            w = valid * np.isfinite(warped) * good.reshape(Ho, Wo)
-            ncc, ok = self.odo._tiles(hp_T, np.nan_to_num(warped), w)
-            return self.odo._consensus(ncc, ok), int(ok.sum())
-        coarse = np.arange(-0.9, 0.91, 0.1); sc = [score(d) for d in coarse]
-        vals = np.array([v for v, _ in sc]); n_tiles = max(n for _, n in sc)
-        if not np.isfinite(vals).any() or n_tiles < 20:
-            why("too few wall tiles"); return None
-        why("answer")
-        j = int(np.nanargmax(vals)); s0 = vals[len(coarse) // 2]
-        fine = np.arange(coarse[j] - 0.1, coarse[j] + 0.101, 0.02); sf = [score(d)[0] for d in fine]
-        jf = int(np.nanargmax(sf)); best = float(fine[jf]); sb = float(sf[jf])
-        side = [vals[k] for k in (j - 3, j + 3) if 0 <= k < len(vals) and np.isfinite(vals[k])]       # the consensus 0.3 m either side of the peak
-        sharp = float(sb - max(side)) if side else 0.0
-        return best, float(sb - s0) if np.isfinite(s0) else 0.0, n_tiles, sharp
-
-    # ---- the direction of motion from the view (the floor odometry cannot see stairs)
-    def motion_direction(self, g, R, step_h, kdir, hgt, reset=False):
-        """Corners tracked since a reference frame give the direction Mei moved from it.  With
-        the rotation of both frames known from the mouse, every tracked point says the
-        translation is perpendicular to d_ref x d_now (the plane of its two rays, weighted by
-        its parallax); the direction is the common perpendicular (RANSAC over pairs, then the
-        least-squares refine) and its sign follows the key log (kdir, seconds walked along
-        forward/right since the reference) or, failing that, the accumulated step.  The
-        reference moves on after 1.5 m, when the tracks thin out, or when the chain breaks.
-        Returns None or dict(n agreeing points, out outlier share, t unit direction (x, y, z),
-        slope = t_y / |t_h|, hgt = height at the reference + distance walked x slope)."""
-        Ho, Wo = g.shape; K = self.odo.K; Ki = self.odo.Ki if hasattr(self.odo, "Ki") else np.linalg.inv(K)
-        out = None; trk = self.trk
-        if trk is not None and not reset:
-            Hrot = K @ (R @ trk["R"].T) @ Ki                 # where the turn alone puts each point
-            guess = cv2.perspectiveTransform(trk["pts"].astype(np.float64), Hrot).astype(np.float32)
-            p1, st, err = cv2.calcOpticalFlowPyrLK(trk["g"], g, trk["pts"], guess, winSize=(25, 25), maxLevel=4, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
-                                                   criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
-            keep = np.zeros(len(trk["pts"]), bool)
-            if p1 is not None:
-                u1 = p1.reshape(-1, 2)
-                keep = (st.ravel() == 1) & (err.ravel() < 30) & (u1[:, 0] > 2) & (u1[:, 0] < Wo - 3) & (u1[:, 1] > 2) & (u1[:, 1] < Ho - 3)
-            if keep.sum() < 20:
-                trk = None
-            else:
-                trk["pts"] = p1[keep]; trk["ref"] = trk["ref"][keep]; trk["g"] = g; trk["R"] = R
-                trk["k"] = trk["k"] + np.asarray(kdir, np.float64)
-                trk["b"] = trk["k"] * self.speed                      # the key log's own path since the reference: reliable where the floor is not (stairs)
-                base = float(np.hypot(*trk["b"]))
-                if base >= (0.3 if self.stairs_t is not None else 0.5):   # enough baseline for the parallax to mean something
-                    u0 = trk["ref"].reshape(-1, 2).astype(np.float64); u1 = trk["pts"].reshape(-1, 2).astype(np.float64)
-                    d0 = (np.c_[u0, np.ones(len(u0))] @ Ki.T); d0 /= np.linalg.norm(d0, axis=1, keepdims=True); d0 = d0 @ trk["R_ref"]
-                    d1 = (np.c_[u1, np.ones(len(u1))] @ Ki.T); d1 /= np.linalg.norm(d1, axis=1, keepdims=True); d1 = d1 @ R
-                    n = np.cross(d0, d1)                              # |n| = sin(parallax): far points weigh little by themselves
-                    nn = np.linalg.norm(n, axis=1); ok = nn > math.sin(math.radians(0.5))
-                    if ok.sum() >= 10:
-                        n = n[ok]; thr = math.sin(math.radians(0.25))  # an angular error of a quarter degree in the rays
-                        rng = np.random.default_rng(len(n)); best_t = None; best_n = 0
-                        for _ in range(80):
-                            i, j = rng.choice(len(n), 2, replace=False)
-                            t = np.cross(n[i], n[j]); tn = np.linalg.norm(t)
-                            if tn < 1e-9:
-                                continue
-                            t /= tn; cnt = int((np.abs(n @ t) < thr).sum())
-                            if cnt > best_n:
-                                best_n, best_t = cnt, t
-                        if best_t is not None and best_n >= 12:
-                            inl = np.abs(n @ best_t) < thr
-                            w, v = np.linalg.eigh(n[inl].T @ n[inl]); t = v[:, 0]
-                            if t[0] * trk["k"][0] + t[2] * trk["k"][1] < 0:                     # the keys say which way is forward
-                                t = -t
-                            th = math.hypot(t[0], t[2])
-                            if th > 0.77:                              # a climb under 40 degrees: steeper is a drop, a lift or a wrong answer
-                                slope = float(t[1] / th)
-                                out = dict(n=int(inl.sum()), out=float(1.0 - inl.sum() / len(n)), t=t.copy(), slope=slope, hgt=float(trk["hgt_ref"] + base * slope))
-                if base > 1.5:
-                    trk = None                                         # long enough: start a new reference here
-        if trk is None:                                                # a new reference frame: fresh corners
-            mask = self.odo.valid.astype(np.uint8) * 255
-            pts = cv2.goodFeaturesToTrack(g, maxCorners=300, qualityLevel=0.01, minDistance=9, mask=mask)
-            if pts is not None and len(pts) >= 30:
-                trk = dict(pts=pts.astype(np.float32), ref=pts.astype(np.float32).copy(), g=g, R=R, R_ref=R, b=np.zeros(2), k=np.zeros(2), hgt_ref=float(out["hgt"] if out else hgt))
-        self.trk = trk
-        return out
+                    n_processed=self.n_processed, tilt_deg=math.degrees(self.tilt_now), errors=self.errors, n_kf=self.n_kf, started=self.started, vo_n=self.vo_n)
 
     def command_thread(self):
         while True:
@@ -720,11 +558,6 @@ class OdoCore:
                     self.source.pause_evt.clear()
             elif m[0] == "pitch0":
                 self.pitch0 = float(m[1]); self.pitch_locked = bool(m[2]); self.pitch_busy = False
-            elif m[0] == "fdepth":
-                with self.fdepth_lock:
-                    self.fdepth_pending.append((int(m[1]), np.asarray(m[2], np.float32)))
-            elif m[0] == "depth_ready":
-                self.depth_ready = True
 
     def pump_thread(self):
         """Tails the input log between frames too (hotkeys while paused, the heading between frames)."""
@@ -753,10 +586,6 @@ class OdoCore:
             print(f"  input log read: {self.inp.mn:,} mouse events, {len(self.inp.keys)} move-key events ({time.time() - t_p:.0f}s)", flush=True)
         threading.Thread(target=self.command_thread, daemon=True, name="commands").start()
         threading.Thread(target=self.pump_thread, daemon=True, name="input").start()
-        if self.replay and self.args.motion_height and not self.args.no_da:
-            t_w = time.time()                                        # the depth service loads its model in a few seconds: do not let the walk run ahead of it
-            while not self.depth_ready and time.time() - t_w < 90:
-                time.sleep(0.1)
         if self.replay or self.args.no_wait:
             self.source.start(); self.started = True
         try:
@@ -765,8 +594,6 @@ class OdoCore:
             self.errors += 1
             print(f"odometry process failed: {e!r}", flush=True)
             self.out.put(("stat", self.stat())); self.out.put(("finished_odo",))
-        if self.args.motion_height:
-            print(f"  dense vertical: {dict(getattr(self, 'dense_why', {}))}", flush=True)
 
     def orientation(self, t_ns):
         cx, cy = self.inp.mouse_at(t_ns)
@@ -788,6 +615,7 @@ class OdoCore:
         # part depends on the height, and the offline odometry was tuned at 1.6 m
         self.odo_h0 = G.CAMERA_H_DEFAULT
         self.odo = Odometer(K, self.odo_h0, valid, tile=max(16, int(round(24 * Wo / 640))))
+        self.flow = FlowDirection(K, valid)
         self.odo_scale = self.cam_h / self.odo_h0
         self.Ho = Ho
         if masks is None:
@@ -959,86 +787,68 @@ class OdoCore:
             if self.odo is not None and self.args.motion_height:
                 try:
                     R1 = SP_rot_world_to_cam(float(yaw1), float(pitch1))
-                    vo = self.motion_direction(g, R1, pos - pos_prev, kdir, hgt_prev, reset=(src in ("start", "resume") or prev is None))
-                    good = vo is not None and vo["n"] >= 20 and vo["out"] < 0.85       # repetitive texture gives many bad tracks; the agreeing count is what matters
+                    # the direction of this step from the dense flow against the previous frame (rotation from the mouse, no depth)
+                    vo = None
+                    if self.g_prev is not None and self.R_prev is not None and key_len > 0.02 and src not in ("start", "resume"):
+                        r = self.flow.solve(self.g_prev, g, self.R_prev, R1)
+                        if r is not None:
+                            kd = np.array([kdir[0], kdir[1]], np.float64); kn = float(np.hypot(*kd))
+                            # the keys say which way the step went on the ground; a solve pointing elsewhere is the flow's failure
+                            cos_k = float((r["t"][0] * kd[0] + r["t"][2] * kd[1]) / max(kn * math.hypot(r["t"][0], r["t"][2]), 1e-9)) if kn > 1e-6 else 1.0
+                            vo = dict(n=r["n"], out=1.0 - r["inl"], t=r["t"], slope=r["slope"], d_med=r["d_med"], cos_k=cos_k)
+                    # the whole frame agrees on one epipole: strong (a player sliding along a bannister moves well off the key direction,
+                    # so the keys only need to agree within 45 degrees); enough of it does: good (within 30 degrees)
+                    strong = vo is not None and vo["cos_k"] > math.cos(math.radians(45)) and vo["out"] <= 0.25 and vo["d_med"] <= 1.5
+                    good = strong or (vo is not None and vo["cos_k"] > math.cos(math.radians(30)) and vo["out"] <= 0.4 and vo["d_med"] <= 3.0)
+                    if vo is not None:
+                        vo["agree"] = vo["cos_k"] > math.cos(math.radians(45))
                     slope = vo["slope"] if good else None
                     now_s = time.time() if not self.replay else t_ns * 1e-9
-                    # stairs: two consecutive solves steeper than 17 degrees that agree within 0.2 enter the mode (the first
-                    # of them is credited too); a solve flatter than 8 degrees leaves it; between solves (the tracks die in
-                    # a turn) the last direction holds for up to a second
+                    # stairs (or a ramp, a curb): a strong solve steeper than 8.5 degrees enters the mode on its own; a merely good one
+                    # needs the previous solve to agree within 0.2; a good solve flatter than 0.1 leaves it; without a solve
+                    # (a turn, a blank wall) the last direction holds for up to a second
                     entered = False
-                    if good and abs(slope) > 0.2 and self.last_slope is not None and abs(self.last_slope) > 0.2 and abs(self.last_slope - slope) < 0.2:
+                    if good and ((strong and abs(slope) > 0.1) or (abs(slope) > 0.15 and self.last_slope is not None and abs(self.last_slope) > 0.15 and abs(self.last_slope - slope) < 0.2)):
                         entered = self.stairs_t is None
-                        self.stairs_t = vo["t"].copy(); self.stairs_t_time = now_s
+                        self.stairs_t = np.asarray(vo["t"], np.float64).copy(); self.stairs_t_time = now_s
+                        self.stairs_run = 1 if entered else self.stairs_run + 1
                     elif good and abs(slope) < 0.1:
                         self.stairs_t = None
-                    elif self.stairs_t is not None and now_s - self.stairs_t_time > 1.0:
-                        self.stairs_t = None
+                    elif self.stairs_t is not None and (now_s - self.stairs_t_time > 1.0 or (self.stairs_run < 2 and key_len > 0.02)):
+                        self.stairs_t = None                         # a single steep frame was a curb: it does not carry on; a run of them is a flight, held for a second (a still frame changes nothing)
                     if good:
                         self.last_slope = slope
-                    if entered:                                      # the frames just before were on the stairs too: credit the steep ones
-                        for kl, sl_ in self.recent_steps:
-                            if kl > 0.02 and sl_ is not None and abs(sl_) > 0.1:
-                                hgt += kl * float(self.stairs_t[1])
-                    self.recent_steps = (self.recent_steps + [(key_len, slope)])[-2:]
+                    credit = 0.0
+                    if entered:                                      # the frame before leaned the same way: it was on the stairs too
+                        for kl, sl_ in self.recent_steps[-1:]:
+                            if kl > 0.02 and sl_ is not None and abs(sl_) > 0.1 and np.sign(sl_) == np.sign(slope) and abs(sl_ - slope) < 0.3:
+                                credit = kl * float(self.stairs_t[1])
+                    self.recent_steps = (self.recent_steps + [(key_len, vo["slope"] if vo is not None and vo["agree"] and vo["out"] <= 0.6 else None)])[-2:]
                     if self.stairs_t is not None and src in ("floor", "keys", "blocked") and key_len > 0.02:
                         # on stairs the floor model is wrong on the treads (kr5: 48 m across one turn of a spiral staircase):
                         # the step is the view's direction with the key log's length
-                        if entered:
-                            self.recent_steps = []                   # this frame is credited below, the earlier ones were just now
                         t3 = self.stairs_t; new_step = key_len * np.array([t3[0], t3[2]])
-                        if self.trk is not None:
-                            self.trk["b"] = self.trk["b"] + (new_step - (pos - pos_prev))
                         pos = pos_prev + new_step; hgt = hgt_prev + key_len * float(t3[1]); src = "stairs"
+                    hgt += credit                                    # after the step, so the previous frame's share is not overwritten
                     # under 17 degrees the floor's own height stands: the slope is pitch error or a street's grade
                 except Exception as e:
-                    self.errors += 1; self.trk = None
-                # depth answers that came back: the dense vertical search on the frame pairs they belong to
-                with self.fdepth_lock:
-                    pend = self.fdepth_pending; self.fdepth_pending = []
-                dv = None
-                for fi, fda in pend:
-                    try:
-                        r = self.dense_vertical(fi, fda)
-                    except Exception as e:
-                        self.errors += 1; r = None
-                        if getattr(self, "dense_err_said", 0) < 3:
-                            self.dense_err_said = getattr(self, "dense_err_said", 0) + 1
-                            import traceback; print(f"  dense vertical failed on frame {fi}: {e!r}\n" + traceback.format_exc()[-500:], flush=True)
-                    if r is not None:
-                        dv = r; self.dense_n += 1
-                        if abs(r[0]) >= 0.1 and r[1] >= 0.05 and r[3] >= 0.03:   # a clear, peaked preference for a rise or a drop
-                            T = next((f for f in self.ring if f["i"] == fi), None)
-                            already = T["dy_applied"] if T is not None else 0.0
-                            hgt += r[0] - already                    # the frame's vertical is now the dense answer, not the stairs mode's
-                            if T is not None:
-                                T["dy_applied"] = r[0]
-                            src = "stairs" if src in ("floor", "keys", "blocked") else src
-                self.dense_last = dv
+                    self.errors += 1
+                    if getattr(self, "flow_err_said", 0) < 3:
+                        self.flow_err_said = getattr(self, "flow_err_said", 0) + 1; print(f"  flow direction failed: {e!r}", flush=True)
             self.vo_n = vo["n"] if vo else 0
             self.last_key_len = key_len
             if prev is not None:
                 self.counts[src] = self.counts.get(src, 0) + 1
             pose5 = [float(pos[0]), float(hgt), float(pos[1]), float(yaw1), float(pitch1)]
             self.out.put(("rec", int(t_ns), pose5, src, float(score), int(i), float(self.tilt_now), round(time.time() - t_proc, 4),
-                          (vo["n"], round(vo["slope"], 4), round(vo["out"], 3)) if vo else None,
-                          (round(self.dense_last[0], 3), round(self.dense_last[1], 3), self.dense_last[2], round(self.dense_last[3], 3)) if self.dense_last else None))
-            self.dense_last = None
+                          (vo["n"], round(vo["slope"], 4), round(vo["out"], 3), round(vo["d_med"], 2)) if vo else None))
             self.n_processed += 1
             if behind <= 2 and time.time() - self.t_frame_sent >= self.frame_every:        # the newest view, for the viewer and the relocalizer
                 self.t_frame_sent = time.time()
                 ok_, buf_ = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 if ok_:
                     self.out.put(("frame", int(i), int(t_ns), buf_.tobytes(), pose5))
-            if self.args.motion_height and self.odo is not None:
-                moving_now = src in ("floor", "keys", "blocked", "stairs") and key_len > 0.02
-                self.ring.append(dict(i=int(i), t=t_ns * 1e-9, g=g, hp=self.odo.filt(g), R=SP_rot_world_to_cam(float(yaw1), float(pitch1)), pitch=float(pitch1),
-                                      C=np.array([pos[0], self.cam_h + hgt, pos[1]], np.float64), moving=moving_now, dy_applied=float(hgt - hgt_prev), yaw=float(yaw1)))
-                self.ring = self.ring[-40:]
-                if moving_now:
-                    okj, bj = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                    if okj:
-                        self.out.put(("depth_req", int(i), bj.tobytes()))
+            self.g_prev = g; self.R_prev = SP_rot_world_to_cam(float(yaw1), float(pitch1))     # the next step's flow is measured against this frame
             # keyframe?
             take = self.last_kf_pose is None
             if not take:
@@ -1149,7 +959,7 @@ class LiveMapper:
         self.pitch_q = queue.Queue(); self.valid1280 = None; self.K1280 = None
         # odometry state
         self.lock = threading.Lock()
-        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[], proc=[], vo_n=[], vo_slope=[], vo_out=[], dv_y=[], dv_margin=[], dv_tiles=[], dv_sharp=[])
+        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[], proc=[], vo_n=[], vo_slope=[], vo_out=[], vo_dmed=[])
         self.counts = dict(floor=0, keys=0, still=0, blocked=0, resume=0)
         self.kf_frames = []               # indices into rec of the keyframes
         self.poses = []                   # keyframe poses written (x, 0, z, yaw, pitch)
@@ -1174,7 +984,6 @@ class LiveMapper:
         self.kf_proc = None; self.kfp_in = self.kfp_out = None; self.kf_sent = 0; self.kf_got = 0      # the keyframe writer process
         self.rl_proc = None; self.rl_in = self.rl_out = None; self.rl_bank_kf = 0; self.rl_bank_n = 0  # the relocalizer process
         self.reloc_last = None; self.rec_reloc = []; self.t_reloc_sent = 0.0; self.rl_sent = 0; self.rl_got = 0; self.rl_none = 0
-        self.dp_proc = None; self.dp_in = None; self.dp_out = None                       # the depth service for the dense vertical search
 
     # ---- the odometry process: its messages, and the pitch vote it asks for
     def odo_reader(self):
@@ -1192,12 +1001,11 @@ class LiveMapper:
                 continue
             kind = m[0]
             if kind == "rec":
-                _, t_ns, p5, src, score, fr, tilt, proc, vo, dv = m
+                _, t_ns, p5, src, score, fr, tilt, proc, vo = m
                 with self.lock:
                     for k, v in (("t_ns", t_ns), ("x", p5[0]), ("y", p5[1]), ("z", p5[2]), ("yaw", p5[3]), ("pitch", p5[4]),
                                  ("source", src), ("score", score), ("frame", fr), ("tilt", tilt), ("proc", proc),
-                                 ("vo_n", vo[0] if vo else 0), ("vo_slope", vo[1] if vo else None), ("vo_out", vo[2] if vo else None),
-                                 ("dv_y", dv[0] if dv else None), ("dv_margin", dv[1] if dv else None), ("dv_tiles", dv[2] if dv else 0), ("dv_sharp", dv[3] if dv else None)):
+                                 ("vo_n", vo[0] if vo else 0), ("vo_slope", vo[1] if vo else None), ("vo_out", vo[2] if vo else None), ("vo_dmed", vo[3] if vo else None)):
                         self.rec[k].append(v)
                     self.n_processed += 1
                 if src in moving:
@@ -1212,12 +1020,6 @@ class LiveMapper:
                 self.latest_jpg = (int(i), jpg)
                 if self.rl_in is not None and self.rl_bank_kf > 0 and time.time() - self.t_reloc_sent >= self.args.reloc_every:
                     self.t_reloc_sent = time.time(); self.rl_in.put(("frame", int(i), int(t_ns), jpg, list(p5))); self.rl_sent += 1
-            elif kind == "depth_req":
-                if self.dp_in is not None and self.dp_proc is not None and self.dp_proc.is_alive():
-                    try:
-                        self.dp_in.put(("depth_req", int(m[1]), m[2]))
-                    except Exception:
-                        pass
             elif kind == "look":
                 self.look = (time.time(), m[1], m[2])
             elif kind == "pitch":
@@ -1336,27 +1138,6 @@ class LiveMapper:
             elif m[0] == "nodepth":
                 self.errors += 1
                 print(f"DepthAnything unavailable ({m[1]}): keyframes are written without depth, so no planes", flush=True)
-
-    def depth_pump(self):
-        if self.dp_out is None:
-            return
-        while True:
-            try:
-                m = self.dp_out.get_nowait()
-            except queue.Empty:
-                break
-            if m[0] == "fdepth":
-                if self.odo_cmd is not None and not self.finished_odo and self.odo_proc is not None and self.odo_proc.is_alive():
-                    try:
-                        self.odo_cmd.put(("fdepth", int(m[1]), m[2]))
-                    except Exception:
-                        pass
-            elif m[0] == "error":
-                self.errors += 1; print(f"  depth service: {m[2]}", flush=True)
-            elif m[0] == "hello":
-                print(f"  depth service started (pid {m[1]}{'' if m[2] else ', without DepthAnything'})", flush=True)
-                if self.odo_cmd is not None:
-                    self.odo_cmd.put(("depth_ready",))
 
     def kf_backlog(self):
         """Keyframes taken but not yet on disk."""
@@ -1648,8 +1429,7 @@ class LiveMapper:
         x = np.array(r["x"]); z = np.array(r["z"])
         L = float(np.hypot(np.diff(x), np.diff(z)).sum()) if len(x) > 1 else 0.0
         (self.md / "odometry.json").write_text(json.dumps(dict(t_ns=r["t_ns"], x=r["x"], y=r["y"], z=r["z"], tilt=r["tilt"], yaw=r["yaw"], pitch=r["pitch"], source=r["source"],
-                                                                score=r["score"], stream_frame=r["frame"], proc_s=r["proc"], motion_points=r["vo_n"], motion_slope=r["vo_slope"], motion_outliers=r["vo_out"],
-                                                                dense_dy=r["dv_y"], dense_margin=r["dv_margin"], dense_tiles=r["dv_tiles"], dense_sharp=r["dv_sharp"],
+                                                                score=r["score"], stream_frame=r["frame"], proc_s=r["proc"], motion_points=r["vo_n"], motion_slope=r["vo_slope"], motion_outliers=r["vo_out"], motion_resid_px=r["vo_dmed"],
                                                                 keyframes=kf, path_m=L, cam_h=self.cam_h,
                                                                 pitch0_rad=self.pitch0, reloc=self.rec_reloc, live=True, source_dir=str(self.args.source)), indent=0))
         c = self.counts
@@ -1663,10 +1443,6 @@ class LiveMapper:
         self.odo_out = ctx.Queue(); self.odo_cmd = ctx.Queue()
         self.odo_proc = ctx.Process(target=odometry_process, args=(a, str(self.md), self.cam_h, self.k_yaw, self.k_pitch, self.odo_out, self.odo_cmd), daemon=True)
         self.odo_proc.start()
-        if a.motion_height and not a.no_da:
-            self.dp_in = ctx.Queue(); self.dp_out = ctx.Queue()
-            self.dp_proc = ctx.Process(target=depth_worker, args=(self.dp_in, self.dp_out, a.odo_width), daemon=True)
-            self.dp_proc.start()
         if not a.no_planes:
             self.w_in = ctx.Queue(); self.w_out = ctx.Queue()
             self.worker = ctx.Process(target=planes_worker, args=(str(self.md), self.cam_h, a.fov, a.span, a.build_every, a.map, self.w_in, self.w_out), daemon=True)
@@ -1694,7 +1470,7 @@ class LiveMapper:
         try:
             while True:
                 time.sleep(0.25)
-                self.worker_pump(); self.job_pump(); self.reloc_pump(); self.depth_pump()
+                self.worker_pump(); self.job_pump(); self.reloc_pump()
                 if not self.replay and not self.stopping:
                     tog = self.hot.get(a.toggle_key, 0)
                     if tog != last_toggle:
@@ -1747,7 +1523,7 @@ class LiveMapper:
                 except KeyboardInterrupt:
                     pass
         finally:
-            for pr in (self.worker, self.kf_proc, self.rl_proc, self.odo_proc, self.dp_proc):
+            for pr in (self.worker, self.kf_proc, self.rl_proc, self.odo_proc):
                 if pr is not None and pr.is_alive():
                     pr.terminate()
             if srv is not None:
@@ -1795,7 +1571,8 @@ def main():
     ap.add_argument("--no-da", action="store_true", help="skip DepthAnything (keyframes without depth: no planes)")
     ap.add_argument("--no-planes", action="store_true", help="odometry and keyframes only")
     ap.add_argument("--reloc-every", type=float, default=1.0, help="seconds between relocalizations of the live frame against the mapped landmarks (0: none)")
-    ap.add_argument("--motion-height", action="store_true", help="stairs from the direction of motion seen by tracked corners (experimental: right in sign and slope on kr5's staircases, but it still misses most stair frames and fires twice on flat kingsrow3; off until the simulator gives ground truth to tune it on)")
+    ap.add_argument("--motion-height", dest="motion_height", action="store_true", default=True, help=argparse.SUPPRESS)
+    ap.add_argument("--no-motion-height", dest="motion_height", action="store_false", help="turn off the vertical odometry: stairs, ramps and curbs from the direction of motion that the dense flow sees between consecutive frames (flow_direction.py; on by default: 0 false steps on the flat test track, curbs within 2 cm, kr5's staircases at 65-90 percent of their rise)")
     ap.add_argument("--toggle-key", default="F9", help="key (as the input logger names it) that starts, pauses and resumes the capture from inside the game")
     ap.add_argument("--save-key", default="F10", help="key that saves and finishes (F10 also opens the game's menu, fine at the end)")
     ap.add_argument("--no-wait", action="store_true", help="start capturing at once instead of waiting for the key")
