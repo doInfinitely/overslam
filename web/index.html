@@ -36,6 +36,7 @@
   <h1 id="title">overslam map</h1>
   <div class="row"><span>Mei</span><span id="mei">—</span></div>
   <div class="row"><span>odometry</span><span id="odo">—</span></div>
+  <div class="row" title="where the mapped landmarks put Mei, against the odometry (purple marker and arrow)"><span>reloc</span><span id="reloc">—</span></div>
   <div class="row"><span>model</span><span id="model">—</span></div>
   <div class="row"><span>build</span><span id="build">—</span></div>
   <div class="row"><span>camera</span><span id="cam">—</span></div>
@@ -62,7 +63,7 @@ Shift        4x speed     wheel   speed
 T            snap to Mei      G   follow Mei
 O            overhead view    R   spawn, looking north
 M            colours: frame / surface / keyframe / storeys
-F fog   P path   V Mei's frame   B back-face culling
+F fog   P path (+ the purple relocalizer marker)   V Mei's frame   B back-face culling
 1..9, 0      jump to keyframe 1..10
 H            copy the camera pose to the clipboard
 ?            this help</div>

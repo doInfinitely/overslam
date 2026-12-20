@@ -16,7 +16,12 @@ What runs, and where:
                (floor_odometry.Odometer); the keys gate it and the 5.5 m/s key-log step is the
                fallback when the floor gives no answer
   keyframes    every --kf-dist m or --kf-turn deg: f00.jpg + depth.npz (DepthAnything on the GPU)
-               in the burst layout, burst_poses.npy appended
+               in the burst layout, written by a process of its own so the odometry never waits
+               for the model; burst_poses.npy appended here
+  relocalizer  a process of its own: about once a second the frame is matched against the
+               stereo landmarks of the keyframes around it, and where they say Mei stands,
+               against the odometry, goes to the viewer (the purple marker and arrow) and
+               into odometry.json ("reloc"); nothing is corrected yet
   planes       a worker PROCESS: per keyframe, stereo against the previous --span keyframes and
                plane_model.burst_planes (about 15-40 s each; a backlog builds while walking and
                drains while standing), then the merge (veto, floaters, merge) over everything
@@ -382,6 +387,93 @@ def planes_worker(md, cam_h, fov, span, build_every, map_name, in_q, out_q):
             out_q.put(("finished",)); break
 
 
+# ----------------------------------------------------------------------------- the keyframe writer (own process)
+def keyframe_worker(md, use_da, in_q, out_q):
+    """Own process: writes each keyframe's f00.jpg and depth.npz (DepthAnything on the GPU).
+    This was a thread of the mapper: the model's pre- and post-processing and the compressed
+    save held the interpreter lock, and the odometry thread stalled for up to a second after
+    every keyframe (kr8: 28 of its 35 slow frames came right after one).
+    In: (k, jpeg bytes, pose, t_ns); None finishes.  Out: ("kf", k, depth_written, error)."""
+    md = Path(md); da = None
+    try:
+        cv2.setNumThreads(2)
+    except Exception:
+        pass
+    if use_da:
+        try:
+            import stream_map as SM
+            da = SM.DA()
+        except Exception as e:
+            out_q.put(("nodepth", repr(e)))
+    out_q.put(("hello", os.getpid(), da is not None))
+    while True:
+        item = in_q.get()
+        if item is None:
+            break
+        k, jpg, pose, t_ns = item
+        d = md / "frames" / f"burst_{k:04d}"; wrote = False; err = None
+        try:
+            d.mkdir(exist_ok=True)
+            (d / "f00.jpg").write_bytes(jpg)
+            bgr = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+            arrs = dict(depth=np.full(bgr.shape[:2], np.nan, np.float16), pose=np.asarray(pose, np.float32), frame_t_ns=np.array([t_ns], np.int64),
+                        frame_yaw=np.array([pose[3]], np.float64), frame_pitch=np.array([pose[4]], np.float64))
+            if da is not None:
+                try:
+                    arrs["da_raw"] = da.raw(bgr).astype(np.float16)
+                except Exception as e:
+                    err = f"DepthAnything failed on keyframe {k}: {e!r}"
+            np.savez_compressed(d / "depth.npz", **arrs)
+            wrote = "da_raw" in arrs
+        except Exception as e:
+            err = f"keyframe {k}: writing its files failed: {e!r}"
+        out_q.put(("kf", int(k), bool(wrote), err))
+    out_q.put(("bye",))
+
+
+# ----------------------------------------------------------------------------- the relocalizer (own process)
+def reloc_worker(md, cam_h, fov, in_q, out_q):
+    """Own process around relocalize.LandmarkBank.
+    In: ("kf", k, pose) keyframe k has stereo points, (re)build its landmarks;
+        ("frame", i, t_ns, jpeg, pose) locate this frame from the odometry pose; None finishes.
+    Out: ("bank", k, n_landmarks, total, n_keyframes), ("reloc", i, t_ns, pose, result), ("error", text).
+    Frames that queued up behind a newer one are dropped: only the newest is worth locating."""
+    import relocalize as RL
+    try:
+        cv2.setNumThreads(2)
+    except Exception:
+        pass
+    bank = RL.LandmarkBank(md, cam_h, fov)
+    out_q.put(("hello", os.getpid()))
+    finishing = False
+    while not finishing:
+        items = [in_q.get()]
+        while True:
+            try:
+                items.append(in_q.get_nowait())
+            except queue.Empty:
+                break
+        frame = None
+        for it in items:
+            if it is None:
+                finishing = True
+            elif it[0] == "kf":
+                try:
+                    n = bank.add_keyframe(it[1], it[2]); out_q.put(("bank", int(it[1]), int(n), bank.total(), len(bank.kf)))
+                except Exception as e:
+                    out_q.put(("error", f"landmarks of keyframe {it[1]}: {e!r}"))
+            elif it[0] == "frame":
+                frame = it
+        if frame is not None and bank.kf:
+            _, i, t_ns, jpg, pose = frame
+            try:
+                g = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_GRAYSCALE)
+                r = bank.relocalize(g, pose)
+                out_q.put(("reloc", int(i), int(t_ns), [float(v) for v in pose], r))
+            except Exception as e:
+                out_q.put(("error", f"relocalizing frame {i}: {e!r}"))
+
+
 # ----------------------------------------------------------------------------- the live mapper
 class LiveMapper:
     def __init__(self, args):
@@ -440,6 +532,9 @@ class LiveMapper:
         self.kf_stereo = {}; self.refreshes = {}; self.refresh_checked = 0       # stereo point counts; re-runs of keyframes that had none
         self.kf_counted = set()
         self.kf_written_all = False; self.worker_closed = False; self.started = False
+        self.kf_proc = None; self.kfp_in = self.kfp_out = None; self.kf_sent = 0; self.kf_got = 0      # the keyframe writer process
+        self.rl_proc = None; self.rl_in = self.rl_out = None; self.rl_bank_kf = 0; self.rl_bank_n = 0  # the relocalizer process
+        self.reloc_last = None; self.rec_reloc = []; self.t_reloc_sent = 0.0; self.rl_sent = 0; self.rl_got = 0; self.rl_none = 0
         self.odo = None; self.valid1280 = None; self.K1280 = None; self.Wo = args.odo_width
         self.odo_times = []; self.timing = []; self.t_stall_said = 0.0; self.last_dt = 0.0
 
@@ -671,6 +766,11 @@ class LiveMapper:
                     self.rec[k].append(v)
                 self.n_processed += 1
                 self.latest_bgr = bgr; self.latest_idx = i
+            if self.rl_in is not None and self.rl_bank_kf > 0 and behind <= 2 and time.time() - self.t_reloc_sent >= self.args.reloc_every:
+                self.t_reloc_sent = time.time()
+                ok_, buf_ = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                if ok_:
+                    self.rl_in.put(("frame", int(i), int(t_ns), buf_.tobytes(), [float(pos[0]), float(hgt), float(pos[1]), float(yaw1), float(pitch1)])); self.rl_sent += 1
             # keyframe?
             take = self.last_kf_pose is None
             if not take:
@@ -710,39 +810,28 @@ class LiveMapper:
 
     # ---- keyframes: DepthAnything + files, then hand to the worker
     def keyframe_loop(self):
-        da = None
-        if not self.args.no_da:
-            try:
-                import stream_map as SM
-                da = SM.DA()
-            except Exception as e:                   # a broken torch/transformers install must not kill the keyframes
-                self.errors += 1
-                print(f"DepthAnything unavailable ({e!r}): keyframes are written without depth, so no planes", flush=True)
-        k = 0
+        """Keyframes: the pose goes into burst_poses.npy here (pose k is burst_k, whatever
+        happens to its files), the frame goes to the keyframe process as a JPEG, and that
+        process's answer queues the planes job.  Nothing heavy runs in this interpreter."""
+        ctx = mp.get_context("spawn")
+        self.kfp_in = ctx.Queue(); self.kfp_out = ctx.Queue()
+        self.kf_proc = ctx.Process(target=keyframe_worker, args=(str(self.md), not self.args.no_da, self.kfp_in, self.kfp_out), daemon=True)
+        self.kf_proc.start()
+        k = 0; said_dead = False
         while True:
+            self.keyframe_pump()
             try:
                 bgr, pose, t_ns = self.kf_q.get(timeout=0.2)
             except queue.Empty:
-                if self.finished_odo and self.kf_q.empty():
+                if self.finished_odo and self.kf_q.empty() and self.kf_got >= self.kf_sent:
                     break
+                if self.kf_got < self.kf_sent and not self.kf_proc.is_alive():
+                    if not said_dead:
+                        said_dead = True; self.errors += 1
+                        print(f"keyframe process died with {self.kf_sent - self.kf_got} keyframes unwritten (exit code {self.kf_proc.exitcode})", flush=True)
+                    self.kf_got = self.kf_sent
                 continue
-            d = self.md / "frames" / f"burst_{k:04d}"; wrote = False
-            try:
-                d.mkdir(exist_ok=True)
-                cv2.imwrite(str(d / "f00.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
-                arrs = dict(depth=np.full(bgr.shape[:2], np.nan, np.float16), pose=pose, frame_t_ns=np.array([t_ns], np.int64),
-                            frame_yaw=np.array([pose[3]], np.float64), frame_pitch=np.array([pose[4]], np.float64))
-                if da is not None:
-                    try:
-                        arrs["da_raw"] = da.raw(bgr).astype(np.float16)
-                    except Exception as e:
-                        print(f"DepthAnything failed on keyframe {k}: {e!r}", flush=True)
-                np.savez_compressed(d / "depth.npz", **arrs)
-                wrote = "da_raw" in arrs
-            except Exception as e:
-                self.errors += 1
-                print(f"keyframe {k}: writing its files failed: {e!r}", flush=True)
-            with self.lock:                          # the pose is kept whatever happened: pose k is burst_k
+            with self.lock:                          # the pose is kept whatever happens to the files: pose k is burst_k
                 self.poses.append(pose)
                 P = np.array(self.poses, np.float32)
             try:
@@ -751,11 +840,98 @@ class LiveMapper:
             except Exception as e:
                 self.errors += 1
                 print(f"keyframe {k}: saving the poses failed: {e!r}", flush=True)
-            if self.w_in is not None and wrote:
-                with self.jlock:
-                    self.jobs_pending.append(k)
+            ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])   # encoding releases the lock; the process writes the bytes as f00.jpg
+            if ok and self.kf_proc.is_alive():
+                self.kfp_in.put((k, buf.tobytes(), [float(v) for v in pose], int(t_ns))); self.kf_sent += 1
+            else:
+                self.errors += 1
+                print(f"keyframe {k}: not written ({'the encode failed' if not ok else 'the keyframe process is gone'})", flush=True)
             k += 1
+        try:
+            self.kfp_in.put(None)
+        except Exception:
+            pass
         self.kf_written_all = True
+
+    def keyframe_pump(self):
+        """Answers of the keyframe process: a keyframe with depth gets its planes job."""
+        if self.kfp_out is None:
+            return
+        while True:
+            try:
+                m = self.kfp_out.get_nowait()
+            except queue.Empty:
+                break
+            if m[0] == "kf":
+                _, k_, wrote, err = m; self.kf_got += 1
+                if err:
+                    self.errors += 1; print(err, flush=True)
+                if wrote and self.w_in is not None:
+                    with self.jlock:
+                        self.jobs_pending.append(int(k_))
+            elif m[0] == "hello":
+                print(f"  keyframe process started (pid {m[1]}{'' if m[2] else ', without depth'})", flush=True)
+            elif m[0] == "nodepth":
+                self.errors += 1
+                print(f"DepthAnything unavailable ({m[1]}): keyframes are written without depth, so no planes", flush=True)
+
+    def kf_backlog(self):
+        """Keyframes taken but not yet on disk."""
+        return self.kf_q.qsize() + max(0, self.kf_sent - self.kf_got)
+
+    # ---- the relocalizer
+    def reloc_feed(self, k):
+        """Keyframe k has (new) stereo points: its landmarks go into the bank."""
+        if self.rl_in is None:
+            return
+        with self.lock:
+            pose = self.poses[k] if k < len(self.poses) else None
+        if pose is not None:
+            self.rl_in.put(("kf", int(k), [float(v) for v in pose]))
+
+    def reloc_pump(self):
+        if self.rl_out is None:
+            return
+        while True:
+            try:
+                m = self.rl_out.get_nowait()
+            except queue.Empty:
+                break
+            if m[0] == "reloc":
+                _, i, t_ns, pose, r = m; self.rl_got += 1
+                if r is None:
+                    self.rl_none += 1; continue
+                rec = dict(t_ns=int(t_ns), frame=int(i), odo=pose, ok=bool(r.get("ok")), n_candidates=r.get("n_candidates", 0),
+                           n_matches=r.get("n_matches", 0), n_inliers=r.get("n_inliers", 0), seconds=round(float(r.get("seconds", 0.0)), 3))
+                if r.get("ok"):
+                    rec.update(pos=r["pos"], odo_cam=r["odo"], d=r["d"], rms_px=round(r["rms_px"], 2), keyframes=r["keyframes"])
+                    if "pnp" in r:
+                        rec["pnp"] = r["pnp"]
+                self.rec_reloc.append(rec); self.reloc_last = (time.time(), rec)
+            elif m[0] == "bank":
+                self.rl_bank_n = int(m[3]); self.rl_bank_kf = int(m[4])
+            elif m[0] == "error":
+                self.errors += 1; print(f"  relocalizer: {m[1]}", flush=True)
+            elif m[0] == "hello":
+                print(f"  relocalizer started (pid {m[1]})", flush=True)
+
+    def reloc_text(self):
+        if self.rl_in is None:
+            return None
+        if self.reloc_last is None:
+            return (f"landmarks: {self.rl_bank_n} from {self.rl_bank_kf} keyframes · frames sent {self.rl_sent}, answered {self.rl_got}"
+                    + (f" ({self.rl_none} with no keyframe in reach)" if self.rl_none else "")) if self.rl_bank_kf else "no landmarks yet"
+        t_r, rr = self.reloc_last
+        age = time.time() - t_r
+        if not rr["ok"]:
+            return f"no fix ({rr['n_matches']} matches to {rr['n_candidates']} keyframes), {age:.0f} s ago"
+        dx, dy, dz = rr["d"]
+        import relocalize as RL
+        txt = f"Δ {math.hypot(dx, dz):.2f} m {RL.compass(dx, dz)}" + (f" {dy:+.2f} up" if abs(dy) >= 0.3 else "") + f" · {rr['n_inliers']} pts from {len(rr['keyframes'])} kf"
+        if "pnp" in rr:
+            txt += f" · yaw {rr['pnp']['yaw_diff_deg']:+.1f}°"
+        return txt + f" · {age:.0f} s ago"
+
 
     # ---- the job board
     REMOTE_ACTIVE_S = 180.0; CLAIM_TIMEOUT_S = 300.0        # a remote worker is busy for a minute or more per keyframe
@@ -871,6 +1047,8 @@ class LiveMapper:
             self.kf_stereo[k] = int(float(meta.get("n_stereo") or 0))
         except ValueError:
             self.kf_stereo[k] = 0
+        if self.kf_stereo[k] > 0:
+            self.reloc_feed(k)
         if k not in self.kf_counted:
             self.kf_counted.add(k); self.kf_done += 1
         if self.w_in is not None:
@@ -894,6 +1072,8 @@ class LiveMapper:
                 break
             if m[0] == "done":
                 k_ = int(m[1]); self.local_done += 1; self.kf_stereo[k_] = int(m[3])
+                if self.kf_stereo[k_] > 0:
+                    self.reloc_feed(k_)
                 if k_ not in self.kf_counted:
                     self.kf_counted.add(k_); self.kf_done += 1
                 with self.jlock:
@@ -927,7 +1107,16 @@ class LiveMapper:
                 yaw, pitch = self.orientation(t)
             except Exception:
                 pass
-        return dict(x=x, y=self.cam_h + y_floor, z=z, yaw=yaw, pitch=pitch, source=src, score=sc, frame=fr, floor_y=y_floor, tilt_deg=math.degrees(self.tilt_now))
+        out = dict(x=x, y=self.cam_h + y_floor, z=z, yaw=yaw, pitch=pitch, source=src, score=sc, frame=fr, floor_y=y_floor, tilt_deg=math.degrees(self.tilt_now))
+        if self.reloc_last is not None and time.time() - self.reloc_last[0] < 15.0:
+            t_r, rr = self.reloc_last
+            if rr["ok"]:
+                out["reloc"] = dict(ok=True, x=rr["pos"][0], y=rr["pos"][1], z=rr["pos"][2], ox=rr["odo_cam"][0], oy=rr["odo_cam"][1], oz=rr["odo_cam"][2],
+                                    dx=rr["d"][0], dy=rr["d"][1], dz=rr["d"][2], n=rr["n_inliers"], kfs=len(rr["keyframes"]), age_s=round(time.time() - t_r, 1),
+                                    yaw_diff_deg=(rr["pnp"]["yaw_diff_deg"] if "pnp" in rr else None), frame=rr["frame"])
+            else:
+                out["reloc"] = dict(ok=False, matches=rr["n_matches"], candidates=rr["n_candidates"], age_s=round(time.time() - t_r, 1), frame=rr["frame"])
+        return out
 
     def status(self):
         c = self.counts
@@ -936,7 +1125,8 @@ class LiveMapper:
                     frames=f"{self.n_processed} of {self.n_received}", odometry=f"floor {c['floor']} · keys {c['keys']} · still {c['still']} · blocked {c['blocked']}",
                     pitch0=f"{math.degrees(self.pitch0):+.1f}° {'locked' if self.pitch_locked else f'({len(self.pitch_votes)} votes)'}",
                     camera=f"{self.cam_h:.2f} m",
-                    odometer=self.odometer_text(), frame_gap_s=round(self.last_dt, 2), keyframe_backlog=(self.kf_q.qsize() or None), last_build=self.last_build_info,
+                    odometer=self.odometer_text(), frame_gap_s=round(self.last_dt, 2), keyframe_backlog=(self.kf_backlog() or None), last_build=self.last_build_info,
+                    reloc=self.reloc_text(),
                     workers=(f"{len(self.remote_active())} remote ({self.remote_done} done) + local ({self.local_done} done)" if self.remote_seen else f"local ({self.local_done} done)"),
                     state=("finished" if self.finished_all else "stopping" if self.stopping else
                            (f"mapping ({self.args.toggle_key} pauses, {self.args.save_key} saves)" if self.capturing else
@@ -975,7 +1165,7 @@ class LiveMapper:
         L = float(np.hypot(np.diff(x), np.diff(z)).sum()) if len(x) > 1 else 0.0
         (self.md / "odometry.json").write_text(json.dumps(dict(t_ns=r["t_ns"], x=r["x"], y=r["y"], z=r["z"], tilt=r["tilt"], yaw=r["yaw"], pitch=r["pitch"], source=r["source"],
                                                                 score=r["score"], stream_frame=r["frame"], proc_s=r["proc"], keyframes=kf, path_m=L, cam_h=self.cam_h,
-                                                                pitch0_rad=self.pitch0, live=True, source_dir=str(self.args.source)), indent=0))
+                                                                pitch0_rad=self.pitch0, reloc=self.rec_reloc, live=True, source_dir=str(self.args.source)), indent=0))
         c = self.counts
         print(f"odometry: {len(x) - 1} steps, floor {c['floor']}, keys {c['keys']}, still {c['still']}, blocked {c['blocked']}; path {L:.1f} m; "
               f"{self.n_kf} keyframes -> {self.md}", flush=True)
@@ -992,6 +1182,10 @@ class LiveMapper:
             self.w_in = ctx.Queue(); self.w_out = ctx.Queue()
             self.worker = ctx.Process(target=planes_worker, args=(str(self.md), self.cam_h, a.fov, a.span, a.build_every, a.map, self.w_in, self.w_out), daemon=True)
             self.worker.start()
+            if a.reloc_every > 0:
+                self.rl_in = ctx.Queue(); self.rl_out = ctx.Queue()
+                self.rl_proc = ctx.Process(target=reloc_worker, args=(str(self.md), self.cam_h, a.fov, self.rl_in, self.rl_out), daemon=True)
+                self.rl_proc.start()
         srv = None
         if not a.no_server:
             import map_server as MS
@@ -1029,7 +1223,7 @@ class LiveMapper:
         try:
             while True:
                 time.sleep(0.25)
-                self.inp.pump(); self.worker_pump(); self.job_pump()
+                self.inp.pump(); self.worker_pump(); self.job_pump(); self.reloc_pump()
                 if not self.replay and not self.stopping:
                     tog = self.inp.hot.get(a.toggle_key, 0)
                     if tog != last_toggle:
@@ -1055,7 +1249,8 @@ class LiveMapper:
                     t_last = time.time(); p = self.pose()
                     print(f"  {t_last - t_start:5.0f}s  frames {self.n_processed}/{self.n_received}  x {p['x']:.1f} z {p['z']:.1f} yaw {math.degrees(p['yaw']):.0f}  "
                           f"keyframes {self.n_kf} (planes done {self.kf_done}, builds {self.builds}; {self.status()['workers']})  {self.status()['odometry']}"
-                          f"  odometer {self.odometer_text() or '-'}" + (f"  keyframe backlog {self.kf_q.qsize()}" if self.kf_q.qsize() > 3 else ""), flush=True)
+                          f"  odometer {self.odometer_text() or '-'}" + (f"  keyframe backlog {self.kf_backlog()}" if self.kf_backlog() > 3 else "")
+                          + (f"  reloc {self.reloc_text()}" if self.rl_in is not None else ""), flush=True)
                 if self.stopping and self.finished_odo and not kf_t.is_alive() and not getattr(self, "_summary_written", False):
                     self._summary_written = True
                     self.write_summary()
@@ -1081,8 +1276,9 @@ class LiveMapper:
                 except KeyboardInterrupt:
                     pass
         finally:
-            if self.worker is not None and self.worker.is_alive():
-                self.worker.terminate()
+            for pr in (self.worker, self.kf_proc, self.rl_proc):
+                if pr is not None and pr.is_alive():
+                    pr.terminate()
             if srv is not None:
                 srv.shutdown()
 
@@ -1127,6 +1323,7 @@ def main():
     ap.add_argument("--port", type=int, default=8765); ap.add_argument("--no-server", action="store_true")
     ap.add_argument("--no-da", action="store_true", help="skip DepthAnything (keyframes without depth: no planes)")
     ap.add_argument("--no-planes", action="store_true", help="odometry and keyframes only")
+    ap.add_argument("--reloc-every", type=float, default=1.0, help="seconds between relocalizations of the live frame against the mapped landmarks (0: none)")
     ap.add_argument("--toggle-key", default="F9", help="key (as the input logger names it) that starts, pauses and resumes the capture from inside the game")
     ap.add_argument("--save-key", default="F10", help="key that saves and finishes (F10 also opens the game's menu, fine at the end)")
     ap.add_argument("--no-wait", action="store_true", help="start capturing at once instead of waiting for the key")

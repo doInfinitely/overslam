@@ -178,6 +178,39 @@ function placeMei() {
   mei.visible = m.have;
 }
 
+// The relocalizer's answer: where the mapped landmarks put Mei (purple), with the arrow from
+// the odometry's position; the gap between the two is the odometry's drift.
+const reloc = new THREE.Group();
+{
+  const col = 0xe040fb;
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.38, 32), new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, fog: false }));
+  ring.rotation.x = -Math.PI / 2; ring.name = 'ring'; reloc.add(ring);
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(0.12, 12, 8), new THREE.MeshBasicMaterial({ color: col, fog: false }));
+  dot.name = 'dot'; reloc.add(dot);
+  const arrow = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
+    new THREE.LineBasicMaterial({ color: col, fog: false }));
+  arrow.name = 'arrow'; arrow.frustumCulled = false; reloc.add(arrow);
+  reloc.visible = false; root.add(reloc);
+}
+function compass(dx, dz) {
+  if (Math.hypot(dx, dz) < 1e-6) return '';
+  const a = (Math.atan2(dx, dz) * 180 / Math.PI + 360) % 360;
+  return ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.floor(((a + 22.5) % 360) / 45)];
+}
+function updateReloc(r, floorY) {
+  const el = $('reloc');
+  if (!r) { reloc.visible = false; el.textContent = '—'; return; }
+  if (!r.ok) { reloc.visible = false; el.textContent = `no fix · ${r.matches} matches to ${r.candidates} keyframes · ${Math.round(r.age_s)} s`; return; }
+  reloc.getObjectByName('dot').position.set(r.x, r.y, r.z);
+  reloc.getObjectByName('ring').position.set(r.x, (floorY !== undefined ? floorY : 0) + 0.02, r.z);
+  const pos = reloc.getObjectByName('arrow').geometry.attributes.position;
+  pos.setXYZ(0, r.ox, r.oy, r.oz); pos.setXYZ(1, r.x, r.y, r.z); pos.needsUpdate = true;
+  reloc.visible = S.showPath;
+  const h = Math.hypot(r.dx, r.dz);
+  el.innerHTML = `<span style="color:#e040fb">Δ ${h.toFixed(2)} m ${compass(r.dx, r.dz)}</span>${Math.abs(r.dy) >= 0.3 ? ` ${r.dy >= 0 ? '+' : ''}${r.dy.toFixed(1)} up` : ''}`
+    + ` · ${r.n} pts · ${r.kfs} kf${r.yaw_diff_deg !== null && r.yaw_diff_deg !== undefined ? ` · yaw ${r.yaw_diff_deg >= 0 ? '+' : ''}${r.yaw_diff_deg.toFixed(1)}°` : ''} · ${Math.round(r.age_s)} s`;
+}
+
 const wpGroup = new THREE.Group(); root.add(wpGroup);
 let wpKey = '';
 function labelSprite(text) {
@@ -230,6 +263,7 @@ async function poll() {
       const p = st.pose;
       $('mei').textContent = `x ${p.x.toFixed(1)}  z ${p.z.toFixed(1)}${p.floor_y !== undefined && Math.abs(p.floor_y) > 0.05 ? `  floor ${p.floor_y >= 0 ? '+' : ''}${p.floor_y.toFixed(1)}` : ''}  yaw ${(THREE.MathUtils.radToDeg(p.yaw) % 360 + 360).toFixed(0) % 360}°  pitch ${THREE.MathUtils.radToDeg(p.pitch).toFixed(0)}°${p.tilt_deg ? `  slope ${p.tilt_deg.toFixed(0)}°` : ''}`;
       $('odo').innerHTML = `<span class="src-${p.source}">${p.source}</span>${p.score !== undefined ? ` · score ${(+p.score).toFixed(2)}` : ''}${p.frame !== undefined ? ` · frame ${p.frame}` : ''}`;
+      updateReloc(p.reloc, p.floor_y);
     }
     const s = st.status || {};
     const parts = [];
@@ -239,7 +273,7 @@ async function poll() {
     if (s.building) parts.push('merging…');
     if (s.last_build_s !== undefined && s.last_build_s !== null) parts.push(`${Math.round(s.last_build_s)} s ago`);
     $('build').textContent = parts.join(' · ') || '—';
-    $('status').innerHTML = Object.entries(s).filter(([k]) => !['mode', 'keyframes_total', 'keyframes_done', 'backlog', 'building', 'last_build_s'].includes(k) && s[k] !== null && s[k] !== '' && s[k] !== undefined)
+    $('status').innerHTML = Object.entries(s).filter(([k]) => !['mode', 'keyframes_total', 'keyframes_done', 'backlog', 'building', 'last_build_s', 'reloc'].includes(k) && s[k] !== null && s[k] !== '' && s[k] !== undefined)
       .map(([k, v]) => `<div class="row"><span>${k}</span><span>${typeof v === 'number' ? (Number.isInteger(v) ? v : v.toFixed(2)) : v}</span></div>`).join('');
     if (st.model && st.model.version && st.model.version !== S.modelVersion && !S.loadingModel) loadModel(st.model.version);
     if (st.path_len !== undefined && st.path_len !== S.pathLen && performance.now() - S.lastPathFetch > 2000) {
