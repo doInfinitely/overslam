@@ -496,7 +496,7 @@ class OdoCore:
         self.inp = InputTail(args.log, from_start=self.replay, hotkeys=(args.toggle_key, args.save_key))
         self.frames_q = queue.Queue(maxsize=8)
         self.tilt_now = 0.0; self.tilt_hist = []; self.n_tilt = 0
-        self.counts = dict(floor=0, keys=0, still=0, blocked=0, resume=0)
+        self.counts = dict(floor=0, keys=0, still=0, blocked=0, resume=0, stairs=0)
         self.pitch0 = math.radians(args.pitch0) if args.pitch0 is not None else 0.0
         self.pitch_locked = args.pitch0 is not None; self.pitch_busy = False
         self.cx0 = self.cy0 = None; self.t_first = None
@@ -507,7 +507,8 @@ class OdoCore:
         self.odo_times = []; self.timing = []; self.t_stall_said = 0.0; self.last_dt = 0.0; self.errors = 0
         self.frame_every = 1.0; self.t_frame_sent = 0.0; self.t_stat = 0.0; self.hot_seen = dict(self.inp.hot)
         self.resumed = False; self.last_proc = 0.0
-        self.trk = None; self.vo_n = 0                   # tracked corners for the height (height_step)
+        self.trk = None; self.vo_n = 0                   # tracked corners for the direction of motion (motion_direction)
+        self.stairs_t = None; self.stairs_t_time = 0.0; self.last_slope = None   # stairs mode: the last good direction, kept briefly while the tracks die
         a = args
         if self.replay:
             self.source = StreamSource(Path(a.source), self.frames_q, speed=(1.0 if a.realtime else a.replay_speed), tail=a.tail, max_frames=a.max_frames, skip=a.replay_skip, start=a.start_frame)
@@ -534,17 +535,17 @@ class OdoCore:
         return dict(counts=dict(self.counts), odometer=self.odometer_text(), last_dt=round(self.last_dt, 2), n_received=self.n_received,
                     n_processed=self.n_processed, tilt_deg=math.degrees(self.tilt_now), errors=self.errors, n_kf=self.n_kf, started=self.started, vo_n=self.vo_n)
 
-    # ---- height from the direction of motion (the floor odometry cannot see stairs)
-    def height_step(self, g, R, step_h, hgt, reset=False):
+    # ---- the direction of motion from the view (the floor odometry cannot see stairs)
+    def motion_direction(self, g, R, step_h, kdir, hgt, reset=False):
         """Corners tracked since a reference frame give the direction Mei moved from it.  With
         the rotation of both frames known from the mouse, every tracked point says the
         translation is perpendicular to d_ref x d_now (the plane of its two rays, weighted by
         its parallax); the direction is the common perpendicular (RANSAC over pairs, then the
-        least-squares refine), its sign the floor's, and the height now is the height at the
-        reference plus the horizontal distance walked since times the direction's slope.  The
-        floor's step error scales the climb, it does not bias it.  The reference moves on when
-        1.5 m have been walked, the tracks thin out, or the chain breaks.
-        Returns (agreeing points, height now, outlier share) or None."""
+        least-squares refine) and its sign follows the key log (kdir, seconds walked along
+        forward/right since the reference) or, failing that, the accumulated step.  The
+        reference moves on after 1.5 m, when the tracks thin out, or when the chain breaks.
+        Returns None or dict(n agreeing points, out outlier share, t unit direction (x, y, z),
+        slope = t_y / |t_h|, hgt = height at the reference + distance walked x slope)."""
         Ho, Wo = g.shape; K = self.odo.K; Ki = self.odo.Ki if hasattr(self.odo, "Ki") else np.linalg.inv(K)
         out = None; trk = self.trk
         if trk is not None and not reset:
@@ -560,9 +561,9 @@ class OdoCore:
                 trk = None
             else:
                 trk["pts"] = p1[keep]; trk["ref"] = trk["ref"][keep]; trk["g"] = g; trk["R"] = R
-                trk["b"] = trk["b"] + np.asarray(step_h, np.float64)
+                trk["b"] = trk["b"] + np.asarray(step_h, np.float64); trk["k"] = trk["k"] + np.asarray(kdir, np.float64)
                 base = float(np.hypot(*trk["b"]))
-                if base >= 0.5:                                       # enough baseline for the parallax to mean something
+                if base >= (0.3 if self.stairs_t is not None else 0.5):   # enough baseline for the parallax to mean something
                     u0 = trk["ref"].reshape(-1, 2).astype(np.float64); u1 = trk["pts"].reshape(-1, 2).astype(np.float64)
                     d0 = (np.c_[u0, np.ones(len(u0))] @ Ki.T); d0 /= np.linalg.norm(d0, axis=1, keepdims=True); d0 = d0 @ trk["R_ref"]
                     d1 = (np.c_[u1, np.ones(len(u1))] @ Ki.T); d1 /= np.linalg.norm(d1, axis=1, keepdims=True); d1 = d1 @ R
@@ -582,18 +583,20 @@ class OdoCore:
                         if best_t is not None and best_n >= 20:
                             inl = np.abs(n @ best_t) < thr
                             w, v = np.linalg.eigh(n[inl].T @ n[inl]); t = v[:, 0]
-                            if t[0] * trk["b"][0] + t[2] * trk["b"][1] < 0:
-                                t = -t                                 # the floor says which way is forward
+                            ref = trk["k"] if np.hypot(*trk["k"]) > 0.05 else trk["b"]       # the keys say which way is forward
+                            if t[0] * ref[0] + t[2] * ref[1] < 0:
+                                t = -t
                             th = math.hypot(t[0], t[2])
                             if th > 0.77:                              # a climb under 40 degrees: steeper is a drop, a lift or a wrong answer
-                                out = (int(inl.sum()), float(trk["hgt_ref"] + base * t[1] / th), float(1.0 - inl.sum() / len(n)))
+                                slope = float(t[1] / th)
+                                out = dict(n=int(inl.sum()), out=float(1.0 - inl.sum() / len(n)), t=t.copy(), slope=slope, hgt=float(trk["hgt_ref"] + base * slope))
                 if base > 1.5:
                     trk = None                                         # long enough: start a new reference here
         if trk is None:                                                # a new reference frame: fresh corners
             mask = self.odo.valid.astype(np.uint8) * 255
             pts = cv2.goodFeaturesToTrack(g, maxCorners=300, qualityLevel=0.01, minDistance=9, mask=mask)
             if pts is not None and len(pts) >= 30:
-                trk = dict(pts=pts.astype(np.float32), ref=pts.astype(np.float32).copy(), g=g, R=R, R_ref=R, b=np.zeros(2), hgt_ref=float(out[1] if out else hgt))
+                trk = dict(pts=pts.astype(np.float32), ref=pts.astype(np.float32).copy(), g=g, R=R, R_ref=R, b=np.zeros(2), k=np.zeros(2), hgt_ref=float(out["hgt"] if out else hgt))
         self.trk = trk
         return out
 
@@ -777,11 +780,11 @@ class OdoCore:
             g = cv2.resize(g1280, (self.Wo, self.Ho), interpolation=cv2.INTER_AREA)
             if self.cx0 is None:
                 self.orientation(t_ns); self.t_first = t_ns
-            if (not self.pitch_locked or n_since_vote >= 10) and not self.pitch_busy:
+            if (not self.pitch_locked or n_since_vote >= self.args.pitch_every) and not self.pitch_busy:
                 self.send_pitch(g1280, t_ns); n_since_vote = 0
             n_since_vote += 1
             yaw1, pitch1 = self.orientation(t_ns)
-            pos_prev = pos.copy()
+            pos_prev = pos.copy(); hgt_prev = hgt; key_len = 0.0; kdir = np.zeros(2)
             src = "start"; score = 1.0
             if prev is not None and self.resumed:
                 prev = None; src = "resume"; self.resumed = False  # the capture was paused (F9): no step across the gap
@@ -796,7 +799,7 @@ class OdoCore:
                 # along the diagonal, not sqrt(2) times it (integrate_keys); the old sum of the two
                 # keys made every circle-strafed step 41% too long
                 key_step = self.speed * (h["F"] * fwd_w + h["L"] * right_w)
-                key_len = self.speed * h["T"]
+                key_len = self.speed * h["T"]; kdir = h["F"] * fwd_w + h["L"] * right_w
                 if not moving:
                     src = "still"
                 elif dt > self.args.floor_max_dt or key_len > self.args.floor_max_step:
@@ -843,20 +846,39 @@ class OdoCore:
                     else:
                         score = r["score"] if r else 0.0
                         pos = pos + key_step; src = "keys"
-                self.counts[src] = self.counts.get(src, 0) + 1
             vo = None
-            if self.odo is not None and self.args.height_from_motion:
+            if self.odo is not None and self.args.motion_height:
                 try:
                     R1 = SP_rot_world_to_cam(float(yaw1), float(pitch1))
-                    vo = self.height_step(g, R1, (pos[0] - pos_prev[0], pos[1] - pos_prev[1]), hgt, reset=(src in ("start", "resume") or prev is None))
-                    if vo is not None and vo[0] >= 20 and vo[2] < 0.5:
-                        hgt = vo[1]
+                    vo = self.motion_direction(g, R1, pos - pos_prev, kdir, hgt_prev, reset=(src in ("start", "resume") or prev is None))
+                    good = vo is not None and vo["n"] >= 30 and vo["out"] < 0.5
+                    slope = vo["slope"] if good else None
+                    # stairs: two consecutive solves steeper than 17 degrees enter the mode; a solve flatter than 8 degrees
+                    # leaves it; between solves (the tracks die in a turn) the last direction holds for up to a second
+                    if good and abs(slope) > 0.3 and self.last_slope is not None and abs(self.last_slope) > 0.3 and np.sign(self.last_slope) == np.sign(slope):
+                        self.stairs_t = vo["t"].copy(); self.stairs_t_time = time.time() if not self.replay else t_ns * 1e-9
+                    elif good and abs(slope) < 0.15:
+                        self.stairs_t = None
+                    elif self.stairs_t is not None and ((time.time() if not self.replay else t_ns * 1e-9) - self.stairs_t_time) > 1.0:
+                        self.stairs_t = None
+                    if good:
+                        self.last_slope = slope
+                    if self.stairs_t is not None and src in ("floor", "keys", "blocked") and key_len > 0.02:
+                        # on stairs the floor model is wrong on the treads (kr5: 48 m across one turn of a spiral staircase):
+                        # the step is the view's direction with the key log's length
+                        t3 = self.stairs_t; new_step = key_len * np.array([t3[0], t3[2]])
+                        if self.trk is not None:
+                            self.trk["b"] = self.trk["b"] + (new_step - (pos - pos_prev))
+                        pos = pos_prev + new_step; hgt = hgt_prev + key_len * float(t3[1]); src = "stairs"
+                    # under 17 degrees the floor's own height stands: the slope is pitch error or a street's grade
                 except Exception as e:
                     self.errors += 1; self.trk = None
-            self.vo_n = vo[0] if vo else 0
+            self.vo_n = vo["n"] if vo else 0
+            if prev is not None:
+                self.counts[src] = self.counts.get(src, 0) + 1
             pose5 = [float(pos[0]), float(hgt), float(pos[1]), float(yaw1), float(pitch1)]
             self.out.put(("rec", int(t_ns), pose5, src, float(score), int(i), float(self.tilt_now), round(time.time() - t_proc, 4),
-                          (vo[0], round(vo[1], 3), round(vo[2], 3)) if vo else None))
+                          (vo["n"], round(vo["slope"], 4), round(vo["out"], 3)) if vo else None))
             self.n_processed += 1
             if behind <= 2 and time.time() - self.t_frame_sent >= self.frame_every:        # the newest view, for the viewer and the relocalizer
                 self.t_frame_sent = time.time()
@@ -973,12 +995,12 @@ class LiveMapper:
         self.pitch_q = queue.Queue(); self.valid1280 = None; self.K1280 = None
         # odometry state
         self.lock = threading.Lock()
-        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[], proc=[], vo_n=[], vo_y=[], vo_spread=[])
+        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[], proc=[], vo_n=[], vo_slope=[], vo_out=[])
         self.counts = dict(floor=0, keys=0, still=0, blocked=0, resume=0)
         self.kf_frames = []               # indices into rec of the keyframes
         self.poses = []                   # keyframe poses written (x, 0, z, yaw, pitch)
         self.pitch0 = math.radians(args.pitch0) if args.pitch0 is not None else 0.0
-        self.pitch_votes = []; self.pitch_locked = args.pitch0 is not None
+        self.pitch_votes = []; self.pitch_locked = args.pitch0 is not None; self.pitch_recent = []
         self.n_processed = 0
         self.stopping = False; self.finished_odo = False; self.finished_all = False
         self.last_motion_t = time.time()      # the capture pauses itself after --idle-pause-min without a move key
@@ -1019,7 +1041,7 @@ class LiveMapper:
                 with self.lock:
                     for k, v in (("t_ns", t_ns), ("x", p5[0]), ("y", p5[1]), ("z", p5[2]), ("yaw", p5[3]), ("pitch", p5[4]),
                                  ("source", src), ("score", score), ("frame", fr), ("tilt", tilt), ("proc", proc),
-                                 ("vo_n", vo[0] if vo else 0), ("vo_y", vo[1] if vo else None), ("vo_spread", vo[2] if vo else None)):
+                                 ("vo_n", vo[0] if vo else 0), ("vo_slope", vo[1] if vo else None), ("vo_out", vo[2] if vo else None)):
                         self.rec[k].append(v)
                     self.n_processed += 1
                 if src in moving:
@@ -1083,7 +1105,8 @@ class LiveMapper:
                 self.pitch_locked = True
                 print(f"pitch: locked from vertical edges in {len(self.pitch_votes)} frames: starting pitch {math.degrees(self.pitch0):+.1f} deg", flush=True)
         elif abs(vote - self.pitch0) < math.radians(12):
-            self.pitch0 += 0.1 * (vote - self.pitch0)
+            self.pitch_recent = (self.pitch_recent + [vote])[-40:]      # a running median: the height from motion needs the pitch to half a degree
+            self.pitch0 = float(np.median(self.pitch_recent))
 
     def keyframe_loop(self):
         """Keyframes: the pose goes into burst_poses.npy here (pose k is burst_k, whatever
@@ -1394,9 +1417,9 @@ class LiveMapper:
         c = self.counts
         return dict(mode="replay" if self.replay else "live", keyframes_total=self.n_kf, keyframes_done=self.kf_done,
                     backlog=self.n_kf - self.kf_done, building=False, last_build_s=(time.time() - self.last_build_t) if self.last_build_t else None,
-                    frames=f"{self.odo_stat.get('n_processed', self.n_processed)} of {self.odo_stat.get('n_received', 0)}", odometry=f"floor {c['floor']} · keys {c['keys']} · still {c['still']} · blocked {c['blocked']}",
-                    pitch0=f"{math.degrees(self.pitch0):+.1f}° {'locked' if self.pitch_locked else f'({len(self.pitch_votes)} votes)'}",
-                    camera=f"{self.cam_h:.2f} m", height_points=self.odo_stat.get("vo_n"),
+                    frames=f"{self.odo_stat.get('n_processed', self.n_processed)} of {self.odo_stat.get('n_received', 0)}", odometry=f"floor {c['floor']} · keys {c['keys']} · still {c['still']} · blocked {c['blocked']}" + (f" · stairs {c['stairs']}" if c.get('stairs') else ""),
+                    pitch0=f"{math.degrees(self.pitch0):+.1f}° " + ((f"±{math.degrees(np.median(np.abs(np.array(self.pitch_recent) - self.pitch0))):.1f}° over {len(self.pitch_recent)} votes" if len(self.pitch_recent) >= 5 else "locked") if self.pitch_locked else f"({len(self.pitch_votes)} votes)"),
+                    camera=f"{self.cam_h:.2f} m", motion_points=self.odo_stat.get("vo_n"),
                     odometer=self.odo_stat.get("odometer"), frame_gap_s=self.odo_stat.get("last_dt"), keyframe_backlog=(self.kf_backlog() or None), last_build=self.last_build_info,
                     reloc=self.reloc_text(),
                     workers=(f"{len(self.remote_active())} remote ({self.remote_done} done) + local ({self.local_done} done)" if self.remote_seen else f"local ({self.local_done} done)"),
@@ -1440,11 +1463,11 @@ class LiveMapper:
         x = np.array(r["x"]); z = np.array(r["z"])
         L = float(np.hypot(np.diff(x), np.diff(z)).sum()) if len(x) > 1 else 0.0
         (self.md / "odometry.json").write_text(json.dumps(dict(t_ns=r["t_ns"], x=r["x"], y=r["y"], z=r["z"], tilt=r["tilt"], yaw=r["yaw"], pitch=r["pitch"], source=r["source"],
-                                                                score=r["score"], stream_frame=r["frame"], proc_s=r["proc"], vo_n=r["vo_n"], vo_y=r["vo_y"], vo_spread=r["vo_spread"],
+                                                                score=r["score"], stream_frame=r["frame"], proc_s=r["proc"], motion_points=r["vo_n"], motion_slope=r["vo_slope"], motion_outliers=r["vo_out"],
                                                                 keyframes=kf, path_m=L, cam_h=self.cam_h,
                                                                 pitch0_rad=self.pitch0, reloc=self.rec_reloc, live=True, source_dir=str(self.args.source)), indent=0))
         c = self.counts
-        print(f"odometry: {len(x) - 1} steps, floor {c['floor']}, keys {c['keys']}, still {c['still']}, blocked {c['blocked']}; path {L:.1f} m; "
+        print(f"odometry: {len(x) - 1} steps, floor {c['floor']}, keys {c['keys']}, still {c['still']}, blocked {c['blocked']}, stairs {c.get('stairs', 0)}; path {L:.1f} m; "
               f"{self.n_kf} keyframes -> {self.md}", flush=True)
 
     # ---- run
@@ -1568,6 +1591,7 @@ def main():
     ap.add_argument("--cam-h", type=float, default=None, help="camera height (default: --from map's calibrated value, else 1.32)")
     ap.add_argument("--speed", type=float, default=5.5, help="the game's walking speed (m/s) for the key-log fallback")
     ap.add_argument("--pitch0", type=float, default=None, help="starting pitch in degrees (default: measured from vertical edges)")
+    ap.add_argument("--pitch-every", type=int, default=3, help="once locked, vote the pitch from vertical edges every this many frames (running median of 40)")
     ap.add_argument("--kf-dist", type=float, default=1.0); ap.add_argument("--kf-turn", type=float, default=15.0)
     ap.add_argument("--odo-width", type=int, default=480, help="frame width for the floor search (stream_map uses 640 offline; 480 keeps the live odometer near 3 frames a second)")
     ap.add_argument("--min-score", type=float, default=0.3)
@@ -1581,7 +1605,7 @@ def main():
     ap.add_argument("--no-da", action="store_true", help="skip DepthAnything (keyframes without depth: no planes)")
     ap.add_argument("--no-planes", action="store_true", help="odometry and keyframes only")
     ap.add_argument("--reloc-every", type=float, default=1.0, help="seconds between relocalizations of the live frame against the mapped landmarks (0: none)")
-    ap.add_argument("--height-from-motion", action="store_true", help="height from the direction of motion seen by tracked corners (stairs); off until the pitch is known better than 1 deg: a 3 deg error drifts the height 5%% of the distance walked")
+    ap.add_argument("--motion-height", action="store_true", help="stairs from the direction of motion seen by tracked corners (experimental: right in sign and slope on kr5's staircases, but it still misses most stair frames and fires twice on flat kingsrow3; off until the simulator gives ground truth to tune it on)")
     ap.add_argument("--toggle-key", default="F9", help="key (as the input logger names it) that starts, pauses and resumes the capture from inside the game")
     ap.add_argument("--save-key", default="F10", help="key that saves and finishes (F10 also opens the game's menu, fine at the end)")
     ap.add_argument("--no-wait", action="store_true", help="start capturing at once instead of waiting for the key")

@@ -130,7 +130,7 @@ function updatePath(p) {
   if (p.x && p.x.length > 1) {
     const arr = new Float32Array(p.x.length * 3);
     const colors = new Float32Array(p.x.length * 3);
-    const C = { floor: [0.41, 0.94, 0.68], keys: [1, 0.69, 0.19], still: [0.6, 0.6, 0.65], blocked: [1, 0.35, 0.27] };
+    const C = { floor: [0.41, 0.94, 0.68], keys: [1, 0.69, 0.19], still: [0.6, 0.6, 0.65], blocked: [1, 0.35, 0.27], stairs: [0.88, 0.25, 0.98] };
     for (let i = 0; i < p.x.length; i++) {
       arr[3 * i] = p.x[i]; arr[3 * i + 1] = 0.15 + (p.y && p.y.length === p.x.length ? p.y[i] : 0); arr[3 * i + 2] = p.z[i];
       const c = C[(p.source && p.source[i]) || 'floor'] || [1, 0.69, 0.19];
