@@ -271,9 +271,9 @@ class StreamSource(threading.Thread):
     """Reads a stream.jsonl (a recorded one, or one the cartographer is writing) and queues its frames.
     speed 0 = as fast as the consumer takes them, 1 = real time."""
 
-    def __init__(self, src_dir: Path, q, speed=0.0, tail=False, max_frames=None, skip=1):
+    def __init__(self, src_dir: Path, q, speed=0.0, tail=False, max_frames=None, skip=1, start=0):
         super().__init__(daemon=True, name="stream")
-        self.src = Path(src_dir); self.q = q; self.speed = speed; self.tail = tail; self.max_frames = max_frames; self.skip = max(1, int(skip))
+        self.src = Path(src_dir); self.q = q; self.speed = speed; self.tail = tail; self.max_frames = max_frames; self.skip = max(1, int(skip)); self.start_at = int(start)      # (not "start": that is Thread.start)
         self.stop_evt = threading.Event(); self.n = 0; self.done = False
 
     def run(self):
@@ -292,7 +292,7 @@ class StreamSource(threading.Thread):
                 e = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if int(e.get("i", self.n)) % self.skip:
+            if int(e.get("i", self.n)) < self.start_at or int(e.get("i", self.n)) % self.skip:
                 continue
             img = cv2.imread(str(self.src / e["file"]))
             if img is None:
@@ -306,7 +306,7 @@ class StreamSource(threading.Thread):
                     time.sleep(0.005)
             while not self.stop_evt.is_set():
                 try:
-                    self.q.put((self.n, t_ns, img), timeout=0.2); break
+                    self.q.put((int(e.get("i", self.n)), t_ns, img), timeout=0.2); break     # the stream's own frame number
                 except queue.Full:
                     pass
             self.n += 1
@@ -506,9 +506,11 @@ class OdoCore:
         self.odo = None; self.Wo = args.odo_width
         self.odo_times = []; self.timing = []; self.t_stall_said = 0.0; self.last_dt = 0.0; self.errors = 0
         self.frame_every = 1.0; self.t_frame_sent = 0.0; self.t_stat = 0.0; self.hot_seen = dict(self.inp.hot)
+        self.resumed = False; self.last_proc = 0.0
+        self.trk = None; self.vo_n = 0                   # tracked corners for the height (height_step)
         a = args
         if self.replay:
-            self.source = StreamSource(Path(a.source), self.frames_q, speed=(1.0 if a.realtime else a.replay_speed), tail=a.tail, max_frames=a.max_frames, skip=a.replay_skip)
+            self.source = StreamSource(Path(a.source), self.frames_q, speed=(1.0 if a.realtime else a.replay_speed), tail=a.tail, max_frames=a.max_frames, skip=a.replay_skip, start=a.start_frame)
         else:
             self.source = ScreenSource(self.md / "stream", self.frames_q, fps=a.fps, width=a.width, min_free_gb=a.min_free_gb)
         orig_put = self.frames_q.put                   # count arrivals (only when the frame went in)
@@ -530,7 +532,70 @@ class OdoCore:
 
     def stat(self):
         return dict(counts=dict(self.counts), odometer=self.odometer_text(), last_dt=round(self.last_dt, 2), n_received=self.n_received,
-                    n_processed=self.n_processed, tilt_deg=math.degrees(self.tilt_now), errors=self.errors, n_kf=self.n_kf, started=self.started)
+                    n_processed=self.n_processed, tilt_deg=math.degrees(self.tilt_now), errors=self.errors, n_kf=self.n_kf, started=self.started, vo_n=self.vo_n)
+
+    # ---- height from the direction of motion (the floor odometry cannot see stairs)
+    def height_step(self, g, R, step_h, hgt, reset=False):
+        """Corners tracked since a reference frame give the direction Mei moved from it.  With
+        the rotation of both frames known from the mouse, every tracked point says the
+        translation is perpendicular to d_ref x d_now (the plane of its two rays, weighted by
+        its parallax); the direction is the common perpendicular (RANSAC over pairs, then the
+        least-squares refine), its sign the floor's, and the height now is the height at the
+        reference plus the horizontal distance walked since times the direction's slope.  The
+        floor's step error scales the climb, it does not bias it.  The reference moves on when
+        1.5 m have been walked, the tracks thin out, or the chain breaks.
+        Returns (agreeing points, height now, outlier share) or None."""
+        Ho, Wo = g.shape; K = self.odo.K; Ki = self.odo.Ki if hasattr(self.odo, "Ki") else np.linalg.inv(K)
+        out = None; trk = self.trk
+        if trk is not None and not reset:
+            Hrot = K @ (R @ trk["R"].T) @ Ki                 # where the turn alone puts each point
+            guess = cv2.perspectiveTransform(trk["pts"].astype(np.float64), Hrot).astype(np.float32)
+            p1, st, err = cv2.calcOpticalFlowPyrLK(trk["g"], g, trk["pts"], guess, winSize=(21, 21), maxLevel=3, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                                                   criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03))
+            keep = np.zeros(len(trk["pts"]), bool)
+            if p1 is not None:
+                u1 = p1.reshape(-1, 2)
+                keep = (st.ravel() == 1) & (err.ravel() < 25) & (u1[:, 0] > 2) & (u1[:, 0] < Wo - 3) & (u1[:, 1] > 2) & (u1[:, 1] < Ho - 3)
+            if keep.sum() < 30:
+                trk = None
+            else:
+                trk["pts"] = p1[keep]; trk["ref"] = trk["ref"][keep]; trk["g"] = g; trk["R"] = R
+                trk["b"] = trk["b"] + np.asarray(step_h, np.float64)
+                base = float(np.hypot(*trk["b"]))
+                if base >= 0.5:                                       # enough baseline for the parallax to mean something
+                    u0 = trk["ref"].reshape(-1, 2).astype(np.float64); u1 = trk["pts"].reshape(-1, 2).astype(np.float64)
+                    d0 = (np.c_[u0, np.ones(len(u0))] @ Ki.T); d0 /= np.linalg.norm(d0, axis=1, keepdims=True); d0 = d0 @ trk["R_ref"]
+                    d1 = (np.c_[u1, np.ones(len(u1))] @ Ki.T); d1 /= np.linalg.norm(d1, axis=1, keepdims=True); d1 = d1 @ R
+                    n = np.cross(d0, d1)                              # |n| = sin(parallax): far points weigh little by themselves
+                    nn = np.linalg.norm(n, axis=1); ok = nn > math.sin(math.radians(0.5))
+                    if ok.sum() >= 12:
+                        n = n[ok]; thr = math.sin(math.radians(0.25))  # an angular error of a quarter degree in the rays
+                        rng = np.random.default_rng(len(n)); best_t = None; best_n = 0
+                        for _ in range(80):
+                            i, j = rng.choice(len(n), 2, replace=False)
+                            t = np.cross(n[i], n[j]); tn = np.linalg.norm(t)
+                            if tn < 1e-9:
+                                continue
+                            t /= tn; cnt = int((np.abs(n @ t) < thr).sum())
+                            if cnt > best_n:
+                                best_n, best_t = cnt, t
+                        if best_t is not None and best_n >= 20:
+                            inl = np.abs(n @ best_t) < thr
+                            w, v = np.linalg.eigh(n[inl].T @ n[inl]); t = v[:, 0]
+                            if t[0] * trk["b"][0] + t[2] * trk["b"][1] < 0:
+                                t = -t                                 # the floor says which way is forward
+                            th = math.hypot(t[0], t[2])
+                            if th > 0.77:                              # a climb under 40 degrees: steeper is a drop, a lift or a wrong answer
+                                out = (int(inl.sum()), float(trk["hgt_ref"] + base * t[1] / th), float(1.0 - inl.sum() / len(n)))
+                if base > 1.5:
+                    trk = None                                         # long enough: start a new reference here
+        if trk is None:                                                # a new reference frame: fresh corners
+            mask = self.odo.valid.astype(np.uint8) * 255
+            pts = cv2.goodFeaturesToTrack(g, maxCorners=300, qualityLevel=0.01, minDistance=9, mask=mask)
+            if pts is not None and len(pts) >= 30:
+                trk = dict(pts=pts.astype(np.float32), ref=pts.astype(np.float32).copy(), g=g, R=R, R_ref=R, b=np.zeros(2), hgt_ref=float(out[1] if out else hgt))
+        self.trk = trk
+        return out
 
     def command_thread(self):
         while True:
@@ -549,6 +614,7 @@ class OdoCore:
                 if hasattr(self.source, "pause_evt"):
                     self.source.pause_evt.set()
             elif m[0] == "resume":
+                self.resumed = True                              # the next frame starts a new chain
                 if hasattr(self.source, "pause_evt"):
                     self.source.pause_evt.clear()
             elif m[0] == "pitch0":
@@ -702,7 +768,8 @@ class OdoCore:
                 item, behind = self.next_frame(item, prev[0] if prev is not None else None)
             i, t_ns, bgr = item
             t_proc = time.time(); t_m0 = None
-            fast = behind > 0 or (prev is not None and (t_ns - prev[0]) * 1e-9 > 1.5 / max(self.args.fps, 1.0) and self.skip_old)
+            fast = behind > 0 or (prev is not None and (t_ns - prev[0]) * 1e-9 > 1.5 / max(self.args.fps, 1.0) and self.skip_old) \
+                or (self.last_proc > 0.4 and self.skip_old)
             self.inp.pump()
             if self.odo is None:
                 self.setup_odometry(bgr)
@@ -714,9 +781,10 @@ class OdoCore:
                 self.send_pitch(g1280, t_ns); n_since_vote = 0
             n_since_vote += 1
             yaw1, pitch1 = self.orientation(t_ns)
+            pos_prev = pos.copy()
             src = "start"; score = 1.0
-            if prev is not None and (t_ns - prev[0]) * 1e-9 > 2.0:
-                prev = None; src = "resume"                       # the capture was paused: no step across the gap
+            if prev is not None and self.resumed:
+                prev = None; src = "resume"; self.resumed = False  # the capture was paused (F9): no step across the gap
             if prev is not None:
                 t0, g0, _ = prev
                 yaw0, pitch0 = self.orientation(t0)
@@ -776,8 +844,19 @@ class OdoCore:
                         score = r["score"] if r else 0.0
                         pos = pos + key_step; src = "keys"
                 self.counts[src] = self.counts.get(src, 0) + 1
+            vo = None
+            if self.odo is not None and self.args.height_from_motion:
+                try:
+                    R1 = SP_rot_world_to_cam(float(yaw1), float(pitch1))
+                    vo = self.height_step(g, R1, (pos[0] - pos_prev[0], pos[1] - pos_prev[1]), hgt, reset=(src in ("start", "resume") or prev is None))
+                    if vo is not None and vo[0] >= 20 and vo[2] < 0.5:
+                        hgt = vo[1]
+                except Exception as e:
+                    self.errors += 1; self.trk = None
+            self.vo_n = vo[0] if vo else 0
             pose5 = [float(pos[0]), float(hgt), float(pos[1]), float(yaw1), float(pitch1)]
-            self.out.put(("rec", int(t_ns), pose5, src, float(score), int(i), float(self.tilt_now), round(time.time() - t_proc, 4)))
+            self.out.put(("rec", int(t_ns), pose5, src, float(score), int(i), float(self.tilt_now), round(time.time() - t_proc, 4),
+                          (vo[0], round(vo[1], 3), round(vo[2], 3)) if vo else None))
             self.n_processed += 1
             if behind <= 2 and time.time() - self.t_frame_sent >= self.frame_every:        # the newest view, for the viewer and the relocalizer
                 self.t_frame_sent = time.time()
@@ -798,7 +877,7 @@ class OdoCore:
                     self.errors += 1
             self.last_dt = (t_ns - prev[0]) * 1e-9 if prev is not None else 0.0
             prev = (t_ns, g, i)
-            tot = time.time() - t_proc; t_meas = (time.time() - t_m0) if t_m0 else 0.0
+            tot = time.time() - t_proc; t_meas = (time.time() - t_m0) if t_m0 else 0.0; self.last_proc = tot
             self.timing.append((tot, t_meas, (t_proc - t_ns * 1e-9) if not self.replay else 0.0, fast))
             if len(self.timing) > 60:
                 self.timing.pop(0)
@@ -837,6 +916,16 @@ def boost_process(level):
         return bool(k.SetPriorityClass(k.GetCurrentProcess(), {"above": 0x8000, "high": 0x80}[level]))
     except Exception:
         return False
+
+
+def SP_keyframe_cam(pose, cam_h, K):
+    import stereo_points as SP
+    return SP.keyframe_cam(pose, cam_h, K)
+
+
+def SP_rot_world_to_cam(yaw, pitch):
+    import stereo_points as SP
+    return SP.rot_world_to_cam(yaw, pitch)
 
 
 def odometry_process(args, md, cam_h, k_yaw, k_pitch, out_q, cmd_q):
@@ -884,7 +973,7 @@ class LiveMapper:
         self.pitch_q = queue.Queue(); self.valid1280 = None; self.K1280 = None
         # odometry state
         self.lock = threading.Lock()
-        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[], proc=[])
+        self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[], proc=[], vo_n=[], vo_y=[], vo_spread=[])
         self.counts = dict(floor=0, keys=0, still=0, blocked=0, resume=0)
         self.kf_frames = []               # indices into rec of the keyframes
         self.poses = []                   # keyframe poses written (x, 0, z, yaw, pitch)
@@ -926,10 +1015,11 @@ class LiveMapper:
                 continue
             kind = m[0]
             if kind == "rec":
-                _, t_ns, p5, src, score, fr, tilt, proc = m
+                _, t_ns, p5, src, score, fr, tilt, proc, vo = m
                 with self.lock:
                     for k, v in (("t_ns", t_ns), ("x", p5[0]), ("y", p5[1]), ("z", p5[2]), ("yaw", p5[3]), ("pitch", p5[4]),
-                                 ("source", src), ("score", score), ("frame", fr), ("tilt", tilt), ("proc", proc)):
+                                 ("source", src), ("score", score), ("frame", fr), ("tilt", tilt), ("proc", proc),
+                                 ("vo_n", vo[0] if vo else 0), ("vo_y", vo[1] if vo else None), ("vo_spread", vo[2] if vo else None)):
                         self.rec[k].append(v)
                     self.n_processed += 1
                 if src in moving:
@@ -1306,7 +1396,7 @@ class LiveMapper:
                     backlog=self.n_kf - self.kf_done, building=False, last_build_s=(time.time() - self.last_build_t) if self.last_build_t else None,
                     frames=f"{self.odo_stat.get('n_processed', self.n_processed)} of {self.odo_stat.get('n_received', 0)}", odometry=f"floor {c['floor']} · keys {c['keys']} · still {c['still']} · blocked {c['blocked']}",
                     pitch0=f"{math.degrees(self.pitch0):+.1f}° {'locked' if self.pitch_locked else f'({len(self.pitch_votes)} votes)'}",
-                    camera=f"{self.cam_h:.2f} m",
+                    camera=f"{self.cam_h:.2f} m", height_points=self.odo_stat.get("vo_n"),
                     odometer=self.odo_stat.get("odometer"), frame_gap_s=self.odo_stat.get("last_dt"), keyframe_backlog=(self.kf_backlog() or None), last_build=self.last_build_info,
                     reloc=self.reloc_text(),
                     workers=(f"{len(self.remote_active())} remote ({self.remote_done} done) + local ({self.local_done} done)" if self.remote_seen else f"local ({self.local_done} done)"),
@@ -1350,7 +1440,8 @@ class LiveMapper:
         x = np.array(r["x"]); z = np.array(r["z"])
         L = float(np.hypot(np.diff(x), np.diff(z)).sum()) if len(x) > 1 else 0.0
         (self.md / "odometry.json").write_text(json.dumps(dict(t_ns=r["t_ns"], x=r["x"], y=r["y"], z=r["z"], tilt=r["tilt"], yaw=r["yaw"], pitch=r["pitch"], source=r["source"],
-                                                                score=r["score"], stream_frame=r["frame"], proc_s=r["proc"], keyframes=kf, path_m=L, cam_h=self.cam_h,
+                                                                score=r["score"], stream_frame=r["frame"], proc_s=r["proc"], vo_n=r["vo_n"], vo_y=r["vo_y"], vo_spread=r["vo_spread"],
+                                                                keyframes=kf, path_m=L, cam_h=self.cam_h,
                                                                 pitch0_rad=self.pitch0, reloc=self.rec_reloc, live=True, source_dir=str(self.args.source)), indent=0))
         c = self.counts
         print(f"odometry: {len(x) - 1} steps, floor {c['floor']}, keys {c['keys']}, still {c['still']}, blocked {c['blocked']}; path {L:.1f} m; "
@@ -1464,6 +1555,7 @@ def main():
     ap.add_argument("--replay-speed", type=float, default=0.0, help="replay pacing: 0 as fast as possible, 1 real time")
     ap.add_argument("--tail", action="store_true", help="with --source <dir>: the cartographer is writing it now, start at its end")
     ap.add_argument("--max-frames", type=int, default=None, help="replay only this many frames")
+    ap.add_argument("--start-frame", type=int, default=0, help="replay from this stream frame")
     ap.add_argument("--replay-skip", type=int, default=1, help="replay every Nth frame (imitates the live odometer falling behind)")
     ap.add_argument("--realtime", action="store_true", help="replay at the recorded pace and drop frames the odometer cannot keep up with, exactly as the live capture does")
     ap.add_argument("--floor-max-dt", type=float, default=0.8, help="longer gaps between processed frames are bridged with the key log, not the floor (s)")
@@ -1489,6 +1581,7 @@ def main():
     ap.add_argument("--no-da", action="store_true", help="skip DepthAnything (keyframes without depth: no planes)")
     ap.add_argument("--no-planes", action="store_true", help="odometry and keyframes only")
     ap.add_argument("--reloc-every", type=float, default=1.0, help="seconds between relocalizations of the live frame against the mapped landmarks (0: none)")
+    ap.add_argument("--height-from-motion", action="store_true", help="height from the direction of motion seen by tracked corners (stairs); off until the pitch is known better than 1 deg: a 3 deg error drifts the height 5%% of the distance walked")
     ap.add_argument("--toggle-key", default="F9", help="key (as the input logger names it) that starts, pauses and resumes the capture from inside the game")
     ap.add_argument("--save-key", default="F10", help="key that saves and finishes (F10 also opens the game's menu, fine at the end)")
     ap.add_argument("--no-wait", action="store_true", help="start capturing at once instead of waiting for the key")

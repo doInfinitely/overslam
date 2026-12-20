@@ -32,9 +32,10 @@ def rot_cam_to_world(yaw, pitch):
 
 
 class Odometer:
-    def __init__(self, K, cam_h, valid, near=1.2, far=9.0, tile=24, blur=1.0, hp_sigma=3.0, min_tiles=6):
+    def __init__(self, K, cam_h, valid, near=1.2, far=9.0, tile=24, blur=1.0, hp_sigma=3.0, min_tiles=6, max_band_tiles=7):
         self.K = K; self.Ki = np.linalg.inv(K); self.cam_h = cam_h
         self.valid = valid; self.near = near; self.far = far
+        self.max_band = int(max_band_tiles) * int(tile)      # looking down, the floor fills the frame: score only the nearest rows (the cost is per row)
         self.tile = tile; self.blur = blur; self.hp_sigma = hp_sigma; self.min_tiles = min_tiles
         H, W = valid.shape
         self.H, self.W = H, W
@@ -97,6 +98,8 @@ class Odometer:
         rows = np.flatnonzero(floor.any(axis=1))
         if len(rows):
             r0 = int(rows[0]); r1 = min(self.H, r0 + ((int(rows[-1]) + 1 - r0 + self.tile - 1) // self.tile) * self.tile)
+            if r1 - r0 > self.max_band:
+                r0 = r1 - self.max_band
         else:
             r0 = r1 = 0
         R0 = rot_cam_to_world(yaw0, pitch0); R1 = rot_cam_to_world(yaw1, pitch1)

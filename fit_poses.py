@@ -2,9 +2,9 @@
 """Fit the keyframe poses to the landmarks: minimise the fit energy (fit_energy.py) by moving
 and turning Mei in the history.
 
-Each keyframe k gets a perturbation (dx, dz, dyaw) of its pose (dy too with --fit-y; the floor
-odometry measures the height directly, and fitting it let the floor drift); its landmarks ride with
-it rigidly, X = C_k' + R_k'^T x_cam, so the whole view of the keyframe moves as one.  The
+Each keyframe k gets a perturbation (dx, dy, dz, dyaw) of its pose (--no-y holds the heights); the
+vertical step prior is looser than the horizontal one because the floor odometry cannot see
+stairs; its landmarks ride with it rigidly, X = C_k' + R_k'^T x_cam, so the whole view of the keyframe moves as one.  The
 objective is
 
     F = sum over correspondences  rho(|X_k - X_j|)                      the fit energy
@@ -44,9 +44,10 @@ import fit_energy as FE
 
 
 class PoseFit:
-    def __init__(self, bank, corr, poses, cam_h, huber=0.5, w_rel=1.0, w_abs=0.0, sp=0.3, sy_deg=0.5, anchor=1e4, fit_y=True):
+    def __init__(self, bank, corr, poses, cam_h, huber=0.5, w_rel=1.0, w_abs=0.0, sp=0.3, sy_deg=0.5, anchor=1e4, fit_y=True, sp_y=1.0):
         self.bank = bank; self.P0 = np.asarray(poses, np.float64).copy(); self.n = len(self.P0); self.cam_h = float(cam_h)
         self.huber = float(huber); self.w_rel = float(w_rel); self.w_abs = float(w_abs); self.sp = float(sp); self.sy = math.radians(sy_deg)
+        self.sig = np.array([sp, sp_y, sp])          # the odometry's step is trusted less vertically: stairs do not show in the floor odometry
         self.anchor = float(anchor); self.fit_y = bool(fit_y)
         # landmarks of every keyframe in one array, with their owner
         ks = sorted(bank.kf); off = {}; xs = []; own = []; o = 0
@@ -95,9 +96,9 @@ class PoseFit:
             rot = np.c_[c_ * st[:, 0] + s_ * st[:, 2], st[:, 1], -s_ * st[:, 0] + c_ * st[:, 2]]
             r = (th2[1:, :3] - th2[:-1, :3]) + st - rot
             q = th2[1:, 3] - th2[:-1, 3]
-            F += self.w_rel * float((r ** 2).sum() / self.sp ** 2 + (q ** 2).sum() / self.sy ** 2)
+            F += self.w_rel * float(((r / self.sig) ** 2).sum() + (q ** 2).sum() / self.sy ** 2)
             if grad:
-                gr = 2 * self.w_rel * r / self.sp ** 2
+                gr = 2 * self.w_rel * r / self.sig ** 2
                 g[1:, :3] += gr; g[:-1, :3] -= gr
                 drot = np.c_[-s_ * st[:, 0] + c_ * st[:, 2], np.zeros(len(st)), -c_ * st[:, 0] - s_ * st[:, 2]]
                 g[:-1, 3] += -(gr * drot).sum(1)
@@ -150,7 +151,8 @@ def main():
     ap.add_argument("--fov", type=float, default=103.0); ap.add_argument("--cam-h", type=float, default=None)
     ap.add_argument("--huber", type=float, default=0.5); ap.add_argument("--w-rel", type=float, default=1.0); ap.add_argument("--w-abs", type=float, default=0.0)
     ap.add_argument("--step-sigma", type=float, default=0.3, help="odometry step uncertainty (m)"); ap.add_argument("--yaw-sigma", type=float, default=0.5, help="per step (deg)")
-    ap.add_argument("--fit-y", action="store_true", help="fit the heights too (default: held, the floor odometry measures them directly; on kr4 fitting them drifted the floor up 0.5 m)")
+    ap.add_argument("--no-y", action="store_true", help="hold the heights (default: fitted, with a looser step prior of --step-sigma-y)")
+    ap.add_argument("--step-sigma-y", type=float, default=1.0, help="vertical odometry step uncertainty (m): the floor odometry cannot see stairs")
     ap.add_argument("--iters", type=int, default=300)
     ap.add_argument("--min-inliers", type=int, default=8); ap.add_argument("--thr", type=float, default=1.5)
     a = ap.parse_args()
@@ -169,7 +171,7 @@ def main():
         print(f"  {len(corr)} keyframe pairs, {o:,} correspondences from {a.corr}")
     else:
         corr, _ = FE.build_correspondences(bank, P, thr=a.thr, min_inl=a.min_inliers)
-    fit = PoseFit(bank, corr, P, cam_h, huber=a.huber, w_rel=a.w_rel, w_abs=a.w_abs, sp=a.step_sigma, sy_deg=a.yaw_sigma, fit_y=a.fit_y)
+    fit = PoseFit(bank, corr, P, cam_h, huber=a.huber, w_rel=a.w_rel, w_abs=a.w_abs, sp=a.step_sigma, sy_deg=a.yaw_sigma, fit_y=not a.no_y, sp_y=a.step_sigma_y)
     Pf, th, info, hist = fit.fit(maxiter=a.iters)
     mv = np.hypot(th[:, 0], th[:, 2]); print(f"  pose changes: horizontal median {np.median(mv):.2f} m, max {mv.max():.2f} m (keyframe {int(np.argmax(mv))}); "
                                            f"height max {np.abs(th[:, 1]).max():.2f} m; yaw median {math.degrees(np.median(np.abs(th[:, 3]))):.2f}°, max {math.degrees(np.abs(th[:, 3]).max()):.2f}°")
