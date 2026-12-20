@@ -797,8 +797,8 @@ class OdoCore:
                             cos_k = float((r["t"][0] * kd[0] + r["t"][2] * kd[1]) / max(kn * math.hypot(r["t"][0], r["t"][2]), 1e-9)) if kn > 1e-6 else 1.0
                             vo = dict(n=r["n"], out=1.0 - r["inl"], t=r["t"], slope=r["slope"], d_med=r["d_med"], cos_k=cos_k)
                     # the whole frame agrees on one epipole: strong (a player sliding along a bannister moves well off the key direction,
-                    # so the keys only need to agree within 45 degrees); enough of it does: good (within 30 degrees)
-                    strong = vo is not None and vo["cos_k"] > math.cos(math.radians(45)) and vo["out"] <= 0.25 and vo["d_med"] <= 1.5
+                    # so the keys only need to agree within 45 degrees; a near bus in a turn gave 20% outliers at 1.4-1.5 px and a false 0.4 m step, while real stair frames sit at 0.5-1.0 px, hence the 1 px residual); enough of it does: good (within 30 degrees)
+                    strong = vo is not None and vo["cos_k"] > math.cos(math.radians(45)) and vo["out"] <= 0.25 and vo["d_med"] <= 1.0
                     good = strong or (vo is not None and vo["cos_k"] > math.cos(math.radians(30)) and vo["out"] <= 0.4 and vo["d_med"] <= 3.0)
                     if vo is not None:
                         vo["agree"] = vo["cos_k"] > math.cos(math.radians(45))
