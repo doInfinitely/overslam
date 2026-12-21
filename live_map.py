@@ -721,7 +721,7 @@ class OdoCore:
                 self.send_pitch(g1280, t_ns); n_since_vote = 0
             n_since_vote += 1
             yaw1, pitch1 = self.orientation(t_ns)
-            pos_prev = pos.copy(); hgt_prev = hgt; key_len = 0.0; kdir = np.zeros(2)
+            pos_prev = pos.copy(); hgt_prev = hgt; key_len = 0.0; kdir = np.zeros(2); tilt_dh = 0.0
             src = "start"; score = 1.0
             if prev is not None and self.resumed:
                 prev = None; src = "resume"; self.resumed = False  # the capture was paused (F9): no step across the gap
@@ -770,7 +770,7 @@ class OdoCore:
                         if abs(r["fwd"]) < 0.05 and abs(r["lat"]) < 0.05:
                             src = "blocked"
                         else:
-                            if self.args.tilt_margin > 0 and abs(r["fwd"]) >= 0.3 and r["score"] >= 0.4 and not fast:
+                            if self.args.tilt_margin > 0 and abs(r["fwd"]) >= 0.6 and r["score"] >= 0.4 and not fast:   # a short step cannot tell a tilted floor from a level one (15 fps: 0.37 m steps voted 5 deg on flat streets)
                                 self.n_tilt += 1
                                 if self.n_tilt % max(1, self.args.tilt_every) == 0:
                                     t_best, s_best, s_level = self.odo.tilt_test(g0, g, yaw0, pitch0, yaw1, pitch1, r["fwd"], r["lat"])
@@ -779,7 +779,8 @@ class OdoCore:
                                     if len(self.tilt_hist) == 3:
                                         self.tilt_now = float(np.median(self.tilt_hist))
                             ct, stt = math.cos(self.tilt_now), math.sin(self.tilt_now)
-                            pos = pos + self.odo_scale * (ct * r["fwd"] * fwd_w + r["lat"] * right_w); hgt += self.odo_scale * r["fwd"] * stt; src = "floor"
+                            tilt_dh = self.odo_scale * r["fwd"] * stt                         # provisional: the flow below may veto it
+                            pos = pos + self.odo_scale * (ct * r["fwd"] * fwd_w + r["lat"] * right_w); hgt += tilt_dh; src = "floor"
                     else:
                         score = r["score"] if r else 0.0
                         pos = pos + key_step; src = "keys"
@@ -787,6 +788,7 @@ class OdoCore:
             if self.odo is not None and self.args.motion_height:
                 try:
                     R1 = SP_rot_world_to_cam(float(yaw1), float(pitch1))
+                    tilt_dh_ = tilt_dh
                     # the direction of this step from the dense flow against the previous frame (rotation from the mouse, no depth)
                     vo = None
                     if self.g_prev is not None and self.R_prev is not None and key_len > 0.02 and src not in ("start", "resume"):
@@ -803,6 +805,9 @@ class OdoCore:
                     if vo is not None:
                         vo["agree"] = vo["cos_k"] > math.cos(math.radians(45))
                     slope = vo["slope"] if good else None
+                    if good and abs(slope) < 0.1 and tilt_dh_ != 0.0:
+                        hgt -= tilt_dh_; tilt_dh = 0.0                                       # the flow saw level ground: the floor's tilt vote was wrong (kr6: +5.2 deg on every heading, 6 m of drift)
+                        self.tilt_now = 0.0; self.tilt_hist = []
                     now_s = time.time() if not self.replay else t_ns * 1e-9
                     # stairs (or a ramp, a curb): a strong solve steeper than 8.5 degrees enters the mode on its own; a merely good one
                     # needs the previous solve to agree within 0.2; a good solve flatter than 0.1 leaves it; without a solve
