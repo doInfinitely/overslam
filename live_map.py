@@ -8,7 +8,7 @@
   (F10 also opens the game's menu, which is fine once you are done).
 
 What runs, and where:
-  capture      the screen at --fps (6) -> maps/<map>/stream/ (the cartographer's --save-stream layout)
+  capture      the screen at --fps (15) -> maps/<map>/stream/ (the cartographer's --save-stream layout)
   orientation  yaw and pitch integrated from the mouse log; yaw 0 = where Mei looked at the first
                frame; the starting pitch from the lean of vertical edges in the first frames,
                nudged by them afterwards
@@ -214,7 +214,7 @@ class InputTail:
 class ScreenSource(threading.Thread):
     """Grabs the screen at fps, saves stream/sNNNNNN.jpg + stream.jsonl, queues (i, t_ns, bgr)."""
 
-    def __init__(self, out_dir: Path, q, fps=6.0, width=1280, jpeg_q=85, min_free_gb=10.0):
+    def __init__(self, out_dir: Path, q, fps=15.0, width=1280, jpeg_q=85, min_free_gb=10.0):
         super().__init__(daemon=True, name="screen")
         self.out_dir = Path(out_dir); self.q = q; self.fps = fps; self.width = width; self.jpeg_q = jpeg_q
         self.stop_evt = threading.Event(); self.pause_evt = threading.Event(); self.n = 0; self.done = False
@@ -1550,7 +1550,8 @@ def main():
     ap.add_argument("--floor-max-dt", type=float, default=0.8, help="longer gaps between processed frames are bridged with the key log, not the floor (s)")
     ap.add_argument("--floor-window", type=float, default=0.5, help="search the floor this far (m) either side of the step the keys predict, plus a zero-motion test; 0 scans the whole range like stream_map")
     ap.add_argument("--floor-max-step", type=float, default=3.0, help="the floor search never looks farther than this per step (m); a periodic floor matches the wrong repeat beyond it")
-    ap.add_argument("--fps", type=float, default=6.0); ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--fps", type=float, default=15.0, help="capture rate; 15 since 2026-12-20 (6 before: at 5.5 m/s that is 0.9 m between frames, too far for dense matching and for stairs at a glance). The odometry processes what it can and skips to the newest frame when behind; the stream on disk keeps every frame (~13 GB/h at 15 fps, --min-free-gb guards the drive)")
+    ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--min-free-gb", type=float, default=10.0, help="stop saving stream frames when the map drive has less than this free (the mapping goes on)")
     ap.add_argument("--idle-pause-min", type=float, default=20.0, help="pause the capture by itself after this many minutes without a move key (0: never)")
     ap.add_argument("--fov", type=float, default=103.0)
