@@ -24,6 +24,8 @@ def main():
     ap.add_argument("--map", required=True); ap.add_argument("--maps-dir", default="/mnt/d/maps"); ap.add_argument("--poses", default="burst_poses.npy")
     ap.add_argument("--width", type=int, default=640); ap.add_argument("--fov", type=float, default=103.0); ap.add_argument("--cam-h", type=float, default=None); ap.add_argument("--out", required=True)
     ap.add_argument("--gun-grow", type=int, default=16)
+    ap.add_argument("--frames", default=None, help="a:b stream-frame range: export every stream frame in it (poses from --frame-poses, depth from DepthAnything run here) instead of the keyframes")
+    ap.add_argument("--stream-dir", default=None); ap.add_argument("--frame-poses", default="odometry_fit.json"); ap.add_argument("--frame-step", type=int, default=1)
     a = ap.parse_args()
     md = Path(a.maps_dir) / a.map; out = Path(a.out); (out / "images").mkdir(parents=True, exist_ok=True)
     cam_h = a.cam_h if a.cam_h is not None else G.camera_height(md)
@@ -36,6 +38,8 @@ def main():
     valid = ~Odometer.widen_mask(masked, int(round(a.gun_grow * W / 1280)))
     cv2.imwrite(str(out / "mask.png"), (valid * 255).astype(np.uint8))
     viewmats = []; names = []; cams = []
+    if a.frames:
+        export_stream(a, md, out, W, H, K, cam_h); return
     # OpenCV camera: columns of R_cw are the camera axes in the world (plane_model.cam_to_world); world->cam is its transpose
     for b in range(len(P)):
         f = md / "frames" / f"burst_{b:04d}" / "f00.jpg"
@@ -77,6 +81,51 @@ def main():
     pts = np.vstack(pts); cols = np.vstack(cols)
     np.savez(out / "dataset.npz", K=K, width=W, height=H, viewmats=viewmats, names=np.array(names), cams=cams, points=pts.astype(np.float32), point_colors=cols.astype(np.uint8), cam_h=cam_h)
     print(f"{len(names)} keyframes at {W}x{H}, {len(pts):,} initial points (x {pts[:, 0].min():.0f}..{pts[:, 0].max():.0f}, y {pts[:, 1].min():.1f}..{pts[:, 1].max():.1f}, z {pts[:, 2].min():.0f}..{pts[:, 2].max():.0f}) -> {out}")
+
+
+def export_stream(a, md, out, W, H, K, cam_h):
+    """Every stream frame in --frames: image, pose from the per-frame path, DepthAnything depth computed here."""
+    import stream_map as SM
+    from stereo_points import rot_world_to_cam
+    lo, hi = (int(v) for v in a.frames.split(":")); fp = json.loads((md / a.frame_poses).read_text()); by = {int(s): i for i, s in enumerate(fp["stream_frame"])}
+    da = SM.DA(); P = np.load(md / "burst_poses.npy"); odo = json.loads((md / "odometry.json").read_text()); kf_sf = [odo["stream_frame"][i] for i in odo["keyframes"]]
+    viewmats = []; names = []; cams = []; depths = []
+    for fr in range(lo, hi + 1, a.frame_step):
+        if fr not in by:
+            continue
+        i = by[fr]; f = Path(a.stream_dir) / f"s{fr:06d}.jpg"; im = cv2.imread(str(f))
+        if im is None:
+            continue
+        small = cv2.resize(im, (W, H), interpolation=cv2.INTER_AREA); name = f"fr_{fr:06d}.jpg"; cv2.imwrite(str(out / "images" / name), small, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        yaw, pitch = float(fp["yaw"][i]), float(fp["pitch"][i])
+        Rcw = np.stack([PM.cam_to_world(e, yaw, pitch) for e in np.eye(3)], 1); C = np.array([fp["x"][i], cam_h + fp["y"][i], fp["z"][i]])
+        M = np.eye(4); M[:3, :3] = Rcw.T; M[:3, 3] = -Rcw.T @ C; viewmats.append(M); names.append(name); cams.append(C)
+        raw = cv2.resize(da.raw(small), (W, H), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        fit = G.fit_floor_disparity(raw, K, cam_h=cam_h, step=4, pitch=pitch, min_pts=100)
+        z = np.full((H, W), np.nan, np.float32)
+        if fit is not None:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                z = fit["a"] / (raw - fit["b"])
+            z[(z < 0.3) | (z > 60) | ~np.isfinite(z)] = np.nan
+        depths.append(z.astype(np.float16))
+    cams = np.array(cams)
+    # seeds: the SIFT points of the keyframes inside the range, placed with the keyframe poses
+    pts = []; cols = []
+    for b, sfb in enumerate(kf_sf):
+        if not (lo <= sfb <= hi):
+            continue
+        sp = md / "frames" / f"burst_{b:04d}" / "stereo.npz"
+        if not sp.exists():
+            continue
+        z = np.load(sp); xc = z["xc"].astype(np.float64)
+        if len(xc) == 0:
+            continue
+        R = rot_world_to_cam(float(P[b, 3]), float(P[b, 4])); Cb = np.array([P[b, 0], cam_h + P[b, 1], P[b, 2]]); X = Cb + xc @ R; ok = (xc[:, 2] > 0.5) & (xc[:, 2] < 40)
+        pts.append(X[ok]); cols.append(np.full((ok.sum(), 3), 128, np.uint8))
+    pts = np.vstack(pts) if pts else np.zeros((0, 3)); cols = np.vstack(cols) if cols else np.zeros((0, 3), np.uint8)
+    np.savez(out / "dataset.npz", K=K, width=W, height=H, viewmats=np.array(viewmats), names=np.array(names), cams=cams, points=pts.astype(np.float32), point_colors=cols, cam_h=cam_h)
+    np.save(out / "depths.npy", np.stack(depths))
+    print(f"{len(names)} stream frames {lo}..{hi} at {W}x{H}, {len(pts):,} seed points, depth for {int(np.isfinite(np.stack(depths)[:, ::8, ::8]).any(axis=(1, 2)).sum())} frames -> {out}")
 
 
 if __name__ == "__main__":

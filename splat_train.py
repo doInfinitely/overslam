@@ -49,13 +49,21 @@ def main():
     ap.add_argument("--grow-grad2d", type=float, default=0.0002)
     ap.add_argument("--subset", default=None, help="a:b keyframe index range to train on (one pass, for consistency tests)")
     ap.add_argument("--depth-weight", type=float, default=0.0, help="weight of an L1 term on log expected depth against the dataset's depth maps (0 = off)")
+    ap.add_argument("--floater-every", type=int, default=0, help="turntable's floater suppression: every N iterations, a Gaussian that sits in front of the depth map's surface (closer than --floater-margin of it) in more than --floater-frac of the views that see it is removed (0 = off)")
+    ap.add_argument("--floater-frac", type=float, default=0.3); ap.add_argument("--floater-margin", type=float, default=0.7)
     a = ap.parse_args()
     dev = "cuda"; data = Path(a.data); out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     D = np.load(data / "dataset.npz"); K0 = torch.tensor(D["K"], dtype=torch.float32, device=dev); W = int(D["width"]); H = int(D["height"])
     views = torch.tensor(D["viewmats"], dtype=torch.float32, device=dev); names = list(D["names"]); cams = D["cams"]
     mask = torch.tensor(cv2.imread(str(data / "mask.png"), 0) > 0, device=dev).float()[..., None]
-    imgs = torch.stack([torch.tensor(cv2.imread(str(data / "images" / n))[..., ::-1].copy(), device=dev).float() / 255.0 for n in names])
-    depths = torch.tensor(np.load(data / "depths.npy").astype(np.float32), device=dev) if a.depth_weight > 0 and (data / "depths.npy").exists() else None
+    imgs_u8 = torch.stack([torch.tensor(cv2.imread(str(data / "images" / n))[..., ::-1].copy(), device=dev) for n in names])              # uint8 on the GPU: 2,000 frames fit
+    class _Imgs:
+        def __getitem__(self, i):
+            return imgs_u8[i].float() / 255.0
+        def __len__(self):
+            return len(imgs_u8)
+    imgs = _Imgs()
+    depths = torch.tensor(np.load(data / "depths.npy"), device=dev) if a.depth_weight > 0 and (data / "depths.npy").exists() else None            # float16 as stored
     n = len(names); hold = np.zeros(n, bool); hold[::a.holdout_every] = True
     use = np.ones(n, bool)
     if a.subset:
@@ -65,6 +73,19 @@ def main():
         hold_idx = train_idx[:4]
     # initial Gaussians: the SIFT points (and optionally a grid along the path)
     pts = torch.tensor(D["points"], dtype=torch.float32, device=dev); cols = torch.tensor(D["point_colors"], dtype=torch.float32, device=dev) / 255.0
+    if len(pts) < 1000 and (data / "depths.npy").exists():
+        # no triangulated points (a replay without planes): seed from the depth maps, 60 random pixels per view
+        dz = np.load(data / "depths.npy").astype(np.float32); Ki = np.linalg.inv(D["K"]); seeds = []; scol = []
+        rs = np.random.default_rng(0); ims_np = imgs_u8.cpu().numpy()
+        for i in range(n):
+            ok = np.isfinite(dz[i]) & (cv2.imread(str(data / "mask.png"), 0) > 0); ys, xs = np.nonzero(ok)
+            if len(ys) < 60:
+                continue
+            sel = rs.choice(len(ys), 60, replace=False); u = xs[sel]; v = ys[sel]; z = dz[i][v, u]
+            Xc = (np.c_[u, v, np.ones(60)] @ Ki.T) * z[:, None]; M = D["viewmats"][i]; Xw = (Xc - M[:3, 3]) @ M[:3, :3]
+            seeds.append(Xw); scol.append(ims_np[i][v, u])
+        pts = torch.tensor(np.vstack(seeds), dtype=torch.float32, device=dev); cols = torch.tensor(np.vstack(scol), dtype=torch.float32, device=dev) / 255.0
+        print(f"seeded {len(pts):,} Gaussians from the depth maps")
     if a.subset:
         Csub = torch.tensor(cams[use], dtype=torch.float32, device=dev); keep = torch.cdist(pts, Csub).min(1).values < 25.0; pts = pts[keep]; cols = cols[keep]
     if a.grid > 0:
@@ -119,7 +140,7 @@ def main():
         l1 = (torch.abs(rgb - gt) * mask).sum() / (mask.sum() * 3); ls = 1.0 - ssim(rgb * mask, gt * mask)
         loss = 0.8 * l1 + 0.2 * ls
         if depths is not None:
-            dz = depths[i]; ok = torch.isfinite(dz) & (mask[..., 0] > 0) & (alpha[..., 0] > 0.5) & (img[..., 3] > 0.3)
+            dz = depths[i].float(); ok = torch.isfinite(dz) & (mask[..., 0] > 0) & (alpha[..., 0] > 0.5) & (img[..., 3] > 0.3)
             if ok.sum() > 1000:
                 loss = loss + a.depth_weight * torch.abs(torch.log(img[..., 3][ok]) - torch.log(dz[ok])).mean()
         loss.backward()
@@ -132,6 +153,22 @@ def main():
             pose_opt.zero_grad(set_to_none=True)
         if len(params["means"]) > a.max_gauss:
             strategy.refine_stop_iter = it                                               # stop growing
+        if a.floater_every and depths is not None and it > 0 and it % a.floater_every == 0 and it < int(a.iters * 0.9):
+            with torch.no_grad():
+                M = params["means"]; Ng = len(M); seen = torch.zeros(Ng, device=dev); front = torch.zeros(Ng, device=dev)
+                sample = rng.choice(train_idx, min(80, len(train_idx)), replace=False)
+                for j in sample:
+                    vm = views[int(j)]
+                    if a.pose_opt:
+                        vm = se3(cam_rot[int(j)], cam_tr[int(j)]) @ vm
+                    Xc = M @ vm[:3, :3].T + vm[:3, 3]; z = Xc[:, 2]; ok = z > 0.3
+                    u = Xc[:, 0] / torch.where(ok, z, torch.ones_like(z)) * K0[0, 0] + K0[0, 2]; v = Xc[:, 1] / torch.where(ok, z, torch.ones_like(z)) * K0[1, 1] + K0[1, 2]
+                    ok &= (u >= 0) & (u < W - 1) & (v >= 0) & (v < H - 1)
+                    dz = depths[int(j)][v.clamp(0, H - 1).long(), u.clamp(0, W - 1).long()].float(); okd = ok & torch.isfinite(dz) & (mask[..., 0][v.clamp(0, H - 1).long(), u.clamp(0, W - 1).long()] > 0)
+                    seen += okd.float(); front += (okd & (z < a.floater_margin * dz)).float()
+                fl = (seen >= 3) & (front / seen.clamp(min=1) > a.floater_frac)
+                params["opacities"].data[fl] = -10.0                                        # gone at the next prune
+                print(f"  iter {it}: floater suppression removed {int(fl.sum()):,} of {Ng:,} Gaussians", flush=True)
         if it % 500 == 0 or it == a.iters - 1:
             with torch.no_grad():
                 ps = []
