@@ -37,6 +37,8 @@ def main():
     ap.add_argument("--map", required=True); ap.add_argument("--maps-dir", default="/mnt/d/maps"); ap.add_argument("--out", required=True, help="map folder to write (planes_world.npz + the small files)")
     ap.add_argument("--rel", type=float, default=0.15); ap.add_argument("--abs", type=float, default=0.3); ap.add_argument("--votes", type=int, default=2); ap.add_argument("--min-tiles", type=int, default=30)
     ap.add_argument("--reach", type=float, default=15.0); ap.add_argument("--cam-h", type=float, default=None); ap.add_argument("--fov", type=float, default=103.0)
+    ap.add_argument("--da-weight", type=float, default=0.35, help="a witness pixel with no fitted sheet (DepthAnything alone) counts this much of a vote; a dark bus reads 3x too deep in some views")
+    ap.add_argument("--votes-exact", type=float, default=3.0, help="weighted contradictions needed against a tile placed by contact or stereo (quality 2/3)")
     a = ap.parse_args()
     md = Path(a.maps_dir) / a.map; out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     cam_h = a.cam_h if a.cam_h is not None else G.camera_height(md)
@@ -46,20 +48,21 @@ def main():
     def R_cw(yaw, pitch):
         return np.stack([PM.cam_to_world(e, yaw, pitch) for e in np.eye(3)], 1)
     cen = q.mean(1); n_t = len(cen)
-    contra = np.zeros(n_t, np.int16); support = np.zeros(n_t, np.int16)
+    contra = np.zeros(n_t, np.float32); support = np.zeros(n_t, np.float32)
     last_cam = np.full((n_t, 3), np.nan)                           # the last contradicting camera, for the distinct-viewpoint rule
     distinct = np.zeros(n_t, np.int16)
     for b in range(len(P)):
         cache = md / "planes_cache" / f"burst_{b:04d}.npz"; dz = md / "frames" / f"burst_{b:04d}" / "depth.npz"
         if not dz.exists():
             continue
-        depth = np.full((Ho, Wo), np.nan, np.float32)
+        depth = np.full((Ho, Wo), np.nan, np.float32); has_sheet = np.zeros((Ho, Wo), bool)
         if cache.exists():
             qc = np.load(cache, allow_pickle=True)["quads_cam"].astype(np.float64); zc = qc[:, :, 2].mean(1)
             u = qc[:, :, 0] / np.maximum(qc[:, :, 2], 1e-6) * f + Wo / 2; v = qc[:, :, 1] / np.maximum(qc[:, :, 2], 1e-6) * f + Ho / 2
             for i in np.argsort(-zc):
                 if zc[i] > 0.2:
                     cv2.fillConvexPoly(depth, np.round(np.c_[u[i], v[i]]).astype(np.int32).reshape(-1, 1, 2), float(zc[i]))
+            has_sheet = np.isfinite(depth)
         raw = cv2.resize(G.apply_da_recon(md, b, np.load(dz)["da_raw"].astype(np.float32)), (Wo, Ho), interpolation=cv2.INTER_AREA)
         fit = G.fit_floor_disparity(raw, K, cam_h=cam_h, step=4, pitch=float(P[b, 4]), min_pts=100)
         if fit is not None:
@@ -76,15 +79,19 @@ def main():
         ok &= (uu >= 1) & (uu < Wo - 1) & (vv >= 1) & (vv < Ho - 1)
         if not ok.any():
             continue
-        zs = depth[np.round(vv[ok]).astype(int), np.round(uu[ok]).astype(int)]; fin = np.isfinite(zs); ii = idx[ok]; zk = z[ok]
+        pr, pc = np.round(vv[ok]).astype(int), np.round(uu[ok]).astype(int)
+        zs = depth[pr, pc]; fin = np.isfinite(zs); ii = idx[ok]; zk = z[ok]
+        wgt = np.where(has_sheet[pr, pc], 1.0, a.da_weight).astype(np.float32)        # a fitted sheet is evidence; a bare depth pixel is a guess
         through = fin & (zs > zk * (1 + a.rel) + a.abs); at = fin & (np.abs(zs - zk) < a.rel * zk + a.abs)
         t_idx = ii[through]
-        contra[t_idx] += 1; support[ii[at]] += 1
+        np.add.at(contra, t_idx, wgt[through]); np.add.at(support, ii[at], wgt[at])
         far = ~np.isfinite(last_cam[t_idx, 0]) | (np.linalg.norm(last_cam[t_idx] - C, axis=1) > 1.0)
         distinct[t_idx[far]] += 1; last_cam[t_idx[far]] = C
         if (b + 1) % 50 == 0:
             print(f"  {b + 1}/{len(P)} keyframes witnessed", flush=True)
-    cull = (distinct >= a.votes) & (contra > support)
+    exact = S[gid, 7] >= 2
+    need = np.where(exact, a.votes_exact, float(a.votes))
+    cull = (distinct >= a.votes) & (contra >= need) & (contra > support)
     keep = ~cull
     # prune surfaces left with too little
     counts = np.bincount(gid[keep], minlength=len(S)); keep &= counts[gid] >= a.min_tiles
