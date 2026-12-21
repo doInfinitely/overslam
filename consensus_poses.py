@@ -48,6 +48,9 @@ def main():
     ap.add_argument("--w-colour", type=float, default=0.3); ap.add_argument("--step-sigma", type=float, default=0.3, help="odometry prior: metres per keyframe step"); ap.add_argument("--rot-sigma-deg", type=float, default=1.0)
     ap.add_argument("--scale-sigma", type=float, default=0.1, help="prior on the per-keyframe log depth scale")
     ap.add_argument("--fix-scale", action="store_true", help="no per-keyframe depth scale")
+    ap.add_argument("--grid", action="store_true", help="the user's formulation: points fill space (uniform in a corridor around the path) rather than lying on claimed surfaces; every view that has a point in its frustum votes free / occupied / hidden with soft votes, and the loss is the Bernoulli disagreement of the occupancy votes plus the colour variance among the occupied voters")
+    ap.add_argument("--grid-radius", type=float, default=10.0); ap.add_argument("--grid-pts", type=int, default=24000); ap.add_argument("--soft", type=float, default=0.15, help="softness of the votes (m)")
+    ap.add_argument("--grid-views", type=int, default=32, help="candidate views per grid point (the nearest cameras)")
     a = ap.parse_args()
     dev = "cuda"; data = Path(a.data); t0 = time.time()
     D = np.load(data / "dataset.npz"); K = torch.tensor(D["K"], dtype=torch.float32, device=dev); W = int(D["width"]); H = int(D["height"])
@@ -119,18 +122,68 @@ def main():
                 dc = (cj - c_k[None]).abs().sum(-1)[near]
                 col_tot = col_tot + F.huber_loss(dc, torch.zeros_like(dc), delta=0.2, reduction="sum"); n_col += int(near.sum())
         return occ_tot, col_tot, n_occ, n_col
+    def grid_terms(X, M, sc, n_views=None):
+        n_views = n_views or a.grid_views
+        """X: (P,3) world points.  For each point, the views whose cameras are within reach and that see it vote."""
+        P_ = len(X)
+        # candidate views per point: the n_views cameras nearest to it
+        dcam = torch.cdist(X, cams0); cand = torch.topk(dcam, k=min(n_views, n), largest=False).indices           # (P,J)
+        J = cand.shape[1]
+        Mv = M[cand]                                                                                              # (P,J,4,4)
+        Xc = torch.einsum("pjab,pb->pja", Mv[:, :, :3, :3], X) + Mv[:, :, :3, 3]                                 # (P,J,3)
+        z = Xc[..., 2]; ok = (z > 0.3) & (torch.gather(dcam, 1, cand) < a.reach)
+        u = Xc[..., 0] / torch.where(ok, z, torch.ones_like(z)) * fx + cx; v = Xc[..., 1] / torch.where(ok, z, torch.ones_like(z)) * fy + cy
+        ok = ok & (u > 1) & (u < W - 2) & (v > 1) & (v < H - 2)
+        # sample each view's depth, validity and colour at the landing pixels: group by view to use grid_sample per view
+        dj = torch.zeros(P_, J, device=dev); vj = torch.zeros(P_, J, device=dev); cj = torch.zeros(P_, J, 3, device=dev)
+        flat_view = cand.reshape(-1); flat_u = u.reshape(-1); flat_v = v.reshape(-1); flat_ok = ok.reshape(-1)
+        for view in torch.unique(flat_view[flat_ok]).tolist():
+            m = (flat_view == view) & flat_ok
+            uv = torch.stack([flat_u[m], flat_v[m]], 1); g = torch.stack([uv[:, 0] / (W - 1) * 2 - 1, uv[:, 1] / (H - 1) * 2 - 1], -1)[None, None]
+            d_ = F.grid_sample(depths_f[view][None], g, mode="bilinear", align_corners=True)[0, 0, 0] * sc[view]
+            v_ = F.grid_sample(dval_f[view][None], g, mode="bilinear", align_corners=True)[0, 0, 0]
+            c_ = F.grid_sample(imgs[view][None], g, mode="bilinear", align_corners=True)[0, :, 0].T
+            idx = torch.nonzero(m, as_tuple=True)[0]
+            dj.view(-1)[idx] = d_; vj.view(-1)[idx] = v_; cj.view(-1, 3)[idx] = c_
+        voter = ok & (vj > 0.99)
+        s = dj - z                                                                                                 # + : the view's surface lies beyond the point (free), 0 : at it, - : hidden
+        occ = torch.exp(-(s / a.soft) ** 2)                                                                       # soft occupied vote
+        free = torch.sigmoid((s - a.trunc) / a.soft)                                                              # soft free vote
+        hidden = torch.sigmoid((-s - a.trunc) / a.soft)                                                           # no vote
+        w = voter.float() * (1 - hidden)
+        votes = w.sum(1); p_occ = (w * occ).sum(1) / votes.clamp(min=1e-6)
+        has = votes >= 2.0
+        dis_occ = (p_occ * (1 - p_occ))[has].sum()                                                                # Bernoulli disagreement per point
+        wo = w * occ; wsum = wo.sum(1, keepdim=True).clamp(min=1e-6); mean_c = (wo[..., None] * cj).sum(1, keepdim=True) / wsum[..., None]
+        var_c = (wo[..., None] * (cj - mean_c) ** 2).sum((1, 2)) / wsum[:, 0]
+        dis_col = var_c[has & (wo.sum(1) >= 1.5)].sum()
+        return dis_occ, dis_col, int(has.sum()), int((has & (wo.sum(1) >= 1.5)).sum())
+    corridor = None
+    if a.grid:
+        lo_c = cams0.min(0).values - torch.tensor([a.grid_radius, 2.0, a.grid_radius], device=dev); hi_c = cams0.max(0).values + torch.tensor([a.grid_radius, 8.0, a.grid_radius], device=dev)
+        def draw_grid(P_):
+            X = lo_c + torch.rand(P_ * 3, 3, device=dev) * (hi_c - lo_c)
+            d = torch.cdist(X, cams0).min(1).values; return X[d < a.grid_radius][:P_]
+        eval_grid = draw_grid(60000)
     def prior(sc):
         dt = tr[1:] - tr[:-1]; dr = rot[1:] - rot[:-1]
         return (dt ** 2).sum() / a.step_sigma ** 2 + (dr ** 2).sum() / math.radians(a.rot_sigma_deg) ** 2 + (torch.log(sc) ** 2).sum() / a.scale_sigma ** 2 + (tr[0] ** 2).sum() * 1e4 + (rot[0] ** 2).sum() * 1e4
     def evaluate(tag):
         with torch.no_grad():
-            M = viewmats(); sc = torch.exp(lsc); o, c, no, nc = terms([k for k, _ in eval_src], [p for _, p in eval_src], M, sc)
+            M = viewmats(); sc = torch.exp(lsc)
+            if a.grid:
+                o, c, no, nc = grid_terms(eval_grid, M, sc)
+            else:
+                o, c, no, nc = terms([k for k, _ in eval_src], [p for _, p in eval_src], M, sc)
             print(f"  {tag}: occupancy disagreement {float(o) / max(no, 1):.4f} per pair ({no:,} pairs), colour disagreement {float(c) / max(nc, 1):.4f} ({nc:,}); pose moves: translation median {float(tr.norm(dim=1).median()):.2f} m max {float(tr.norm(dim=1).max()):.2f}, rotation median {math.degrees(float(rot.norm(dim=1).median())):.2f} deg; depth scale p10/p90 {float(sc.quantile(0.1)):.3f}/{float(sc.quantile(0.9)):.3f}", flush=True)
     evaluate("before")
     for it in range(a.iters):
         ks = rng.choice(n, a.sources, replace=False).tolist(); pxs = [draw(k, a.pts) for k in ks]
         M = viewmats(); sc = torch.exp(lsc)
-        o, c, no, nc = terms(ks, pxs, M, sc)
+        if a.grid:
+            o, c, no, nc = grid_terms(draw_grid(a.grid_pts), M, sc)
+        else:
+            o, c, no, nc = terms(ks, pxs, M, sc)
         loss = o / max(no, 1) + a.w_colour * c / max(nc, 1) + 1e-4 * prior(sc) / n
         opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
         if (it + 1) % 250 == 0 or it == 0:
