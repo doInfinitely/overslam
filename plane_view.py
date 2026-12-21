@@ -358,7 +358,7 @@ class View:
         d = md / "frames" / f"burst_{burst:04d}"
         z = np.load(d / "depth.npz")
         self.burst = burst
-        da = z["da_raw"].astype(np.float32)
+        da = G.apply_da_recon(md, burst, z["da_raw"].astype(np.float32))      # reconciled across keyframes when recon_depth.py has run
         pose = z["pose"].astype(float)
         self.pitch = float(pose[4])
         # floor_speed.py measures how far the recorded pitch anchor is off; apply it everywhere

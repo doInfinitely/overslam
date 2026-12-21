@@ -800,3 +800,15 @@ def unproject_uvd(u, v, d, K: np.ndarray, yaw: float, pitch: float = 0.0,
     cyw, syw = math.cos(yaw), math.sin(yaw)
     R = np.array([[cyw, 0.0, syw], [0.0, 1.0, 0.0], [-syw, 0.0, cyw]])
     return np.stack([x, yc, zc], axis=-1) @ R.T + np.asarray(cam_pos, float)
+
+
+def apply_da_recon(md, b, da_raw):
+    """recon_depth.py's monotone remap of this keyframe's raw DepthAnything output, when it exists
+    (frames/burst_NNNN/da_recon.npz: knots q and their reconciled values v); otherwise the raw as it is."""
+    import numpy as _np
+    from pathlib import Path as _P
+    p = _P(md) / "frames" / f"burst_{int(b):04d}" / "da_recon.npz"
+    if not p.exists():
+        return da_raw
+    z = _np.load(p)
+    return _np.interp(da_raw, z["q"].astype(_np.float64), z["v"].astype(_np.float64)).astype(da_raw.dtype)

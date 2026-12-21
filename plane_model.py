@@ -299,6 +299,9 @@ def cache_sig(md, b, args):
     dense_file = md / "frames" / f"burst_{b:04d}" / "stereo_dense.npz"
     if dense_file.exists() and not getattr(args, "no_dense", False):
         sig.update(dense=stereo_digest(dense_file), dv=2)           # only maps that have dense depth get a new signature; the others keep their caches
+    recon_file = md / "frames" / f"burst_{b:04d}" / "da_recon.npz"
+    if recon_file.exists():
+        sig.update(recon=stereo_digest(recon_file))                 # likewise for a reconciled depth
     return json.dumps(sig)
 
 
@@ -347,7 +350,7 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
         flow = np.where(tex & view.valid & np.isfinite(flow) & (flow > 0.5) & (flow < 1.5 * args.d_max), flow, np.nan)
     # floor-line inliers at working resolution: planes made mostly of them are THE floor
     floor_px = np.zeros((H, W), bool)
-    fit = G.fit_floor_disparity(np.load(md / "frames" / f"burst_{b:04d}" / "depth.npz")["da_raw"].astype(np.float32),
+    fit = G.fit_floor_disparity(G.apply_da_recon(md, b, np.load(md / "frames" / f"burst_{b:04d}" / "depth.npz")["da_raw"].astype(np.float32)),
                                 view.K_full, args.cam_h, 8, pitch=pitch)
     if fit is not None:
         r_in = fit["rows"][fit["inlier"]]; c_in = fit["cols"][fit["inlier"]]
