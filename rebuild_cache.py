@@ -47,15 +47,24 @@ def main():
     ap.add_argument("--fov", type=float, default=103.0); ap.add_argument("--cam-h", type=float, default=None)
     ap.add_argument("--procs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     ap.add_argument("--force", action="store_true", help="rebuild every keyframe, cached or not")
+    ap.add_argument("--poses", default=None, help="poses file name in the map dir (plane_model's --poses)")
+    ap.add_argument("--bursts", default=None, help="a:b keyframe range to build (two machines can split a map)")
+    ap.add_argument("--splat-depth", action="store_true", help="plane_model --splat-depth, with the sheets placed by that depth alone (no stereo, dense, contact or vanishing-point placement)")
     args = ap.parse_args()
     import carto_geom as G
     import plane_model as PM
     md = Path(args.maps_dir) / args.map
     cam_h = args.cam_h if args.cam_h is not None else G.camera_height(md)
     over = dict(cam_h=cam_h, fov=args.fov, rebuild=args.force)
+    if args.poses:
+        over["poses"] = args.poses
+    if args.splat_depth:
+        over.update(splat_depth=True, no_stereo=True, no_dense=True, no_contact=True, no_lines=True)
     pm_args = PM.default_args(**over)
     poses, _, pf = PM.load_poses_scales(md, pm_args)
     ks = sorted(int(p.name[6:]) for p in (md / "frames").glob("burst_*") if (p / "depth.npz").exists() and int(p.name[6:]) < len(poses))
+    if args.bursts:
+        lo_, hi_ = (int(v) for v in args.bursts.split(":")); ks = [k for k in ks if lo_ <= k < hi_]
     todo = [k for k in ks if args.force or not PM.cache_hit(md, k, pm_args)]
     print(f"{len(ks)} keyframes, {len(todo)} to build, {args.procs} processes, camera {cam_h:.2f} m, poses from {pf.name}", flush=True)
     if not todo:

@@ -373,11 +373,13 @@ class View:
         H, W = da.shape
         self.K_full = G.intrinsics(G.focal_from_fov(fov, W), W, H)
         jpgs = sorted(glob.glob(str(d / "f*.jpg")))
-        self.frame_path, self.frame_score = pick_frame(da, jpgs)
+        self.frame_path, self.frame_score = (str(d / "f00.jpg"), 1.0) if G.SPLAT_DEPTH else pick_frame(da, jpgs)      # the splat depth was rendered at f00's pose
         frame = cv2.imread(self.frame_path)
         # metric calibration from the floor line
-        fit = G.fit_floor_disparity(da, self.K_full, cam_h, 8, pitch=self.pitch)
-        if fit is not None and fit["frac"] >= 0.3:
+        fit = None if G.SPLAT_DEPTH else G.fit_floor_disparity(da, self.K_full, cam_h, 8, pitch=self.pitch)
+        if G.SPLAT_DEPTH:
+            self.a, self.b, self.metric = 1.0, 0.0, "splat depth (metric inverse depth)"; self.a0, self.b0 = 1.0, 0.0
+        elif fit is not None and fit["frac"] >= 0.3:
             self.a, self.b, self.metric = fit["a"], fit["b"], f"floor line ({fit['frac'] * 100:.0f}% inliers)"
             self.a0, self.b0 = fit["a"], fit["b"]           # the floor line as fitted, before any cap
             # The line's shift b is the raw value of "infinitely far".  Fitted on

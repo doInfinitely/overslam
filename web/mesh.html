@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>overslam mesh</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ html,body{margin:0;height:100%;background:#000;color:#ddd;font:13px system-ui,sans-serif;overflow:hidden}
+ #view{position:absolute;inset:0}
+ #view canvas{display:block}
+ .box{position:absolute;background:rgba(0,0,0,.62);padding:7px 10px;border-radius:6px}
+ #panel{left:10px;top:10px;max-width:440px}
+ #panel select,#panel button,#panel input{font:inherit;vertical-align:middle}
+ #panel select{max-width:300px}
+ #hud{right:10px;top:10px;white-space:pre;text-align:right;font-variant-numeric:tabular-nums}
+ #help{left:10px;bottom:10px;opacity:.75}
+ #kf{width:210px}
+</style>
+<script type="importmap">{"imports":{"three":"./three.module.min.js"}}</script>
+</head><body>
+<div id="view"></div>
+<div id="panel" class="box">
+  <select id="files"></select> <button id="load">load</button> <button id="pickbtn" title="any mesh .ply on this machine">open a file…</button> <button id="wire">wireframe</button>
+  <input type="file" id="pick" accept=".ply" style="display:none">
+  <div style="margin-top:6px">frame <input type="range" id="kf" min="0" max="0" value="0"> <span id="kfn">–</span> <button id="ride">ride the path</button></div>
+</div>
+<div id="hud" class="box"></div>
+<div id="help" class="box">drag to look · W A S D move · Q E down / up · shift fast · scroll changes speed · R back to the first frame · the slider jumps along the capture's path · the mesh is lit from above so shape reads; colours are the frames'</div>
+<script type="module">
+import * as THREE from 'three';
+const $ = id => document.getElementById(id); const view = $('view'); const SHOT = new URLSearchParams(location.search).has('shot'); if (SHOT) console.log('shot: module start');
+const HFOV = 103; const vfov = aspect => 2 * Math.atan(Math.tan(HFOV / 2 * Math.PI / 180) / aspect) * 180 / Math.PI;
+const aspect0 = Math.max(1, view.clientWidth) / Math.max(1, view.clientHeight);
+const camera = new THREE.PerspectiveCamera(vfov(aspect0), aspect0, 0.05, 600); const pos = camera.position;
+const renderer = new THREE.WebGLRenderer({ antialias: !SHOT, preserveDrawingBuffer: SHOT }); renderer.setPixelRatio(Math.min(2, window.devicePixelRatio)); renderer.setSize(view.clientWidth, view.clientHeight); view.appendChild(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x101418);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x404040, 1.1)); const sun = new THREE.DirectionalLight(0xffffff, 0.6); sun.position.set(0.3, 1, 0.2); scene.add(sun);
+let mesh = null, cams = null, ride = false, rideT = 0, yaw = 0, pitch = 0, speed = 3, current = '', loading = false, wire = false; const keys = {};
+function lookAlong(f) { yaw = Math.atan2(-f[0], -f[2]); pitch = Math.asin(Math.max(-1, Math.min(1, f[1]))); }
+function setFrame(t) {
+  if (!cams) return; const n = cams.pos.length; t = Math.max(0, Math.min(n - 1, t)); const i = Math.floor(t), s = t - i, j = Math.min(n - 1, i + 1);
+  const a = cams.pos[i], b = cams.pos[j]; pos.set(a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]), a[2] + s * (b[2] - a[2]));
+  const fa = cams.fwd[i], fb = cams.fwd[j]; lookAlong([fa[0] + s * (fb[0] - fa[0]), fa[1] + s * (fb[1] - fa[1]), fa[2] + s * (fb[2] - fa[2])]);
+  rideT = t; $('kf').value = i; $('kfn').textContent = `${cams.first + i} / ${cams.first + n - 1}`;
+}
+function parsePly(buf) {
+  const u8 = new Uint8Array(buf); let end = -1;
+  for (let i = 0; i < Math.min(u8.length, 4096) - 10; i++) if (u8[i] === 101 && String.fromCharCode(...u8.subarray(i, i + 10)) === 'end_header') { end = i + 10; break; }
+  if (end < 0) throw new Error('no ply header');
+  while (u8[end] === 13 || u8[end] === 10) end++;
+  const header = String.fromCharCode(...u8.subarray(0, end)); const lines = header.split(/\r?\n/);
+  let nv = 0, nf = 0, props = [], cur = '';
+  for (const l of lines) { const w = l.trim().split(/\s+/); if (w[0] === 'element') { cur = w[1]; if (cur === 'vertex') nv = +w[2]; if (cur === 'face') nf = +w[2]; } else if (w[0] === 'property' && cur === 'vertex') props.push([w[1], w[2]]); }
+  const size = { float: 4, float32: 4, uchar: 1, uint8: 1, int: 4, int32: 4, double: 8, short: 2, ushort: 2 };
+  const stride = props.reduce((s, p) => s + size[p[0]], 0); const dv = new DataView(buf); const P = new Float32Array(nv * 3); const Cc = new Float32Array(nv * 3);
+  const off = {}; let o = 0; for (const [t, nm] of props) { off[nm] = [o, t]; o += size[t]; }
+  for (let i = 0; i < nv; i++) {
+    const b = end + i * stride; P[3 * i] = dv.getFloat32(b + off.x[0], true); P[3 * i + 1] = dv.getFloat32(b + off.y[0], true); P[3 * i + 2] = dv.getFloat32(b + off.z[0], true);
+    if (off.red) { Cc[3 * i] = dv.getUint8(b + off.red[0]) / 255; Cc[3 * i + 1] = dv.getUint8(b + off.green[0]) / 255; Cc[3 * i + 2] = dv.getUint8(b + off.blue[0]) / 255; } else { Cc[3 * i] = Cc[3 * i + 1] = Cc[3 * i + 2] = 0.7; }
+  }
+  let b = end + nv * stride; const idx = new Uint32Array(nf * 3);
+  for (let i = 0; i < nf; i++) { const k = dv.getUint8(b); b += 1; if (k === 3) { idx[3 * i] = dv.getInt32(b, true); idx[3 * i + 1] = dv.getInt32(b + 4, true); idx[3 * i + 2] = dv.getInt32(b + 8, true); } b += 4 * k; }
+  return { P, Cc, idx, nv, nf };
+}
+async function load(url, label) {
+  if (loading) return; loading = true; current = label; $('hud').textContent = 'loading ' + label;
+  try {
+    if (mesh) { scene.remove(mesh); mesh.geometry.dispose(); mesh.material.dispose(); mesh = null; }
+    cams = null; $('kf').max = 0; $('kfn').textContent = '–'; ride = false; $('ride').textContent = 'ride the path';
+    if (SHOT) console.log('shot: fetching', url); const buf = await (await fetch(url)).arrayBuffer(); if (SHOT) console.log('shot: fetched', buf.byteLength); const m = parsePly(buf); if (SHOT) console.log('shot: parsed', m.nv, m.nf);
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(m.P, 3)); g.setAttribute('color', new THREE.BufferAttribute(m.Cc, 3)); g.setIndex(new THREE.BufferAttribute(m.idx, 1)); g.computeVertexNormals();
+    mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, wireframe: wire })); scene.add(mesh);
+    const cj = url.startsWith('blob:') ? null : await fetch(url.replace(/\.ply$/i, '.cams.json')).then(r => r.ok ? r.json() : null).catch(() => null);
+    if (cj && cj.pos && cj.pos.length) { cams = cj; $('kf').max = cj.pos.length - 1; setFrame(0); } else { pos.set(0, 2, 0); yaw = 0; pitch = 0; }
+    current = `${label} · ${m.nv.toLocaleString()} points, ${m.nf.toLocaleString()} triangles`;
+    if (!url.startsWith('blob:')) history.replaceState(null, '', `?ply=${encodeURIComponent(url)}`);
+    if (SHOT) { console.log('shot: loaded', m.nv, m.nf); for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame); render(); const du = renderer.domElement.toDataURL('image/jpeg', 0.9); console.log('shot: rendered', du.length); const rp = await fetch('/api/shot', { method: 'POST', body: du }); console.log('shot: posted', rp.status); document.title = 'shot posted'; }
+  } catch (e) { $('hud').textContent = 'failed: ' + (e && e.message || e); console.error(e); }
+  loading = false;
+}
+async function discover() {
+  const list = await fetch('/api/meshes').then(r => r.ok ? r.json() : []).catch(() => []); const sel = $('files'); sel.innerHTML = '';
+  for (const s of list) { const o = document.createElement('option'); o.value = s.url; o.textContent = `${s.map} / ${s.name}  (${(s.size / 1e6).toFixed(0)} MB)`; sel.appendChild(o); }
+  return list;
+}
+$('load').onclick = () => { const s = $('files'); if (s.value) load(s.value, s.options[s.selectedIndex].textContent.split('  (')[0]); };
+$('files').onchange = $('load').onclick; $('pickbtn').onclick = () => $('pick').click();
+$('pick').onchange = e => { const f = e.target.files[0]; if (f) load(URL.createObjectURL(f), f.name); };
+$('wire').onclick = () => { wire = !wire; if (mesh) mesh.material.wireframe = wire; };
+$('kf').oninput = e => { ride = false; $('ride').textContent = 'ride the path'; setFrame(+e.target.value); };
+$('ride').onclick = () => { if (!cams) return; ride = !ride; $('ride').textContent = ride ? 'stop' : 'ride the path'; };
+let drag = null;
+view.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; view.setPointerCapture(e.pointerId); });
+view.addEventListener('pointerup', () => { drag = null; }); view.addEventListener('pointercancel', () => { drag = null; });
+view.addEventListener('pointermove', e => { if (!drag) return; yaw -= (e.clientX - drag[0]) * 0.0032; pitch = Math.max(-1.5, Math.min(1.5, pitch - (e.clientY - drag[1]) * 0.0032)); drag = [e.clientX, e.clientY]; ride = false; $('ride').textContent = 'ride the path'; });
+view.addEventListener('wheel', e => { speed = Math.max(0.2, Math.min(60, speed * Math.pow(1.15, -e.deltaY / 100))); e.preventDefault(); }, { passive: false });
+window.addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return; keys[e.code] = true; if (e.code === 'KeyR') setFrame(0); });
+window.addEventListener('keyup', e => { keys[e.code] = false; }); window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+window.addEventListener('resize', () => { camera.aspect = view.clientWidth / view.clientHeight; camera.fov = vfov(camera.aspect); camera.updateProjectionMatrix(); renderer.setSize(view.clientWidth, view.clientHeight); });
+function render() { camera.rotation.set(pitch, yaw, 0, 'YXZ'); camera.updateMatrixWorld(); renderer.render(scene, camera); }
+let last = performance.now(), frames = 0, fpsT = last, fps = 0;
+function loop(now) {
+  requestAnimationFrame(loop); const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (ride && cams) { setFrame(rideT + dt * 6 >= cams.pos.length - 1 ? 0 : rideT + dt * 6); }
+  else {
+    const v = speed * (keys.ShiftLeft || keys.ShiftRight ? 4 : 1) * dt, cp = Math.cos(pitch);
+    const fx = -Math.sin(yaw) * cp, fy = Math.sin(pitch), fz = -Math.cos(yaw) * cp, rx = Math.cos(yaw), rz = -Math.sin(yaw);
+    if (keys.KeyW) { pos.x += fx * v; pos.y += fy * v; pos.z += fz * v; } if (keys.KeyS) { pos.x -= fx * v; pos.y -= fy * v; pos.z -= fz * v; }
+    if (keys.KeyD) { pos.x += rx * v; pos.z += rz * v; } if (keys.KeyA) { pos.x -= rx * v; pos.z -= rz * v; }
+    if (keys.KeyE) pos.y += v; if (keys.KeyQ) pos.y -= v;
+  }
+  render(); frames++;
+  if (now - fpsT > 500) { fps = frames * 1000 / (now - fpsT); frames = 0; fpsT = now; if (!loading) $('hud').textContent = `${current}\n${fps.toFixed(0)} fps\neast ${(-pos.x).toFixed(1)}  up ${pos.y.toFixed(1)}  north ${pos.z.toFixed(1)}  ·  heading ${(((180 - yaw * 180 / Math.PI) % 360 + 360) % 360).toFixed(0)}°\nspeed ${speed.toFixed(1)} m/s`; }
+}
+requestAnimationFrame(loop);
+if (SHOT) console.log('shot: discovering'); const list = await discover(); if (SHOT) console.log('shot: discovered', list.length); const want = new URLSearchParams(location.search).get('ply');
+if (want) { $('files').value = want; await load(want, want.split('/').slice(-2).join(' / ')); }
+else if (list.length) { const s = list.slice().sort((a, b) => b.mtime - a.mtime)[0]; $('files').value = s.url; await load(s.url, `${s.map} / ${s.name}`); }
+else $('hud').textContent = 'no mesh .ply under the maps folder; use "open a file…"';
+</script></body></html>

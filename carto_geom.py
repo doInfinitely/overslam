@@ -802,13 +802,41 @@ def unproject_uvd(u, v, d, K: np.ndarray, yaw: float, pitch: float = 0.0,
     return np.stack([x, yc, zc], axis=-1) @ R.T + np.asarray(cam_pos, float)
 
 
+SPLAT_DEPTH = False      # plane_model --splat-depth: the per-keyframe stage reads <map>/splat_depth/burst_NNNN.npz (splat_depth.py) instead of DepthAnything
+
+
 def apply_da_recon(md, b, da_raw):
     """recon_depth.py's monotone remap of this keyframe's raw DepthAnything output, when it exists
-    (frames/burst_NNNN/da_recon.npz: knots q and their reconciled values v); otherwise the raw as it is."""
+    (frames/burst_NNNN/da_recon.npz: knots q and their reconciled values v); otherwise the raw as it is.
+    With SPLAT_DEPTH on, the splat-derived depth instead, as metric inverse depth (1/z, a = 1, b = 0) on the pixels
+    this keyframe owns (no other camera sees them from closer), NaN elsewhere, at da_raw's resolution."""
     import numpy as _np
     from pathlib import Path as _P
+    if SPLAT_DEPTH:
+        import cv2 as _cv
+        sp = _P(md) / "splat_depth" / f"burst_{int(b):04d}.npz"
+        if not sp.exists():
+            return _np.full(da_raw.shape, _np.nan, _np.float32)
+        z = _np.load(sp); d = z["depth"].astype(_np.float32)
+        own = _cv.morphologyEx(z["owned"].astype(_np.uint8), _cv.MORPH_CLOSE, _np.ones((3, 3), _np.uint8)) > 0     # owners first: each surface is segmented and fitted by the view that owns it
+        d[~own] = _np.nan
+        inv = _np.where(_np.isfinite(d) & (d > 0.05), 1.0 / _np.maximum(d, 0.05), _np.nan).astype(_np.float32)
+        return _cv.resize(inv, (da_raw.shape[1], da_raw.shape[0]), interpolation=_cv.INTER_NEAREST)
     p = _P(md) / "frames" / f"burst_{int(b):04d}" / "da_recon.npz"
     if not p.exists():
         return da_raw
     z = _np.load(p)
     return _np.interp(da_raw, z["q"].astype(_np.float64), z["v"].astype(_np.float64)).astype(da_raw.dtype)
+
+
+def splat_owned(md, b, shape):
+    """splat_depth.py's owner mask for this keyframe (the pixels no other camera sees from closer), resized to
+    shape (H, W) by nearest neighbour; None when there is no splat depth."""
+    import numpy as _np
+    from pathlib import Path as _P
+    import cv2 as _cv
+    sp = _P(md) / "splat_depth" / f"burst_{int(b):04d}.npz"
+    if not sp.exists():
+        return None
+    own = _np.load(sp)["owned"].astype(_np.uint8)
+    return _cv.resize(own, (shape[1], shape[0]), interpolation=_cv.INTER_NEAREST) > 0

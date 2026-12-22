@@ -302,6 +302,9 @@ def cache_sig(md, b, args):
     recon_file = md / "frames" / f"burst_{b:04d}" / "da_recon.npz"
     if recon_file.exists():
         sig.update(recon=stereo_digest(recon_file))                 # likewise for a reconciled depth
+    if getattr(args, "splat_depth", False):
+        sd_file = md / "splat_depth" / f"burst_{b:04d}.npz"
+        sig.update(splat=stereo_digest(sd_file) if sd_file.exists() else "missing", nc=bool(args.no_contact), nl=bool(args.no_lines), sdv=3)
     return json.dumps(sig)
 
 
@@ -321,6 +324,7 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
     """Planes of one burst as world-space quads.  The camera-frame geometry
     is cached; the pose is applied on load, so a new path costs seconds."""
     cache = md / "planes_cache" / f"burst_{b:04d}.npz"
+    G.SPLAT_DEPTH = bool(getattr(args, "splat_depth", False))
     sig = cache_sig(md, b, args)
     if cache.exists() and not args.rebuild:
         z = np.load(cache, allow_pickle=False)
@@ -333,6 +337,7 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
     K = view.K; Ki = np.linalg.inv(K)
     lab = view.lab
     H, W = lab.shape
+    owned_px = G.splat_owned(md, b, (H, W)) if G.SPLAT_DEPTH else None
     frame = cv2.cvtColor(cv2.resize(cv2.imread(view.frame_path), (W, H), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
     # metric anchor: flow depth on textured pixels (half res), HUD/weapon masked
     flow = None
@@ -654,6 +659,8 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
             scale_note += f"(DA x{scale_hint:.2f})"
         if not is_floor:
             quality_count["stereo" if stereo_note else {2: "contact", 1: "lines", 0: "depth"}[quality]] += 1
+        if G.SPLAT_DEPTH and not is_floor and quality == 0:
+            quality = 2                                             # the splat's depth is metric and shared: a depth-placed sheet is exact
         if flow is not None and not is_floor and quality == 0:
             sel = region & np.isfinite(flow)
             if sel.sum() >= 150:
@@ -670,8 +677,10 @@ def burst_planes(md, b, pose, args, log=print, depth_scale=1.0):
                     # one (flow garbage on a textureless wall) is ignored, not clamped
                     if (q3 - q1) / q2 < 0.6 and 0.5 <= q2 <= 2.0:
                         d *= float(q2); scale_note = f" x{q2:.2f}"
-        # tiles mostly inside the region
-        cover = cv2.resize(region.astype(np.float32), (wb, hb), interpolation=cv2.INTER_AREA) >= 0.5
+        # tiles mostly inside the region (with splat depth: inside the part of it this keyframe owns, so a surface
+        # is tiled once across the map while every keyframe's plane is still fitted on all it saw of it)
+        region_t = region if owned_px is None else (region & owned_px)
+        cover = cv2.resize(region_t.astype(np.float32), (wb, hb), interpolation=cv2.INTER_AREA) >= 0.5
         if not cover.any():
             drops["small"] += 1; continue
         den = centres @ n
@@ -874,9 +883,9 @@ def match_walls(per_burst, span=3, deg=15.0, reach=2.5, overlap=0.2, gap=0.6, n_
     """Pairs of upright walls from different keyframes that are the same wall.
 
     Two walls match when they are parallel within `deg`, their footprints
-    overlap (looked at along either one's normal, at least `overlap` of the
+    overlap or touch (looked at along either one's normal, at least `overlap` of the
     other's sample points land within `gap` of its sheet) and they stand at
-    most `reach` apart along the normal; keyframes at most `span` apart in
+    most `reach` apart along the normal where they meet; keyframes at most `span` apart in
     sequence (or any pair `pair_ok` allows, see burst_pairs_ok).  Where a wall has several candidates in one keyframe, only
     those within 0.5 m of its nearest candidate there are kept, so a bus in
     front of a facade pairs with the bus, not the facade.  With `same_side`
@@ -911,12 +920,25 @@ def match_walls(per_burst, span=3, deg=15.0, reach=2.5, overlap=0.2, gap=0.6, n_
             if (dot if same_side else abs(dot)) < cos_t:
                 continue
             off = max(abs(float(a["n"] @ c["c"]) - a["d"]), abs(float(c["n"] @ a["c"]) - c["d"]))
-            if off > reach:
+            if off > max(reach, 3.0):
                 continue
             da, _ = a["tree"].query(np.stack([c["pts"] @ a["u"], c["pts"] @ a["v"]], 1), k=1, distance_upper_bound=gap)
             dc, _ = c["tree"].query(np.stack([a["pts"] @ c["u"], a["pts"] @ c["v"]], 1), k=1, distance_upper_bound=gap)
             ov = max(float(np.isfinite(da).mean()), float(np.isfinite(dc).mean()))
             if ov < overlap:
+                continue
+            # the disagreement where the two meet: each wall's sample points that lie within `gap` of the other's
+            # footprint, against the other's plane.  Measured at the centres instead, two adjacent pieces of one
+            # wall read a few degrees of normal error times the distance between them and never stitch.
+            seam = []
+            near_c = c["pts"][np.isfinite(da)]; near_a = a["pts"][np.isfinite(dc)]
+            if len(near_c) >= 10:
+                seam.append(float(np.median(np.abs(near_c @ a["n"] - a["d"]))))
+            if len(near_a) >= 10:
+                seam.append(float(np.median(np.abs(near_a @ c["n"] - c["d"]))))
+            if seam:
+                off = max(seam)
+            if off > reach:
                 continue
             cand.append(dict(ia=ia, ib=ib, off=off, overlap=ov))
     # per wall and other keyframe, keep only candidates close to the nearest one
@@ -1474,6 +1496,7 @@ def build_parser():
     ap.add_argument("--cell", type=float, default=0.10, help="grid cell (m) for rasterising merged surfaces; 0 keeps raw tiles")
     ap.add_argument("--poses", default=None, help="poses file (default burst_poses_fixed.npy if present, else burst_poses.npy)")
     ap.add_argument("--scales", default=None, help="per-burst depth scales (default burst_scales.npy if present)")
+    ap.add_argument("--splat-depth", action="store_true", help="read each keyframe's depth from <map>/splat_depth/burst_NNNN.npz (splat_depth.py: depth re-derived from the splat world, owned pixels only) instead of DepthAnything; depth-placed sheets then count as exact")
     ap.add_argument("--rebuild", action="store_true", help="ignore the per-burst cache")
     return ap
 

@@ -41,6 +41,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         p = urlparse(self.path).path
         if p in ("/", "/index.html"):
             self.send_response(302); self.send_header("Location", "/viewer/splat.html"); self.end_headers(); return
+        if p == "/api/meshes":
+            root = Path(self.directory); out = []
+            for f in sorted(root.rglob("*.ply")):
+                if len(f.relative_to(root).parts) > 4:
+                    continue
+                with open(f, "rb") as fh:
+                    h = fh.read(4096)
+                if b"element face" not in h or b"f_dc_0" in h:
+                    continue
+                rel = f.relative_to(root).as_posix(); out.append(dict(map=f.relative_to(root).parts[0], name=f.name, url="/" + rel, size=f.stat().st_size, mtime=int(f.stat().st_mtime)))
+            body = json.dumps(out).encode(); self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
         if p == "/api/splats":
             root = Path(self.directory); out = []
             for f in sorted(root.rglob("*.ply")):
@@ -66,8 +77,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_response(204); self.end_headers()
 
     def log_message(self, fmt, *args):
-        if "/api/" not in (args[0] if args else ""):
-            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+        line = fmt % args
+        if "/api/" not in line:
+            sys.stderr.write("%s %s\n" % (self.address_string(), line))
 
 
 def main():
