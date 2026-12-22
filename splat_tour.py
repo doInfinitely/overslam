@@ -3,7 +3,7 @@
 
   python3 splat_tour.py <dataset dir> <run dir> <out.mp4> <first keyframe> <last keyframe>
 
-Writes <out>.raw.mp4 (mp4v; re-encode with ffmpeg for players) and <out>.ply.  The world frame is left-handed, so the
+Writes <out>.raw.mp4 (mp4v; re-encode with ffmpeg for players) and, through splat_export.py, <out>.ply + <out>.cams.json.  The world frame is left-handed, so the
 view rotations have determinant -1 and scipy Rotation/Slerp silently flip an axis (every tour faced backwards until the
 user noticed, 2026-12-21): the interpolation uses the relative rotation through cv2.Rodrigues instead.
 """
@@ -27,11 +27,5 @@ for i in range(lo, min(hi, len(views)) - 1):
         Rh, _ = cv2.Rodrigues(rv * s); R = RA @ Rh; C = (1 - s) * CA + s * CB; M = np.eye(4); M[:3, :3] = R; M[:3, 3] = -R @ C
         fr = render(M); cv2.putText(fr, f"keyframe {i}{'' if s == 0 else '+'}  ({len(means):,} Gaussians)", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2); vw.write(fr); n += 1
 vw.release(); print(f"{n} frames ->", out_mp4)
-# standard 3DGS ply: SH DC from colour, logit opacity, log scales, quaternion wxyz
-C0 = 0.28209479177387814; m = Z["means"]; dc = (Z["colors"] - 0.5) / C0; op = np.log(np.clip(Z["opacities"], 1e-4, 1 - 1e-4) / (1 - np.clip(Z["opacities"], 1e-4, 1 - 1e-4))); sc = np.log(np.clip(Z["scales"], 1e-6, None)); q = Z["quats"]
-keep = Z["opacities"] > 0.05; m, dc, op, sc, q = m[keep], dc[keep], op[keep], sc[keep], q[keep]
-ply = out_mp4.replace(".mp4", ".ply")
-with open(ply, "wb") as fh:
-    hdr = "ply\nformat binary_little_endian 1.0\n" + f"element vertex {len(m)}\n" + "".join(f"property float {p}\n" for p in ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]) + "end_header\n"
-    fh.write(hdr.encode()); arr = np.concatenate([m, np.zeros_like(m), dc, op[:, None], sc, q], 1).astype(np.float32); fh.write(arr.tobytes())
-print(f"{len(m):,} Gaussians ->", ply)
+from splat_export import export
+export(data, run, out_mp4.replace(".mp4", ".ply"), lo, hi)

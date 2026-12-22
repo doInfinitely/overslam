@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>overslam splats</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ html,body{margin:0;height:100%;background:#000;color:#ddd;font:13px system-ui,sans-serif;overflow:hidden}
+ #view{position:absolute;inset:0}
+ #view canvas{display:block}
+ .box{position:absolute;background:rgba(0,0,0,.62);padding:7px 10px;border-radius:6px}
+ #panel{left:10px;top:10px;max-width:440px}
+ #panel select,#panel button,#panel input{font:inherit;vertical-align:middle}
+ #panel select{max-width:300px}
+ #hud{right:10px;top:10px;white-space:pre;text-align:right;font-variant-numeric:tabular-nums}
+ #help{left:10px;bottom:10px;opacity:.75}
+ #kf{width:210px}
+</style>
+<script type="importmap">{"imports":{"three":"./three.module.min.js"}}</script>
+</head><body>
+<div id="view"></div>
+<div id="panel" class="box">
+  <select id="files"></select> <button id="load">load</button> <button id="pickbtn" title="any .ply / .splat / .ksplat on this machine">open a file…</button>
+  <input type="file" id="pick" accept=".ply,.splat,.ksplat" style="display:none">
+  <div style="margin-top:6px">frame <input type="range" id="kf" min="0" max="0" value="0"> <span id="kfn">–</span> <button id="ride">ride the path</button></div>
+</div>
+<div id="hud" class="box"></div>
+<div id="help" class="box">drag to look · W A S D move · Q E down / up · shift fast · scroll changes speed · R back to the first frame · the slider jumps along the capture's path</div>
+<script type="module">
+import * as THREE from 'three';
+import * as GS from './gaussian-splats-3d.module.js';
+const $ = id => document.getElementById(id); const view = $('view');
+const camera = new THREE.PerspectiveCamera(75, Math.max(1, view.clientWidth) / Math.max(1, view.clientHeight), 0.05, 600);
+const pos = camera.position; let yaw = 0, pitch = 0, speed = 3, viewer = null, cams = null, ride = false, rideT = 0, current = '', loading = false;
+const keys = {};
+// the export mirrors x (the map's frame is left-handed, three.js is not), so east = -x here
+function lookAlong(f) { yaw = Math.atan2(-f[0], -f[2]); pitch = Math.asin(Math.max(-1, Math.min(1, f[1]))); }
+function setFrame(t) {
+  if (!cams) return; const n = cams.pos.length; t = Math.max(0, Math.min(n - 1, t)); const i = Math.floor(t), s = t - i, j = Math.min(n - 1, i + 1);
+  const a = cams.pos[i], b = cams.pos[j]; pos.set(a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]), a[2] + s * (b[2] - a[2]));
+  const fa = cams.fwd[i], fb = cams.fwd[j]; lookAlong([fa[0] + s * (fb[0] - fa[0]), fa[1] + s * (fb[1] - fa[1]), fa[2] + s * (fb[2] - fa[2])]);
+  rideT = t; $('kf').value = i; $('kfn').textContent = `${cams.first + i} / ${cams.first + n - 1}`;
+}
+async function discover() {
+  const list = await fetch('/api/splats').then(r => r.ok ? r.json() : []).catch(() => []);
+  const sel = $('files'); sel.innerHTML = '';
+  for (const s of list) { const o = document.createElement('option'); o.value = s.url; o.textContent = `${s.map} / ${s.name}  (${(s.size / 1e6).toFixed(0)} MB${s.cams ? ', with path' : ''})`; sel.appendChild(o); }
+  return list;
+}
+async function load(url, label) {
+  if (loading) return; loading = true; current = label; $('hud').textContent = 'loading ' + label;
+  try {
+    if (viewer) { try { await viewer.dispose(); } catch (e) {} viewer = null; view.innerHTML = ''; }
+    cams = null; $('kf').max = 0; $('kfn').textContent = '–'; ride = false; $('ride').textContent = 'ride the path';
+    const opts = { camera, rootElement: view, selfDrivenMode: false, useBuiltInControls: false, sharedMemoryForWorkers: self.crossOriginIsolated === true,
+                   gpuAcceleratedSort: false, sphericalHarmonicsDegree: 0, dynamicScene: false, ignoreDevicePixelRatio: false };
+    if (GS.SceneRevealMode) opts.sceneRevealMode = GS.SceneRevealMode.Instant;
+    if (GS.LogLevel) opts.logLevel = GS.LogLevel.None;
+    viewer = new GS.Viewer(opts);
+    const cj = url.startsWith('blob:') ? null : await fetch(url.replace(/\.ply$/i, '.cams.json')).then(r => r.ok ? r.json() : null).catch(() => null);
+    if (cj && cj.pos && cj.pos.length) { cams = cj; $('kf').max = cj.pos.length - 1; setFrame(0); } else { pos.set(0, 2, 0); yaw = 0; pitch = 0; }
+    const so = { progressiveLoad: true, showLoadingUI: true, splatAlphaRemovalThreshold: 5 };
+    if (url.startsWith('blob:') && GS.SceneFormat) so.format = /\.ksplat$/i.test(label) ? GS.SceneFormat.KSplat : /\.splat$/i.test(label) ? GS.SceneFormat.Splat : GS.SceneFormat.Ply;
+    await viewer.addSplatScene(url, so);
+    if (new URLSearchParams(location.search).has('shot')) {   // test mode: draw a few frames, then post the canvas to the server as _viewer_shot.jpg
+      for (let i = 0; i < 20; i++) await new Promise(requestAnimationFrame); await new Promise(r => setTimeout(r, 3000)); for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame);
+      viewer.update(); viewer.render(); const data = viewer.renderer.domElement.toDataURL('image/jpeg', 0.9);
+      await fetch('/api/shot', { method: 'POST', body: data }); document.title = 'shot posted';
+    }
+    if (!url.startsWith('blob:')) history.replaceState(null, '', `?ply=${encodeURIComponent(url)}`);
+  } catch (e) { $('hud').textContent = 'failed: ' + (e && e.message || e); console.error(e); }
+  loading = false;
+}
+$('load').onclick = () => { const s = $('files'); if (s.value) load(s.value, s.options[s.selectedIndex].textContent.split('  (')[0]); };
+$('files').onchange = $('load').onclick;
+$('pickbtn').onclick = () => $('pick').click();
+$('pick').onchange = e => { const f = e.target.files[0]; if (f) load(URL.createObjectURL(f), f.name); };
+$('kf').oninput = e => { ride = false; $('ride').textContent = 'ride the path'; setFrame(+e.target.value); };
+$('ride').onclick = () => { if (!cams) return; ride = !ride; $('ride').textContent = ride ? 'stop' : 'ride the path'; };
+// fly controls
+let drag = null;
+view.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; view.setPointerCapture(e.pointerId); });
+view.addEventListener('pointerup', () => { drag = null; }); view.addEventListener('pointercancel', () => { drag = null; });
+view.addEventListener('pointermove', e => { if (!drag) return; yaw -= (e.clientX - drag[0]) * 0.0032; pitch = Math.max(-1.5, Math.min(1.5, pitch - (e.clientY - drag[1]) * 0.0032)); drag = [e.clientX, e.clientY]; ride = false; $('ride').textContent = 'ride the path'; });
+view.addEventListener('wheel', e => { speed = Math.max(0.2, Math.min(60, speed * Math.pow(1.15, -e.deltaY / 100))); e.preventDefault(); }, { passive: false });
+window.addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return; keys[e.code] = true; if (e.code === 'KeyR') setFrame(0); });
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+window.addEventListener('resize', () => { camera.aspect = view.clientWidth / view.clientHeight; camera.updateProjectionMatrix(); if (viewer && viewer.renderer) viewer.renderer.setSize(view.clientWidth, view.clientHeight); });
+let last = performance.now(), frames = 0, fpsT = last, fps = 0;
+function loop(now) {
+  requestAnimationFrame(loop); const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (ride && cams) { setFrame(rideT + dt * 6 >= cams.pos.length - 1 ? 0 : rideT + dt * 6); }
+  else {
+    const v = speed * (keys.ShiftLeft || keys.ShiftRight ? 4 : 1) * dt, cp = Math.cos(pitch);
+    const fx = -Math.sin(yaw) * cp, fy = Math.sin(pitch), fz = -Math.cos(yaw) * cp, rx = Math.cos(yaw), rz = -Math.sin(yaw);
+    if (keys.KeyW) { pos.x += fx * v; pos.y += fy * v; pos.z += fz * v; } if (keys.KeyS) { pos.x -= fx * v; pos.y -= fy * v; pos.z -= fz * v; }
+    if (keys.KeyD) { pos.x += rx * v; pos.z += rz * v; } if (keys.KeyA) { pos.x -= rx * v; pos.z -= rz * v; }
+    if (keys.KeyE) pos.y += v; if (keys.KeyQ) pos.y -= v;
+  }
+  camera.rotation.set(pitch, yaw, 0, 'YXZ'); camera.updateMatrixWorld();
+  if (viewer) { try { viewer.update(); viewer.render(); } catch (e) {} }
+  frames++;
+  if (now - fpsT > 500) {
+    fps = frames * 1000 / (now - fpsT); frames = 0; fpsT = now; let n = 0; try { n = viewer && viewer.splatMesh ? viewer.splatMesh.getSplatCount() : 0; } catch (e) {}
+    if (!loading) $('hud').textContent = `${current}\n${n.toLocaleString()} Gaussians · ${fps.toFixed(0)} fps${self.crossOriginIsolated ? '' : ' · no shared memory'}\neast ${(-pos.x).toFixed(1)}  up ${pos.y.toFixed(1)}  north ${pos.z.toFixed(1)}  ·  heading ${(((180 - yaw * 180 / Math.PI) % 360 + 360) % 360).toFixed(0)}°\nspeed ${speed.toFixed(1)} m/s`;
+  }
+}
+requestAnimationFrame(loop);
+const list = await discover(); const want = new URLSearchParams(location.search).get('ply');
+if (want) { $('files').value = want; await load(want, want.split('/').slice(-2).join(' / ')); }
+else if (list.length) { const s = list.slice().sort((a, b) => b.mtime - a.mtime)[0]; $('files').value = s.url; await load(s.url, `${s.map} / ${s.name}`); }
+else $('hud').textContent = 'no .ply files under the maps folder; use "open a file…"';
+</script></body></html>
