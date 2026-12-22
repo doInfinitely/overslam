@@ -24,10 +24,10 @@ import numpy as np
 
 VERT = """
 #version 330
-uniform mat4 mvp;
+uniform mat4 mvp; uniform float psize;
 in vec3 in_pos; in vec3 in_col;
 out vec3 v_pos; out vec3 v_col;
-void main() { v_pos = in_pos; v_col = in_col; gl_Position = mvp * vec4(in_pos, 1.0); }
+void main() { v_pos = in_pos; v_col = in_col; gl_Position = mvp * vec4(in_pos, 1.0); gl_PointSize = clamp(psize * 40.0 / max(gl_Position.w, 0.1), 1.0, 12.0); }
 """
 FRAG = """
 #version 330
@@ -39,6 +39,11 @@ void main() {
     float s = lit == 1 ? 0.55 + 0.45 * abs(dot(n, light)) : 1.0;
     f_col = vec4(v_col * s, 1.0);
 }
+"""
+FRAG_PTS = """
+#version 330
+in vec3 v_col; in vec3 v_pos; out vec4 f_col;
+void main() { f_col = vec4(v_col, 1.0); }
 """
 
 
@@ -72,6 +77,7 @@ def main():
     ap.add_argument("--evolve", default=None, help="a mesh_evolve.py output dir: scrub its step_NNNN.npy snapshots"); ap.add_argument("--step", type=int, default=-1, help="with --evolve: start at this snapshot index (-1: the latest)")
     ap.add_argument("--fuse", type=float, default=None, help="polygon fusion threshold (cosine between normals, e.g. 0.95): run mesh_fuse.py in the background and scrub its iterations"); ap.add_argument("--fuse-iters", type=int, default=20)
     ap.add_argument("--by-polygon", action="store_true", help="start coloured by polygon (C toggles)")
+    ap.add_argument("--point-size", type=float, default=0.06, help="for a file with no faces (points): size at 1 m distance, in a unit where 0.06 is about one pixel per 15 cm point at 10 m")
     a = ap.parse_args()
     import glfw, moderngl
     W, H = (int(v) for v in a.size.split("x"))
@@ -94,10 +100,14 @@ def main():
     if not win:
         sys.exit("no window")
     glfw.make_context_current(win); glfw.swap_interval(1)
-    ctx = moderngl.create_context(); ctx.enable(moderngl.DEPTH_TEST)
-    prog = ctx.program(vertex_shader=VERT, fragment_shader=FRAG)
-    vbo_p = ctx.buffer(P.tobytes()); vbo_c = ctx.buffer(C.tobytes()); ibo = ctx.buffer(T.tobytes())
-    vao = ctx.vertex_array(prog, [(vbo_p, "3f", "in_pos"), (vbo_c, "3f", "in_col")], ibo, index_element_size=4)
+    ctx = moderngl.create_context(); ctx.enable(moderngl.DEPTH_TEST); points = len(T) == 0
+    prog = ctx.program(vertex_shader=VERT, fragment_shader=FRAG_PTS if points else FRAG)
+    vbo_p = ctx.buffer(P.tobytes()); vbo_c = ctx.buffer(C.tobytes())
+    if points:
+        ctx.enable(moderngl.PROGRAM_POINT_SIZE); prog["psize"].value = a.point_size * 100.0
+        vao = ctx.vertex_array(prog, [(vbo_p, "3f", "in_pos"), (vbo_c, "3f", "in_col")])
+    else:
+        ibo = ctx.buffer(T.tobytes()); vao = ctx.vertex_array(prog, [(vbo_p, "3f", "in_pos"), (vbo_c, "3f", "in_col")], ibo, index_element_size=4)
     print(f"on the GPU in {time.time() - t0:.1f}s", flush=True)
     state = dict(pos=np.array([0.0, 2.0, 0.0]), yaw=0.0, pitch=0.0, speed=3.0, lit=1, frame=0, drag=None, snaps=[], snap=-1, play=False, t_scan=0.0, t_play=0.0, by_poly=a.by_polygon)
     def poly_colours(labels):
@@ -176,7 +186,11 @@ def main():
     def on_scroll(w, dx, dy):
         state["speed"] = max(0.2, min(60.0, state["speed"] * (1.15 ** dy)))
     glfw.set_key_callback(win, on_key); glfw.set_mouse_button_callback(win, on_button); glfw.set_cursor_pos_callback(win, on_move); glfw.set_scroll_callback(win, on_scroll)
-    light = np.array([0.3, 1.0, 0.2]); light /= np.linalg.norm(light); prog["light"].value = tuple(float(v) for v in light)
+    light = np.array([0.3, 1.0, 0.2]); light /= np.linalg.norm(light)
+    if not points:
+        prog["light"].value = tuple(float(v) for v in light)
+    else:
+        prog["psize"].value = a.point_size * 100.0
     last = time.time(); frames = 0; t_fps = last
     while not glfw.window_should_close(win):
         now = time.time(); dt = min(0.1, now - last); last = now
@@ -196,8 +210,10 @@ def main():
         if state["play"] and now - state["t_play"] > 0.25:
             state["t_play"] = now; show_snap(state["snap"] + 1 if state["snap"] + 1 < len(state["snaps"]) else 0)
         mvp = perspective(103.0, fw / max(1, fh), 0.05, 600.0) @ view_matrix(state["pos"], state["yaw"], state["pitch"])
-        prog["mvp"].write(mvp.T.astype(np.float32).tobytes()); prog["lit"].value = state["lit"]
-        ctx.clear(0.06, 0.08, 0.1); vao.render(moderngl.TRIANGLES)
+        prog["mvp"].write(mvp.T.astype(np.float32).tobytes())
+        if not points:
+            prog["lit"].value = state["lit"]
+        ctx.clear(0.06, 0.08, 0.1); vao.render(moderngl.POINTS if points else moderngl.TRIANGLES)
         if a.shot:
             from PIL import Image
             img = Image.frombytes("RGB", (fw, fh), ctx.screen.read(components=3)).transpose(Image.FLIP_TOP_BOTTOM); img.save(a.shot, quality=92); print("->", a.shot); break

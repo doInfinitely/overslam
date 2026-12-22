@@ -37,6 +37,7 @@ def main():
     ap.add_argument("--connect", type=float, default=None, help="connection resolution (m); default 1.8 x res")
     ap.add_argument("--d-max", type=float, default=30.0, help="pixels deeper than this are left out (the splat is fog out there)")
     ap.add_argument("--min-votes", type=int, default=1, help="a voxel needs this many pixels to be a point")
+    ap.add_argument("--raw-points", action="store_true", help="no pooling, no triangles: every owned pixel as a point with its frame colour (the keyframes rendered together)")
     a = ap.parse_args(); r = a.connect or 1.8 * a.res
     dev = "cuda" if torch.cuda.is_available() else "cpu"; data = Path(a.data); sd = Path(a.sd) / "splat_depth"
     D = np.load(data / "dataset.npz"); K = D["K"]; W = int(D["width"]); H = int(D["height"]); V = D["viewmats"]; names = [str(n) for n in D["names"]]
@@ -59,6 +60,13 @@ def main():
         g = torch.floor(P / a.res).long(); key = (g[:, 0] + 100000) * 4_000_000_000 + (g[:, 1] + 100000) * 40_000 + (g[:, 2] + 100000)
         keys.append(key); sums.append(P); cols.append(C); cnts.append(torch.ones(len(P), device=dev))
     key = torch.cat(keys); P = torch.cat(sums); C = torch.cat(cols); n_px = len(key)
+    if a.raw_points:
+        out = Path(a.out); out.parent.mkdir(parents=True, exist_ok=True); pm = P.cpu().numpy().astype(np.float32); pm[:, 0] *= -1; cm = C.cpu().numpy().clip(0, 255).astype(np.uint8)
+        hdr = ("ply\nformat binary_little_endian 1.0\n" + f"element vertex {n_px}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n")
+        vert = np.zeros(n_px, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1")]); vert["x"], vert["y"], vert["z"] = pm[:, 0], pm[:, 1], pm[:, 2]; vert["r"], vert["g"], vert["b"] = cm[:, 0], cm[:, 1], cm[:, 2]
+        with open(out, "wb") as fh:
+            fh.write(hdr.encode()); fh.write(vert.tobytes())
+        export_cams(data, str(out).replace(".ply", ".cams.json")); print(f"{n_px:,} owned pixels as points -> {out} ({out.stat().st_size / 1e6:.0f} MB); {time.time() - t0:.0f}s"); return
     uk, inv = torch.unique(key, return_inverse=True); nv = len(uk)
     pos = torch.zeros((nv, 3), device=dev).index_add_(0, inv, P); col = torch.zeros((nv, 3), device=dev).index_add_(0, inv, C); cnt = torch.zeros(nv, device=dev).index_add_(0, inv, torch.ones(n_px, device=dev))
     keep = cnt >= a.min_votes; pos = (pos[keep] / cnt[keep, None]).cpu().numpy(); col = (col[keep] / cnt[keep, None]).cpu().numpy().clip(0, 255).astype(np.uint8); n = len(pos)
