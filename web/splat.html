@@ -27,7 +27,9 @@
 import * as THREE from 'three';
 import * as GS from './gaussian-splats-3d.module.js';
 const $ = id => document.getElementById(id); const view = $('view');
-const camera = new THREE.PerspectiveCamera(75, Math.max(1, view.clientWidth) / Math.max(1, view.clientHeight), 0.05, 600);
+// the game's field of view: 103 degrees across, whatever the window's shape, so the flight frames the world as the capture did
+const HFOV = 103; const vfov = aspect => 2 * Math.atan(Math.tan(HFOV / 2 * Math.PI / 180) / aspect) * 180 / Math.PI;
+const camera = new THREE.PerspectiveCamera(vfov(Math.max(1, view.clientWidth) / Math.max(1, view.clientHeight)), Math.max(1, view.clientWidth) / Math.max(1, view.clientHeight), 0.05, 600);
 const pos = camera.position; let yaw = 0, pitch = 0, speed = 3, viewer = null, cams = null, ride = false, rideT = 0, current = '', loading = false;
 const keys = {};
 // the export mirrors x (the map's frame is left-handed, three.js is not), so east = -x here
@@ -56,7 +58,7 @@ async function load(url, label) {
     viewer = new GS.Viewer(opts);
     const cj = url.startsWith('blob:') ? null : await fetch(url.replace(/\.ply$/i, '.cams.json')).then(r => r.ok ? r.json() : null).catch(() => null);
     if (cj && cj.pos && cj.pos.length) { cams = cj; $('kf').max = cj.pos.length - 1; setFrame(0); } else { pos.set(0, 2, 0); yaw = 0; pitch = 0; }
-    const so = { progressiveLoad: true, showLoadingUI: true, splatAlphaRemovalThreshold: 5 };
+    const so = { progressiveLoad: true, showLoadingUI: true, splatAlphaRemovalThreshold: 1 };
     if (url.startsWith('blob:') && GS.SceneFormat) so.format = /\.ksplat$/i.test(label) ? GS.SceneFormat.KSplat : /\.splat$/i.test(label) ? GS.SceneFormat.Splat : GS.SceneFormat.Ply;
     await viewer.addSplatScene(url, so);
     if (new URLSearchParams(location.search).has('shot')) {   // test mode: draw a few frames, then post the canvas to the server as _viewer_shot.jpg
@@ -83,7 +85,7 @@ view.addEventListener('wheel', e => { speed = Math.max(0.2, Math.min(60, speed *
 window.addEventListener('keydown', e => { if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return; keys[e.code] = true; if (e.code === 'KeyR') setFrame(0); });
 window.addEventListener('keyup', e => { keys[e.code] = false; });
 window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
-window.addEventListener('resize', () => { camera.aspect = view.clientWidth / view.clientHeight; camera.updateProjectionMatrix(); if (viewer && viewer.renderer) viewer.renderer.setSize(view.clientWidth, view.clientHeight); });
+window.addEventListener('resize', () => { camera.aspect = view.clientWidth / view.clientHeight; camera.fov = vfov(camera.aspect); camera.updateProjectionMatrix(); if (viewer && viewer.renderer) viewer.renderer.setSize(view.clientWidth, view.clientHeight); });
 let last = performance.now(), frames = 0, fpsT = last, fps = 0;
 function loop(now) {
   requestAnimationFrame(loop); const dt = Math.min(0.1, (now - last) / 1000); last = now;

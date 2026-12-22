@@ -21,7 +21,7 @@ PROPS = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2", "opacity
 C0 = 0.28209479177387814
 
 
-def export_ply(run: str | Path, out_ply: str | Path, min_opacity: float = 0.05) -> int:
+def export_ply(run: str | Path, out_ply: str | Path, min_opacity: float = 0.01) -> int:      # 0.01: 58 dB from the full set on kr6, 0.05 was 35 dB
     Z = np.load(Path(run) / "splat.npz")
     keep = Z["opacities"] > min_opacity
     m = Z["means"][keep].astype(np.float32).copy(); dc = ((Z["colors"][keep] - 0.5) / C0).astype(np.float32)
