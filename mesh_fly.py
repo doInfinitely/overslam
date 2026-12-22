@@ -6,7 +6,8 @@ Controls: drag the mouse to look · W A S D move · Q E down / up · shift fast 
 capture's first frame · [ and ] step along the capture's path · L lit / unlit · Esc quits.  The title bar shows where
 you are in the map's frame (east, up, north).  --shot <file.jpg> renders one frame off-screen and exits (a test).
 --evolve <dir> scrubs mesh_evolve.py's snapshots: , and . step, P plays, Home / End jump, and new snapshots are picked
-up every two seconds while the run is still writing them.
+up every two seconds while the run is still writing them.  --fuse <threshold> runs mesh_fuse.py's polygon fusion in
+the background (snapshots beside the .ply) and scrubs its iterations the same way; C colours by polygon.
 
 Needs: pip install moderngl glfw numpy pillow
 """
@@ -69,11 +70,21 @@ def main():
     ap.add_argument("ply"); ap.add_argument("--size", default="1920x1080"); ap.add_argument("--shot", default=None, help="render one frame to this file and exit")
     ap.add_argument("--frame", type=int, default=0, help="start at this frame of the capture's path")
     ap.add_argument("--evolve", default=None, help="a mesh_evolve.py output dir: scrub its step_NNNN.npy snapshots"); ap.add_argument("--step", type=int, default=-1, help="with --evolve: start at this snapshot index (-1: the latest)")
+    ap.add_argument("--fuse", type=float, default=None, help="polygon fusion threshold (cosine between normals, e.g. 0.95): run mesh_fuse.py in the background and scrub its iterations"); ap.add_argument("--fuse-iters", type=int, default=20)
+    ap.add_argument("--by-polygon", action="store_true", help="start coloured by polygon (C toggles)")
     a = ap.parse_args()
     import glfw, moderngl
     W, H = (int(v) for v in a.size.split("x"))
     t0 = time.time(); P, C, T = read_ply(a.ply); print(f"{len(P):,} vertices, {len(T):,} triangles read in {time.time() - t0:.1f}s", flush=True)
     cj = a.ply[:-4] + ".cams.json"; cams = json.load(open(cj)) if os.path.exists(cj) else None
+    if a.fuse is not None:
+        import threading
+        a.evolve = a.ply[:-4] + f"_fuse_{a.fuse:.3f}"
+        if not os.path.exists(os.path.join(a.evolve, "meta.json")) or len([f for f in os.listdir(a.evolve) if f.startswith("step_")]) < 2:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import mesh_fuse
+            threading.Thread(target=mesh_fuse.run, args=(P, T.astype(np.int64), a.fuse, a.evolve, a.fuse_iters), kwargs=dict(log=lambda m: print(m, flush=True)), daemon=True).start()
+        else:
+            print(f"fusion snapshots already in {a.evolve}", flush=True)
     if not glfw.init():
         sys.exit("glfw failed")
     glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3); glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3); glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
@@ -88,7 +99,19 @@ def main():
     vbo_p = ctx.buffer(P.tobytes()); vbo_c = ctx.buffer(C.tobytes()); ibo = ctx.buffer(T.tobytes())
     vao = ctx.vertex_array(prog, [(vbo_p, "3f", "in_pos"), (vbo_c, "3f", "in_col")], ibo, index_element_size=4)
     print(f"on the GPU in {time.time() - t0:.1f}s", flush=True)
-    state = dict(pos=np.array([0.0, 2.0, 0.0]), yaw=0.0, pitch=0.0, speed=3.0, lit=1, frame=0, drag=None, snaps=[], snap=-1, play=False, t_scan=0.0, t_play=0.0)
+    state = dict(pos=np.array([0.0, 2.0, 0.0]), yaw=0.0, pitch=0.0, speed=3.0, lit=1, frame=0, drag=None, snaps=[], snap=-1, play=False, t_scan=0.0, t_play=0.0, by_poly=a.by_polygon)
+    def poly_colours(labels):
+        h = (labels.astype(np.uint32) * np.uint32(2654435761)) & np.uint32(0xFFFFFF)
+        return (np.stack([(h >> 16) & 255, (h >> 8) & 255, h & 255], 1).astype(np.float32) / 255.0 * 0.75 + 0.2).astype(np.float32)
+    def apply_colours():
+        if state["by_poly"] and state["snaps"]:
+            lf = state["snaps"][state["snap"]].replace("step_", "lab_")
+            if os.path.exists(lf):
+                try:
+                    vbo_c.write(poly_colours(np.load(lf)).tobytes()); return
+                except Exception:
+                    pass
+        vbo_c.write(C.tobytes())
     def scan_snaps():
         if not a.evolve:
             return
@@ -107,7 +130,7 @@ def main():
         except Exception:
             return                                                   # still being written
         if len(Xk) == len(P):
-            vbo_p.write(Xk.tobytes()); state["snap"] = k
+            vbo_p.write(Xk.tobytes()); state["snap"] = k; apply_colours()
     if a.evolve:
         scan_snaps()
         if a.step >= 0:
@@ -142,6 +165,8 @@ def main():
             state["play"] = False; show_snap(len(state["snaps"]) - 1)
         elif key == glfw.KEY_P:
             state["play"] = not state["play"]
+        elif key == glfw.KEY_C:
+            state["by_poly"] = not state["by_poly"]; apply_colours()
     def on_button(w, button, action, mods):
         if button == glfw.MOUSE_BUTTON_LEFT:
             state["drag"] = glfw.get_cursor_pos(w) if action == glfw.PRESS else None
