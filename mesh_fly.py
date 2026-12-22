@@ -5,6 +5,8 @@ GPU, so the 18-million-triangle map opens in seconds.  Windows: py -3.12 mesh_fl
 Controls: drag the mouse to look · W A S D move · Q E down / up · shift fast · scroll changes speed · R back to the
 capture's first frame · [ and ] step along the capture's path · L lit / unlit · Esc quits.  The title bar shows where
 you are in the map's frame (east, up, north).  --shot <file.jpg> renders one frame off-screen and exits (a test).
+--evolve <dir> scrubs mesh_evolve.py's snapshots: , and . step, P plays, Home / End jump, and new snapshots are picked
+up every two seconds while the run is still writing them.
 
 Needs: pip install moderngl glfw numpy pillow
 """
@@ -66,6 +68,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ply"); ap.add_argument("--size", default="1920x1080"); ap.add_argument("--shot", default=None, help="render one frame to this file and exit")
     ap.add_argument("--frame", type=int, default=0, help="start at this frame of the capture's path")
+    ap.add_argument("--evolve", default=None, help="a mesh_evolve.py output dir: scrub its step_NNNN.npy snapshots"); ap.add_argument("--step", type=int, default=-1, help="with --evolve: start at this snapshot index (-1: the latest)")
     a = ap.parse_args()
     import glfw, moderngl
     W, H = (int(v) for v in a.size.split("x"))
@@ -85,7 +88,30 @@ def main():
     vbo_p = ctx.buffer(P.tobytes()); vbo_c = ctx.buffer(C.tobytes()); ibo = ctx.buffer(T.tobytes())
     vao = ctx.vertex_array(prog, [(vbo_p, "3f", "in_pos"), (vbo_c, "3f", "in_col")], ibo, index_element_size=4)
     print(f"on the GPU in {time.time() - t0:.1f}s", flush=True)
-    state = dict(pos=np.array([0.0, 2.0, 0.0]), yaw=0.0, pitch=0.0, speed=3.0, lit=1, frame=0, drag=None)
+    state = dict(pos=np.array([0.0, 2.0, 0.0]), yaw=0.0, pitch=0.0, speed=3.0, lit=1, frame=0, drag=None, snaps=[], snap=-1, play=False, t_scan=0.0, t_play=0.0)
+    def scan_snaps():
+        if not a.evolve:
+            return
+        import glob
+        files = sorted(glob.glob(os.path.join(a.evolve, "step_*.npy")))
+        if len(files) != len(state["snaps"]):
+            was_last = state["snap"] == len(state["snaps"]) - 1; state["snaps"] = files
+            if was_last or state["snap"] < 0:
+                show_snap(len(files) - 1)
+    def show_snap(k):
+        if not state["snaps"]:
+            return
+        k = max(0, min(len(state["snaps"]) - 1, k))
+        try:
+            Xk = np.load(state["snaps"][k]).astype(np.float32)
+        except Exception:
+            return                                                   # still being written
+        if len(Xk) == len(P):
+            vbo_p.write(Xk.tobytes()); state["snap"] = k
+    if a.evolve:
+        scan_snaps()
+        if a.step >= 0:
+            show_snap(a.step)
     def look_along(f):
         state["yaw"] = math.atan2(-f[0], -f[2]); state["pitch"] = math.asin(max(-1.0, min(1.0, f[1])))
     def go_frame(k):
@@ -106,6 +132,16 @@ def main():
             go_frame(state["frame"] + 1)
         elif key == glfw.KEY_L:
             state["lit"] = 1 - state["lit"]
+        elif key == glfw.KEY_COMMA:
+            state["play"] = False; show_snap(state["snap"] - 1)
+        elif key == glfw.KEY_PERIOD:
+            state["play"] = False; show_snap(state["snap"] + 1)
+        elif key == glfw.KEY_HOME:
+            state["play"] = False; show_snap(0)
+        elif key == glfw.KEY_END:
+            state["play"] = False; show_snap(len(state["snaps"]) - 1)
+        elif key == glfw.KEY_P:
+            state["play"] = not state["play"]
     def on_button(w, button, action, mods):
         if button == glfw.MOUSE_BUTTON_LEFT:
             state["drag"] = glfw.get_cursor_pos(w) if action == glfw.PRESS else None
@@ -130,6 +166,10 @@ def main():
             if glfw.get_key(win, glfw.KEY_A) == glfw.PRESS: state["pos"] = state["pos"] - r * v
             if glfw.get_key(win, glfw.KEY_E) == glfw.PRESS: state["pos"][1] += v
             if glfw.get_key(win, glfw.KEY_Q) == glfw.PRESS: state["pos"][1] -= v
+        if a.evolve and now - state["t_scan"] > 2.0:
+            state["t_scan"] = now; scan_snaps()
+        if state["play"] and now - state["t_play"] > 0.25:
+            state["t_play"] = now; show_snap(state["snap"] + 1 if state["snap"] + 1 < len(state["snaps"]) else 0)
         mvp = perspective(103.0, fw / max(1, fh), 0.05, 600.0) @ view_matrix(state["pos"], state["yaw"], state["pitch"])
         prog["mvp"].write(mvp.T.astype(np.float32).tobytes()); prog["lit"].value = state["lit"]
         ctx.clear(0.06, 0.08, 0.1); vao.render(moderngl.TRIANGLES)
@@ -138,7 +178,7 @@ def main():
             img = Image.frombytes("RGB", (fw, fh), ctx.screen.read(components=3)).transpose(Image.FLIP_TOP_BOTTOM); img.save(a.shot, quality=92); print("->", a.shot); break
         glfw.swap_buffers(win); glfw.poll_events(); frames += 1
         if now - t_fps > 0.5:
-            p = state["pos"]; glfw.set_window_title(win, f"{os.path.basename(a.ply)}  east {-p[0]:.1f}  up {p[1]:.1f}  north {p[2]:.1f}  heading {((180 - math.degrees(state['yaw'])) % 360):.0f}  frame {state['frame']}  speed {state['speed']:.1f} m/s  {frames / (now - t_fps):.0f} fps"); frames = 0; t_fps = now
+            p = state["pos"]; glfw.set_window_title(win, f"{os.path.basename(a.ply)}  east {-p[0]:.1f}  up {p[1]:.1f}  north {p[2]:.1f}  heading {((180 - math.degrees(state['yaw'])) % 360):.0f}  frame {state['frame']}  speed {state['speed']:.1f} m/s  {frames / (now - t_fps):.0f} fps" + (f"   step {os.path.basename(state['snaps'][state['snap']])[5:9]} ({state['snap'] + 1}/{len(state['snaps'])}){' playing' if state['play'] else ''}" if state["snaps"] else "")); frames = 0; t_fps = now
     glfw.terminate()
 
 
