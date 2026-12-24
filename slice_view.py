@@ -143,8 +143,8 @@ def main():
         nav["end"] = np.array([float(v) for v in a.end.split(",")])
     ISO_VERT = """
     #version 330
-    uniform mat4 mvp; in vec3 in_pos; in vec3 in_col; out vec3 v_pos; out vec3 v_col;
-    void main() { v_pos = in_pos; v_col = in_col; gl_Position = mvp * vec4(in_pos, 1.0); }
+    uniform mat4 mvp; uniform float psize; in vec3 in_pos; in vec3 in_col; out vec3 v_pos; out vec3 v_col;
+    void main() { v_pos = in_pos; v_col = in_col; gl_Position = mvp * vec4(in_pos, 1.0); gl_PointSize = psize; }
     """
     ISO_FRAG = """
     #version 330
@@ -276,12 +276,17 @@ def main():
             V = np.stack([-pts[:, 0], pts[:, 1], pts[:, 2]], 1).astype(np.float32); Cc = np.tile(np.array([1.0, 0.9, 0.2], np.float32), (len(V), 1))
             nav["vao"] = ctx.vertex_array(iso_prog, [(ctx.buffer(V.tobytes()), "3f", "in_pos"), (ctx.buffer(Cc.tobytes()), "3f", "in_col")])
     # ---- picking: the terrain's cell index rendered under the cursor
+    PICK_VERT = """
+    #version 330
+    uniform mat4 mvp; uniform float psize; in vec3 in_pos; in vec3 in_col; flat out vec3 v_col;      // flat: the index must not blend across a triangle
+    void main() { v_col = in_col; gl_Position = mvp * vec4(in_pos, 1.0); gl_PointSize = psize; }
+    """
     PICK_FRAG = """
     #version 330
-    in vec3 v_pos; in vec3 v_col; out vec4 f_col;
+    flat in vec3 v_col; out vec4 f_col;
     void main() { f_col = vec4(v_col, 1.0); }
     """
-    pick_prog = ctx.program(vertex_shader=ISO_VERT, fragment_shader=PICK_FRAG); pick = dict(fbo=None, size=None, vao=None, vbo_c=None)
+    pick_prog = ctx.program(vertex_shader=PICK_VERT, fragment_shader=PICK_FRAG); pick = dict(fbo=None, size=None, vao=None, vbo_c=None)
     def pick_surface(mx, my, fw, fh):
         if iso["vbo_p"] is None or nav["dims"] is None:
             return None
@@ -298,9 +303,9 @@ def main():
         if pick["vao"] is not None:
             pick["vao"].release()
         pick["vao"] = ctx.vertex_array(pick_prog, [(iso["vbo_p"], "3f", "in_pos"), (pick["vbo_c"], "3f", "in_col")], iso["ibo"], index_element_size=4)
-        pick["fbo"].use(); ctx.viewport = (0, 0, fw, fh); pick["fbo"].clear(0, 0, 0, 0, depth=1.0); pick_prog["mvp"].write(iso_mvp(fw, fh).T.tobytes()); pick["vao"].render(moderngl.TRIANGLES)
+        pick["fbo"].use(); ctx.viewport = (0, 0, fw, fh); pick["fbo"].clear(0, 0, 0, 0, depth=1.0); pick_prog["mvp"].write(iso_mvp(fw, fh).T.tobytes()); pick_prog["psize"].value = 1.0; pick["vao"].render(moderngl.TRIANGLES)
         px = int(mx); py = int(fh - 1 - my); data = np.frombuffer(pick["fbo"].read(viewport=(max(0, px), max(0, py), 1, 1), components=4), np.uint8); ctx.screen.use()
-        k = int(data[0]) + (int(data[1]) << 8) + (int(data[2]) << 16)
+        k = int(data[0]) + (int(data[1]) << 8) + (int(data[2]) << 16)          # exact: each channel is a whole byte, passed flat
         if k == 0:
             return None
         k -= 1; cy, cx = divmod(k, nx); return np.array([nav["lo"][0] + (cx + 0.5) * nav["cell"], nav["lo"][1] + (cy + 0.5) * nav["cell"]])
@@ -382,12 +387,13 @@ def main():
                 st["t_hm"] = now; build_height_map(fw, fh)
             ctx.viewport = (0, 0, fw, fh); ctx.clear(0.03, 0.03, 0.04)
             if iso["vao"] is not None:
-                mvp = iso_mvp(fw, fh); iso_prog["mvp"].write(mvp.T.tobytes()); iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 1; ctx.disable(moderngl.BLEND); iso["vao"].render(moderngl.TRIANGLES)
-                iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 0; ctx.line_width = 3.0; ctx.point_size = 12.0
+                mvp = iso_mvp(fw, fh); iso_prog["mvp"].write(mvp.T.tobytes()); iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 1; iso_prog["psize"].value = 1.0; ctx.disable(moderngl.BLEND); iso["vao"].render(moderngl.TRIANGLES)
+                iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 0; ctx.disable(moderngl.DEPTH_TEST)
                 if nav["vao"] is not None:
-                    nav["vao"].render(moderngl.LINE_STRIP)
+                    iso_prog["psize"].value = 5.0; nav["vao"].render(moderngl.LINE_STRIP); nav["vao"].render(moderngl.POINTS)
                 if nav["markers"] is not None:
-                    nav["markers"].render(moderngl.POINTS)
+                    iso_prog["psize"].value = 16.0; nav["markers"].render(moderngl.POINTS)
+                ctx.enable(moderngl.DEPTH_TEST)
                 ctx.enable(moderngl.BLEND); ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA; iso_prog["alpha"].value = 0.18; iso_prog["lit"].value = 0; iso["plane"].render(moderngl.TRIANGLES); ctx.disable(moderngl.BLEND)
         else:
             ctx.viewport = (0, 0, fw, fh)
@@ -397,12 +403,15 @@ def main():
             if nav["path"] is not None or nav["markers"] is not None:
                 # the path and markers in plan coordinates through the plan program: reuse the iso program with an orthographic top-down matrix
                 top = np.array([[-2 * st["ppm"] / fw, 0, 0, 2 * st["ppm"] / fw * st["centre"][0]], [0, 0, 2 * st["ppm"] / fh, -2 * st["ppm"] / fh * st["centre"][1]], [0, 0, 0, -0.5], [0, 0, 0, 1]], np.float32)
-                iso_prog["mvp"].write(top.T.tobytes()); iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 0; ctx.line_width = 3.0; ctx.point_size = 12.0; ctx.disable(moderngl.DEPTH_TEST)
-                if nav["vao"] is not None: nav["vao"].render(moderngl.LINE_STRIP)
-                if nav["markers"] is not None: nav["markers"].render(moderngl.POINTS)
+                iso_prog["mvp"].write(top.T.tobytes()); iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 0; ctx.disable(moderngl.DEPTH_TEST)
+                if nav["vao"] is not None: iso_prog["psize"].value = 5.0; nav["vao"].render(moderngl.LINE_STRIP); nav["vao"].render(moderngl.POINTS)
+                if nav["markers"] is not None: iso_prog["psize"].value = 16.0; nav["markers"].render(moderngl.POINTS)
                 ctx.enable(moderngl.DEPTH_TEST)
         if a.click and not st.get("clicked"):
-            st["clicked"] = True; cx_, cy_ = (float(v) for v in a.click.split(",")); place(cx_, cy_, False); print("test click:", nav["note"], nav["start"]); continue
+            st["clicked"] = True
+            for spec in a.click.split(";"):
+                parts = spec.split(","); place(float(parts[0]), float(parts[1]), len(parts) > 2 and parts[2] == "s"); print("test click:", nav["note"], "start", nav["start"], "end", nav["end"])
+            continue
         if a.shot:
             from PIL import Image
             Image.frombytes("RGB", (fw, fh), ctx.screen.read(components=3)).transpose(Image.FLIP_TOP_BOTTOM).save(a.shot, quality=92); print("->", a.shot, nav["note"]); break
