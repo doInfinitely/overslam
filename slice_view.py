@@ -293,7 +293,7 @@ def main():
         while c != -9999 and c >= 0:
             cells.append(c); c = pred[c]
         cells.reverse(); rr, cc = np.divmod(np.array(cells), nx)
-        pts = np.stack([lo[0] + (cc + 0.5) * cell, H[rr, cc] + a.agent_h, lo[1] + (rr + 0.5) * cell], 1); nav["path"] = pts
+        pts = np.stack([lo[0] + (cc + 0.5) * cell, H[rr, cc] + 0.04, lo[1] + (rr + 0.5) * cell], 1); nav["path"] = pts
         nav["note"] = f"path {dist[i1]:.1f} m over {len(cells)} cells, climbs {float(np.clip(np.diff(pts[:, 1]), 0, None).sum()):.1f} m ({(time.time() - t) * 1000:.0f} ms; {nav['graph_note']})"; build_path_vao(pts)
     def build_path_vao(pts):
         for key in ("vao", "markers"):
@@ -302,8 +302,8 @@ def main():
         marks = []; mcol = []
         for key, col in (("start", (0.2, 1.0, 0.3)), ("end", (1.0, 0.3, 0.3))):
             if nav[key] is not None:
-                if nav.get(key + "_y") is None and nav["H"] is not None:                    # fixed at placement: the ground then, plus the traveller's height
-                    c = cell_of(nav[key]); nav[key + "_y"] = (nav["H"][c] + a.agent_h) if (c is not None and nav["have"][c]) else st["alt"]
+                if nav.get(key + "_y") is None and nav["H"] is not None:                    # fixed at placement: the surface clicked, as it was then
+                    c = cell_of(nav[key]); nav[key + "_y"] = (nav["H"][c] + 0.04) if (c is not None and nav["have"][c]) else st["alt"]
                 if nav.get(key + "_y") is not None:
                     marks.append([-nav[key][0], nav[key + "_y"], nav[key][1]]); mcol.append(col)
         if marks:
