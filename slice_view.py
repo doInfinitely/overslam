@@ -95,6 +95,7 @@ def main():
     ap.add_argument("--agent-h", type=float, default=1.3, help="the traveller's height above the ground under it (m)"); ap.add_argument("--max-climb", type=float, default=0.6, help="largest rise of the ground between neighbouring cells a step may take (m)")
     ap.add_argument("--voxel", type=float, default=0.25, help="occupancy voxel for the free-space test (m)"); ap.add_argument("--start", default=None, help="east,north"); ap.add_argument("--end", default=None, help="east,north")
     ap.add_argument("--click", default=None, help="test: perform a right click at these window pixels (x,y) before the shot")
+    ap.add_argument("--bench", action="store_true", help="test: time 60 frames while panning in each view and exit")
     a = ap.parse_args()
     import glfw, moderngl
     W, H = (int(v) for v in a.size.split("x")); t0 = time.time()
@@ -206,7 +207,7 @@ def main():
             iso["plane"].release()
         iso["plane"] = ctx.vertex_array(iso_prog, [(ctx.buffer(pq.tobytes()), "3f", "in_pos"), (ctx.buffer(cq.tobytes()), "3f", "in_col")])
         nav.update(H=Hm.copy(), have=have.copy(), lo=lo.copy(), cell=cell, dims=(nx, ny), span=span.copy())
-        st["dirty"] = False; plan_path(); return nx, ny, int(have.sum())
+        st["dirty"] = False; nav["stale"] = time.time(); build_path_vao([]); return nx, ny, int(have.sum())
     def cell_of(pt):
         if nav["lo"] is None:
             return None
@@ -370,12 +371,10 @@ def main():
                 st["centre"] = st["centre"] - np.array([(x - x0), -(y - y0)], np.float32) / st["ppm"]
             st["drag"] = (x, y)
     glfw.set_scroll_callback(win, on_scroll); glfw.set_key_callback(win, on_key); glfw.set_mouse_button_callback(win, on_button); glfw.set_cursor_pos_callback(win, on_move)
-    last = time.time(); t_title = 0.0
-    while not glfw.window_should_close(win):
-        now = time.time(); dt = now - last; last = now
-        if st["play"]:
-            st["alt"] += 0.5 * dt; st["dirty"] = True
-        fw, fh = glfw.get_framebuffer_size(win)
+    fw_last = [0, 0]
+    def draw_frame():
+        now = time.time(); dt = 1 / 60
+        fw, fh = glfw.get_framebuffer_size(win); fw_last[0] = fw; fw_last[1] = fh
         if st["iso"]:
             v = 0.6 * dt * fw / st["ppm"]
             ey, ex = math.cos(st["yaw"]), math.sin(st["yaw"])
@@ -407,19 +406,44 @@ def main():
                 if nav["vao"] is not None: iso_prog["psize"].value = 5.0; nav["vao"].render(moderngl.LINE_STRIP); nav["vao"].render(moderngl.POINTS)
                 if nav["markers"] is not None: iso_prog["psize"].value = 16.0; nav["markers"].render(moderngl.POINTS)
                 ctx.enable(moderngl.DEPTH_TEST)
+
+    last = time.time(); t_title = 0.0; frames = 0; t_fps = last; fps = 0.0
+    if a.bench:
+        def bench(label, n=60):
+            glfw.poll_events(); ctx.finish(); t = time.time()
+            for i in range(n):
+                st["centre"] = st["centre"] + np.array([0.05, 0.0], np.float32); draw_frame(); glfw.swap_buffers(win)
+            ctx.finish(); print(f"  {label}: {(time.time() - t) / n * 1000:.1f} ms per frame", flush=True)
+    while not glfw.window_should_close(win):
+        now = time.time(); dt = now - last; last = now
+        if st["play"]:
+            st["alt"] += 0.5 * dt; st["dirty"] = True
+        draw_frame()
+        if nav.get("stale") and now - nav["stale"] > 0.5 and not st["dirty"]:
+            nav["stale"] = None; plan_path()
+        if a.bench:
+            st["iso"] = False; bench("plan, default zoom"); st["ppm"] *= 6; bench("plan, zoomed in 6x"); st["ppm"] /= 6
+            st["iso"] = True; st["dirty"] = True; draw_frame(); bench("height map (terrain built once)"); break
         if a.click and not st.get("clicked"):
             st["clicked"] = True
             for spec in a.click.split(";"):
                 parts = spec.split(","); place(float(parts[0]), float(parts[1]), len(parts) > 2 and parts[2] == "s"); print("test click:", nav["note"], "start", nav["start"], "end", nav["end"])
-            continue
+            nav["stale"] = None; continue
         if a.shot:
+            if nav.get("stale"):
+                nav["stale"] = None; plan_path(); draw_frame()
             from PIL import Image
-            Image.frombytes("RGB", (fw, fh), ctx.screen.read(components=3)).transpose(Image.FLIP_TOP_BOTTOM).save(a.shot, quality=92); print("->", a.shot, nav["note"]); break
-        glfw.swap_buffers(win); glfw.poll_events()
+            Image.frombytes("RGB", (fw_last[0], fw_last[1]), ctx.screen.read(components=3)).transpose(Image.FLIP_TOP_BOTTOM).save(a.shot, quality=92); print("->", a.shot, nav["note"]); break
+        glfw.swap_buffers(win); glfw.poll_events(); frames += 1
+        if now - t_fps > 0.5:
+            fps = frames / (now - t_fps); frames = 0; t_fps = now
         if now - t_title > 0.2:
             t_title = now; probe = "point" if st["radius"] <= 0 else "%.2f m cylinder" % st["radius"]
             mode = ("height map: probe %s, %.2f m cells%s" % (probe, st.get("cell_eff", a.cell), (", fill to %.1f m" % a.fill) if st["fill"] and a.fill > 0 else "")) if st["iso"] else ("plan: slab %.2f m" % st["thick"])
-            glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   {mode}   {st['ppm']:.1f} px/m   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}" + (f"   |   {nav['note']}" if nav["note"] else ""))
+            glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   {mode}   {st['ppm']:.1f} px/m   {fps:.0f} fps   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}" + (f"   |   {nav['note']}" if nav["note"] else ""))
+    glfw.terminate()
+
+
     glfw.terminate()
 
 
