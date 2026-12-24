@@ -134,10 +134,12 @@ def main():
     iso = dict(vao=None, vbo_p=None, vbo_c=None, ibo=None, ntri=0, plane=None, fbo=None, dims=None)
     def turbo(t):
         t = np.clip(t, 0, 1)[..., None]; r = np.clip(1.5 - np.abs(4 * t - 3), 0, 1); g = np.clip(1.5 - np.abs(4 * t - 2), 0, 1); b = np.clip(1.5 - np.abs(4 * t - 1), 0, 1); return np.concatenate([r, g, b], -1).astype(np.float32)
+    # the height map covers the whole map's footprint (2 m margin), whatever the zoom: the cell grows if 1024 cells will not span it
+    ext_lo = np.array([east.min() - 2, north.min() - 2], np.float64); ext_span = np.array([east.max() - east.min() + 4, north.max() - north.min() + 4], np.float64)
     def build_height_map(fw, fh):
         from scipy import ndimage
-        half = np.array([fw, fh], np.float64) / (2 * st["ppm"]); lo = st["centre"] - half; span = 2 * half
-        nx = int(min(1024, max(16, round(span[0] / a.cell)))); ny = int(min(1024, max(16, round(span[1] / a.cell))))
+        lo = ext_lo; span = ext_span; cell = max(a.cell, span.max() / 1024)
+        nx = int(max(16, round(span[0] / cell))); ny = int(max(16, round(span[1] / cell)))
         if iso["dims"] != (nx, ny):
             if iso["fbo"] is not None:
                 iso["fbo"].release()
@@ -149,7 +151,7 @@ def main():
         Hm = np.frombuffer(fbo.color_attachments[1].read(), np.float32).reshape(ny, nx).copy(); col = np.frombuffer(fbo.color_attachments[0].read(), np.uint8).reshape(ny, nx, 3).astype(np.float32) / 255.0
         ctx.screen.use()
         have = Hm > -1e8; Hm[~have] = -1e9
-        r_cells = int(round(st["radius"] / a.cell))
+        r_cells = int(round(st["radius"] / cell)); st["cell_eff"] = cell
         if r_cells > 0:
             yy, xx = np.mgrid[-r_cells:r_cells + 1, -r_cells:r_cells + 1]; disc = (xx * xx + yy * yy) <= r_cells * r_cells
             Hd = ndimage.maximum_filter(Hm, footprint=disc, mode="nearest"); have_d = Hd > -1e8
@@ -192,14 +194,13 @@ def main():
         if glfw.get_key(w, glfw.KEY_LEFT_CONTROL) == glfw.PRESS:
             st["ppm"] = max(0.5, min(400.0, st["ppm"] * (1.15 ** dy)))
         else:
-            st["alt"] += dy * (0.5 if glfw.get_key(w, glfw.KEY_LEFT_SHIFT) == glfw.PRESS else 0.1)
-        st["dirty"] = True
+            st["alt"] += dy * (0.5 if glfw.get_key(w, glfw.KEY_LEFT_SHIFT) == glfw.PRESS else 0.1); st["dirty"] = True
     def on_key(w, key, sc, action, mods):
         if action != glfw.PRESS:
             return
         if key == glfw.KEY_ESCAPE: glfw.set_window_should_close(w, True)
-        elif key in (glfw.KEY_EQUAL, glfw.KEY_KP_ADD): st["ppm"] = min(400.0, st["ppm"] * 1.3); st["dirty"] = True
-        elif key in (glfw.KEY_MINUS, glfw.KEY_KP_SUBTRACT): st["ppm"] = max(0.5, st["ppm"] / 1.3); st["dirty"] = True
+        elif key in (glfw.KEY_EQUAL, glfw.KEY_KP_ADD): st["ppm"] = min(400.0, st["ppm"] * 1.3)
+        elif key in (glfw.KEY_MINUS, glfw.KEY_KP_SUBTRACT): st["ppm"] = max(0.5, st["ppm"] / 1.3)
         elif key == glfw.KEY_LEFT_BRACKET:
             if st["iso"]: st["radius"] = 0.0 if st["radius"] <= a.cell * 1.01 else max(0.0, st["radius"] / 1.4); st["dirty"] = True
             else: st["thick"] = max(0.02, st["thick"] / 1.4)
@@ -218,7 +219,7 @@ def main():
             if st["iso"]:
                 st["yaw"] += (x - x0) * 0.005; st["elev"] = max(math.radians(5), min(math.radians(89), st["elev"] + (y - y0) * 0.005))
             else:
-                st["centre"] = st["centre"] - np.array([(x - x0), -(y - y0)], np.float32) / st["ppm"]; st["dirty"] = True
+                st["centre"] = st["centre"] - np.array([(x - x0), -(y - y0)], np.float32) / st["ppm"]
             st["drag"] = (x, y)
     glfw.set_scroll_callback(win, on_scroll); glfw.set_key_callback(win, on_key); glfw.set_mouse_button_callback(win, on_button); glfw.set_cursor_pos_callback(win, on_move)
     last = time.time(); t_title = 0.0
@@ -233,7 +234,7 @@ def main():
             if glfw.get_key(win, glfw.KEY_W) == glfw.PRESS: st["centre"] = st["centre"] + np.array([ex, ey], np.float32) * v; st["dirty"] = True
             if glfw.get_key(win, glfw.KEY_S) == glfw.PRESS: st["centre"] = st["centre"] - np.array([ex, ey], np.float32) * v; st["dirty"] = True
             if glfw.get_key(win, glfw.KEY_D) == glfw.PRESS: st["centre"] = st["centre"] + np.array([ey, -ex], np.float32) * v; st["dirty"] = True
-            if glfw.get_key(win, glfw.KEY_A) == glfw.PRESS: st["centre"] = st["centre"] - np.array([ey, -ex], np.float32) * v; st["dirty"] = True
+            if glfw.get_key(win, glfw.KEY_A) == glfw.PRESS: st["centre"] = st["centre"] - np.array([ey, -ex], np.float32) * v
             if st["dirty"] and (now - st["t_hm"] > 0.15 or a.shot):
                 st["t_hm"] = now; build_height_map(fw, fh)
             ctx.viewport = (0, 0, fw, fh); ctx.clear(0.03, 0.03, 0.04)
@@ -251,7 +252,7 @@ def main():
         glfw.swap_buffers(win); glfw.poll_events()
         if now - t_title > 0.2:
             t_title = now; probe = "point" if st["radius"] <= 0 else "%.2f m cylinder" % st["radius"]
-            mode = ("height map: probe %s, %g m cells" % (probe, a.cell)) if st["iso"] else ("plan: slab %.2f m" % st["thick"])
+            mode = ("height map: probe %s, %.2f m cells" % (probe, st.get("cell_eff", a.cell))) if st["iso"] else ("plan: slab %.2f m" % st["thick"])
             glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   {mode}   {st['ppm']:.1f} px/m   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}")
     glfw.terminate()
 
