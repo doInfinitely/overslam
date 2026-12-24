@@ -16,8 +16,9 @@ the fill radius, the point check widened until it hits) · G toggles headroom (b
 with the traveller's height of free air above it, so sills, signs and lintels below the plane are walked under) ·
 P plays the altitude upward · R resets · Esc quits.
 Paths: right click places the start on the surface under the cursor, shift + right click the end, and a shortest
-path is drawn when one exists.  The points and the path stay put when the view plane moves; placing a point plans
-again, on the terrain as it is then.  The traveller is a point 1.3 m above the ground directly below it, moving
+path is drawn when one exists.  Navigation runs on a fixed model of the ground built once from the whole cloud,
+every layer with the traveller's headroom (a street under a bridge and the bridge are both there); the view plane
+only decides which surface a click lands on.  The traveller is a point 1.3 m above the ground directly below it, moving
 between neighbouring cells; a step is allowed when the straight line between its two positions crosses no occupied
 voxel of the point cloud (--voxel) and climbs no more than --max-climb.  --start / --end east,north place them from
 the command line.
@@ -98,7 +99,7 @@ def main():
     ap.add_argument("--agent-h", type=float, default=1.3, help="the traveller's height above the ground under it (m)"); ap.add_argument("--max-climb", type=float, default=0.6, help="largest rise of the ground between neighbouring cells a step may take (m)")
     ap.add_argument("--voxel", type=float, default=0.25, help="occupancy voxel for the free-space test (m)"); ap.add_argument("--start", default=None, help="east,north"); ap.add_argument("--end", default=None, help="east,north")
     ap.add_argument("--max-drop", type=float, default=3.0, help="largest fall of the ground between neighbouring cells a step may take (m)")
-    ap.add_argument("--no-headroom", action="store_true", help="the height map as the plain highest surface below the plane; by default a surface counts as ground only with the traveller's height of free air above it (G toggles)")
+    ap.add_argument("--headroom", action="store_true", help="view only: show as terrain just the surfaces with the traveller's height of free air above them (G toggles); navigation is unaffected")
     ap.add_argument("--click", default=None, help="test: perform a right click at these window pixels (x,y) before the shot")
     ap.add_argument("--bench", action="store_true", help="test: time 60 frames while panning in each view and exit")
     a = ap.parse_args()
@@ -136,12 +137,69 @@ def main():
     """
     hm_prog = ctx.program(vertex_shader=HM_VERT, fragment_shader=HM_FRAG)
     hm_vao = ctx.vertex_array(hm_prog, [(ctx.buffer(P.tobytes()), "3f", "in_pos"), (ctx.buffer(C.tobytes()), "3f", "in_col")])
-    ymin = float(P[:, 1].min()); st_headroom = [not a.no_headroom]
+    ymin = float(P[:, 1].min()); st_headroom = [a.headroom]
     # ---- occupancy of the whole cloud for the free-space test: sorted voxel keys
     VB = 1 << 20; vx = np.floor(east / a.voxel).astype(np.int64) + VB // 2; vy = np.floor(P[:, 1] / a.voxel).astype(np.int64) + VB // 2; vz = np.floor(north / a.voxel).astype(np.int64) + VB // 2
     occ_keys = np.unique((vx * VB + vy) * VB + vz); print(f"{len(occ_keys):,} occupied voxels of {a.voxel} m", flush=True)
+    def occupied(E, Y, Nn):
+        k = ((np.floor(E / a.voxel).astype(np.int64) + VB // 2) * VB + (np.floor(Y / a.voxel).astype(np.int64) + VB // 2)) * VB + (np.floor(Nn / a.voxel).astype(np.int64) + VB // 2)
+        j = np.minimum(np.searchsorted(occ_keys, k), len(occ_keys) - 1); return occ_keys[j] == k
     ovx = occ_keys // (VB * VB) - VB // 2; ovy = (occ_keys // VB) % VB - VB // 2; ovz = occ_keys % VB - VB // 2        # east, height, north voxel indices
-    cx0, cz0 = int(ovx.min()), int(ovz.min()); ncx, ncz = int(ovx.max()) - cx0 + 1, int(ovz.max()) - cz0 + 1; vy0 = int(ovy.min())
+    cx0, cz0 = int(ovx.min()), int(ovz.min()); ncx, ncz = int(ovx.max()) - cx0 + 1, int(ovz.max()) - cz0 + 1; vy0 = int(ovy.min()); nvy = int(ovy.max()) - vy0 + 1
+    # the top of each occupied voxel: the highest point in it (the ground height a traveller stands on)
+    allk = (vx * VB + vy) * VB + vz; order = np.argsort(allk, kind="stable"); ks = allk[order]; ys = P[order, 1]
+    starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]]); vox_top = np.maximum.reduceat(ys, starts).astype(np.float32); del allk, order, ks, ys, starts
+    def build_nodes():
+        """Walkable ground, independent of the view: every surface voxel (occupied, free directly above) is a node, a floor,
+        a roof, a crate top, a street under a bridge and the bridge, each at its own ground height."""
+        # ground = a surface voxel: occupied, with the voxel directly above it free.  Clearance for the traveller is the
+        # step test's job (its straight line at 1.3 m above the ground must cross nothing), not a condition on the ground.
+        O = np.zeros((nvy + 2, ncz, ncx), bool); O[ovy - vy0, ovz - cz0, ovx - cx0] = True
+        walk = O[:nvy] & ~O[1:nvy + 1]
+        wz, wr, wc = np.nonzero(walk); key = ((wc + cx0 + VB // 2) * VB + (wz + vy0 + VB // 2)) * VB + (wr + cz0 + VB // 2)
+        j = np.searchsorted(occ_keys, key); h = vox_top[j]
+        if a.fill > 0:
+            # holes in the ground: an empty column within the fill radius takes the layers of the nearest column that has any
+            from scipy import ndimage
+            has = np.zeros((ncz, ncx), bool); has[wr, wc] = True
+            dist, (iy, ix) = ndimage.distance_transform_edt(~has, return_indices=True); tr, tc = np.nonzero((~has) & (dist * a.voxel <= a.fill))
+            colidx = wr.astype(np.int64) * ncx + wc; order = np.argsort(colidx, kind="stable"); cs = colidx[order]
+            src_col = iy[tr, tc].astype(np.int64) * ncx + ix[tr, tc]; lo_ = np.searchsorted(cs, src_col); hi_ = np.searchsorted(cs, src_col, side="right"); cnt = hi_ - lo_
+            tot = int(cnt.sum()); rep_t = np.repeat(np.arange(len(tr)), cnt); within = np.arange(tot) - np.repeat(np.cumsum(cnt) - cnt, cnt); src_nodes = order[lo_[rep_t] + within]
+            wc = np.concatenate([wc, tc[rep_t]]); wr = np.concatenate([wr, tr[rep_t]]); wz = np.concatenate([wz, wz[src_nodes]]); h = np.concatenate([h, h[src_nodes]])
+        return dict(col=wc, row=wr, z=wz, h=h, key=(wr.astype(np.int64) * ncx + wc) * 4096 + wz, n=len(wz))
+    def build_nav_graph(nodes):
+        """Steps between neighbouring columns' layers: climb and drop within limits, the traveller's straight line free."""
+        from scipy.sparse import coo_matrix
+        t = time.time(); col, row, z, h = nodes["col"], nodes["row"], nodes["z"], nodes["h"]; keys = nodes["key"]; order = np.argsort(keys); ks = keys[order]
+        D_up = int(np.ceil(a.max_climb / a.voxel)) + 1; D_dn = int(np.ceil(a.max_drop / a.voxel)) + 1
+        src = []; dst = []; wgt = []; tested = 0
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+            for dz in range(-D_dn, D_up + 1):
+                r2 = row + dy; c2 = col + dx; z2 = z + dz; ok = (r2 >= 0) & (r2 < ncz) & (c2 >= 0) & (c2 < ncx) & (z2 >= 0) & (z2 < nvy)
+                k2 = (r2.astype(np.int64) * ncx + c2) * 4096 + z2; j = np.minimum(np.searchsorted(ks, k2), len(ks) - 1); hit = ok & (ks[j] == k2); jb = order[j[hit]]; ia = np.flatnonzero(hit)
+                rise = h[jb] - h[ia]; fine = (rise <= a.max_climb) & (-rise <= a.max_drop); ia = ia[fine]; jb = jb[fine]
+                if not len(ia):
+                    continue
+                pa = np.stack([(col[ia] + cx0 + 0.5) * a.voxel, h[ia] + a.agent_h, (row[ia] + cz0 + 0.5) * a.voxel], 1); pb = np.stack([(col[jb] + cx0 + 0.5) * a.voxel, h[jb] + a.agent_h, (row[jb] + cz0 + 0.5) * a.voxel], 1)
+                seg = np.linalg.norm(pb - pa, axis=1); nsamp = int(np.ceil(seg.max() / a.voxel)) + 2; free = np.ones(len(ia), bool)
+                for q in range(nsamp):
+                    pt = pa + (pb - pa) * (q / (nsamp - 1)); free &= ~occupied(pt[:, 0], pt[:, 1], pt[:, 2])
+                tested += len(ia); src.append(ia[free]); dst.append(jb[free]); wgt.append(seg[free])
+        src = np.concatenate(src); dst = np.concatenate(dst); wgt = np.concatenate(wgt)
+        return coo_matrix((wgt, (src, dst)), shape=(nodes["n"], nodes["n"])).tocsr(), f"{len(src):,} steps of {tested:,} tested, {nodes['n']:,} ground voxels, {time.time() - t:.1f}s"
+    nodes = build_nodes(); nav_graph, nav_graph_note = build_nav_graph(nodes); print("navigation graph:", nav_graph_note, flush=True)
+    node_order = np.argsort(nodes["key"]); node_keys_sorted = nodes["key"][node_order]
+    def node_at(east, north, h_hint, tol=0.6):
+        """The ground layer at a column nearest the clicked surface height."""
+        c = int(np.floor(east / a.voxel)) - cx0; r = int(np.floor(north / a.voxel)) - cz0
+        if not (0 <= c < ncx and 0 <= r < ncz):
+            return None
+        base = (r * ncx + c) * 4096; lo_ = np.searchsorted(node_keys_sorted, base); hi_ = np.searchsorted(node_keys_sorted, base + 4096)
+        cand = node_order[lo_:hi_]
+        if not len(cand):
+            return None
+        d = np.abs(nodes["h"][cand] - h_hint); j = int(np.argmin(d)); return int(cand[j]) if d[j] <= tol else None
     def ground_cap(alt):
         """Per voxel column, the top of the highest voxel below the plane that has the traveller's height of free voxels
         above it: the ground under the traveller.  Overhead things, sills, signs, lintels, are walked past.  Returns the cap
@@ -154,9 +212,6 @@ def main():
         walk = O & (above == 0) & ((zs + vy0) < zmax)[:, None, None]
         top = (walk * (zs + 1)[:, None, None]).max(axis=0) - 1                                                       # highest walkable z, -1 none
         cap = np.where(top >= 0, (top + vy0 + 1) * a.voxel, -np.inf).astype(np.float32); return cap
-    def occupied(E, Y, Nn):
-        k = ((np.floor(E / a.voxel).astype(np.int64) + VB // 2) * VB + (np.floor(Y / a.voxel).astype(np.int64) + VB // 2)) * VB + (np.floor(Nn / a.voxel).astype(np.int64) + VB // 2)
-        j = np.minimum(np.searchsorted(occ_keys, k), len(occ_keys) - 1); return occ_keys[j] == k
     nav = dict(start=None, end=None, path=None, note="", H=None, have=None, lo=None, cell=None, dims=None, vao=None, markers=None)
     if a.start:
         nav["start"] = np.array([float(v) for v in a.start.split(",")])
@@ -238,63 +293,30 @@ def main():
         if iso["plane"] is not None:
             iso["plane"].release()
         iso["plane"] = ctx.vertex_array(iso_prog, [(ctx.buffer(pq.tobytes()), "3f", "in_pos"), (ctx.buffer(cq.tobytes()), "3f", "in_col")])
-        nav.update(H=Hm.copy(), have=have.copy(), lo=lo.copy(), cell=cell, dims=(nx, ny), span=span.copy(), graph=None)
+        nav.update(H=Hm.copy(), have=have.copy(), lo=lo.copy(), cell=cell, dims=(nx, ny), span=span.copy())
         st["dirty"] = False; return nx, ny, int(have.sum())
     def cell_of(pt):
         if nav["lo"] is None:
             return None
         cx = int((pt[0] - nav["lo"][0]) / nav["cell"]); cy = int((pt[1] - nav["lo"][1]) / nav["cell"]); nx, ny = nav["dims"]
         return (cy, cx) if 0 <= cx < nx and 0 <= cy < ny else None
-    def build_graph():
-        """Every step between neighbouring cells tested at once: climb and drop within limits, and the traveller's straight
-        line (1.3 m above the ground at both ends) crossing no occupied voxel.  The result is a sparse graph weighted by
-        the 3-D step length; a path is then one shortest-path call."""
-        from scipy.sparse import coo_matrix
-        H = nav["H"]; have = nav["have"]; cell = nav["cell"]; lo = nav["lo"]; ny, nx = H.shape; t = time.time()
-        idx = np.arange(nx * ny).reshape(ny, nx); src = []; dst = []; wgt = []; n_tested = 0
-        for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):                                        # four directions; both ways added
-            ya, xa = np.mgrid[max(0, -dy):ny - max(0, dy), max(0, -dx):nx - max(0, dx)]; yb, xb = ya + dy, xa + dx
-            ok = have[ya, xa] & have[yb, xb]; ya, xa, yb, xb = ya[ok], xa[ok], yb[ok], xb[ok]
-            ha, hb = H[ya, xa], H[yb, xb]; rise = hb - ha
-            ok = (rise <= a.max_climb) & (-rise <= a.max_drop)                                   # a -> b
-            ok_rev = (-rise <= a.max_climb) & (rise <= a.max_drop)                               # b -> a
-            keep = ok | ok_rev; ya, xa, yb, xb, ha, hb, ok, ok_rev = ya[keep], xa[keep], yb[keep], xb[keep], ha[keep], hb[keep], ok[keep], ok_rev[keep]
-            pa = np.stack([lo[0] + (xa + 0.5) * cell, ha + a.agent_h, lo[1] + (ya + 0.5) * cell], 1); pb = np.stack([lo[0] + (xb + 0.5) * cell, hb + a.agent_h, lo[1] + (yb + 0.5) * cell], 1)
-            seg = np.linalg.norm(pb - pa, axis=1); nsamp = int(np.ceil(seg.max() / a.voxel)) + 2 if len(seg) else 2
-            free = np.ones(len(pa), bool)
-            for k in range(nsamp):
-                q = pa + (pb - pa) * (k / (nsamp - 1)); free &= ~occupied(q[:, 0], q[:, 1], q[:, 2])
-            n_tested += len(pa)
-            ia = idx[ya, xa]; ib = idx[yb, xb]
-            f1 = free & ok; src.append(ia[f1]); dst.append(ib[f1]); wgt.append(seg[f1])
-            f2 = free & ok_rev; src.append(ib[f2]); dst.append(ia[f2]); wgt.append(seg[f2])
-        src = np.concatenate(src); dst = np.concatenate(dst); wgt = np.concatenate(wgt)
-        nav["graph"] = coo_matrix((wgt, (src, dst)), shape=(nx * ny, nx * ny)).tocsr(); nav["graph_note"] = f"{len(src):,} steps allowed of {2 * n_tested:,} tested in {time.time() - t:.1f}s"
     def plan_path():
         from scipy.sparse.csgraph import dijkstra
         nav["path"] = None
-        if nav["start"] is None or nav["end"] is None or nav["H"] is None:
-            if nav["H"] is not None:
-                build_path_vao([])                                      # the placed point shows at once
-            return
-        if nav.get("graph") is None:
-            build_graph()
-        s0 = cell_of(nav["start"]); g0 = cell_of(nav["end"]); H = nav["H"]; have = nav["have"]; cell = nav["cell"]; lo = nav["lo"]; ny, nx = H.shape
-        if s0 is None or g0 is None or not have[s0] or not have[g0]:
-            nav["note"] = "start or end is not on a surface"; build_path_vao([]); return
-        i0 = s0[0] * nx + s0[1]; i1 = g0[0] * nx + g0[1]; t = time.time()
-        dist, pred = dijkstra(nav["graph"], directed=True, indices=i0, return_predecessors=True)
+        if nav["start"] is None or nav["end"] is None:
+            build_path_vao([]); return
+        i0 = nav.get("start_node"); i1 = nav.get("end_node")
+        if i0 is None or i1 is None:
+            nav["note"] = "a point is not on walkable ground (no layer within 0.6 m of the clicked surface)"; build_path_vao([]); return
+        t = time.time(); dist, pred = dijkstra(nav_graph, directed=True, indices=i0, return_predecessors=True)
         if not np.isfinite(dist[i1]):
-            reached = np.flatnonzero(np.isfinite(dist)); nav["note"] = f"no path ({len(reached):,} cells reachable from the start, tinted magenta; {nav['graph_note']})"; build_path_vao([])
-            tint = iso["colours"].copy(); rr, cc = np.divmod(reached, nx); tint[rr, cc] = tint[rr, cc] * 0.4 + np.array([0.9, 0.1, 0.9], np.float32) * 0.6
-            iso["vbo_c"].write(tint.reshape(-1, 3).tobytes()); return
-        iso["vbo_c"].write(iso["colours"].reshape(-1, 3).tobytes())
+            nav["note"] = f"no path ({int(np.isfinite(dist).sum()):,} ground voxels reachable from the start; {nav_graph_note})"; build_path_vao([]); return
         cells = []; c = i1
-        while c != -9999 and c >= 0:
+        while c >= 0:
             cells.append(c); c = pred[c]
-        cells.reverse(); rr, cc = np.divmod(np.array(cells), nx)
-        pts = np.stack([lo[0] + (cc + 0.5) * cell, H[rr, cc] + 0.04, lo[1] + (rr + 0.5) * cell], 1); nav["path"] = pts
-        nav["note"] = f"path {dist[i1]:.1f} m over {len(cells)} cells, climbs {float(np.clip(np.diff(pts[:, 1]), 0, None).sum()):.1f} m ({(time.time() - t) * 1000:.0f} ms; {nav['graph_note']})"; build_path_vao(pts)
+        cells.reverse(); cells = np.array(cells)
+        pts = np.stack([(nodes["col"][cells] + cx0 + 0.5) * a.voxel, nodes["h"][cells] + 0.04, (nodes["row"][cells] + cz0 + 0.5) * a.voxel], 1); nav["path"] = pts
+        nav["note"] = f"path {dist[i1]:.1f} m over {len(cells)} steps, climbs {float(np.clip(np.diff(pts[:, 1]), 0, None).sum()):.1f} m ({(time.time() - t) * 1000:.0f} ms)"; build_path_vao(pts)
     def build_path_vao(pts):
         for key in ("vao", "markers"):
             if nav[key] is not None:
@@ -389,7 +411,8 @@ def main():
                     build_height_map(fw, fh)
             if hit is None:
                 nav["note"] = "no surface under the cursor"; return
-            key = "end" if shift else "start"; nav[key] = np.asarray(hit, np.float64); nav[key + "_y"] = None; plan_path()
+            key = "end" if shift else "start"; nav[key] = np.asarray(hit, np.float64); c = cell_of(nav[key]); h_vis = float(nav["H"][c]) if (c is not None and nav["have"][c]) else st["alt"]
+            nav[key + "_y"] = h_vis + 0.04; nav[key + "_node"] = node_at(hit[0], hit[1], h_vis); plan_path()
             if nav["path"] is None and not nav["note"].startswith("no path"):
                 nav["note"] = ("end" if shift else "start") + f" placed at east {hit[0]:.1f} north {hit[1]:.1f}" + ("" if nav["start"] is not None and nav["end"] is not None else "; place the other")
         except Exception as e:
@@ -456,7 +479,11 @@ def main():
             st["alt"] += 0.5 * dt; st["dirty"] = True
         draw_frame()
         if (a.start or a.end) and nav["H"] is not None and not st.get("planned_cli"):
-            st["planned_cli"] = True; plan_path(); draw_frame()        # points given on the command line are placed once the terrain exists
+            st["planned_cli"] = True
+            for key in ("start", "end"):
+                if nav[key] is not None:
+                    c = cell_of(nav[key]); h_vis = float(nav["H"][c]) if (c is not None and nav["have"][c]) else st["alt"]; nav[key + "_y"] = h_vis + 0.04; nav[key + "_node"] = node_at(nav[key][0], nav[key][1], h_vis)
+            plan_path(); draw_frame()                                  # points given on the command line are placed once the terrain exists
         if a.bench:
             st["iso"] = False; bench("plan, default zoom"); st["ppm"] *= 6; bench("plan, zoomed in 6x"); st["ppm"] /= 6
             st["iso"] = True; st["dirty"] = True; draw_frame(); bench("height map (terrain built once)"); break
