@@ -13,8 +13,9 @@ Controls: wheel moves the altitude (shift: 5x) · drag pans (plan) or turns (hei
 zoom (or ctrl + wheel) · [ and ] thin and thicken the slab (plan) or shrink and widen the cylinder (height map) ·
 C colours the terrain by the points instead of by height · F toggles --fill (a hole takes the nearest surface within
 the fill radius, the point check widened until it hits) · P plays the altitude upward · R resets · Esc quits.
-Paths (height-map view): right click places the start on the surface under the cursor, shift + right click the end,
-and an A* path is drawn when one exists.  The traveller is a point 1.3 m above the ground directly below it, moving
+Paths: right click places the start on the surface under the cursor, shift + right click the end, and a shortest
+path is drawn when one exists.  The points and the path stay put when the view plane moves; placing a point plans
+again, on the terrain as it is then.  The traveller is a point 1.3 m above the ground directly below it, moving
 between neighbouring cells; a step is allowed when the straight line between its two positions crosses no occupied
 voxel of the point cloud (--voxel) and climbs no more than --max-climb.  --start / --end east,north place them from
 the command line.
@@ -208,7 +209,7 @@ def main():
             iso["plane"].release()
         iso["plane"] = ctx.vertex_array(iso_prog, [(ctx.buffer(pq.tobytes()), "3f", "in_pos"), (ctx.buffer(cq.tobytes()), "3f", "in_col")])
         nav.update(H=Hm.copy(), have=have.copy(), lo=lo.copy(), cell=cell, dims=(nx, ny), span=span.copy(), graph=None)
-        st["dirty"] = False; nav["stale"] = time.time(); build_path_vao([]); return nx, ny, int(have.sum())
+        st["dirty"] = False; return nx, ny, int(have.sum())
     def cell_of(pt):
         if nav["lo"] is None:
             return None
@@ -270,10 +271,11 @@ def main():
                 nav[key].release(); nav[key] = None
         marks = []; mcol = []
         for key, col in (("start", (0.2, 1.0, 0.3)), ("end", (1.0, 0.3, 0.3))):
-            if nav[key] is not None and nav["H"] is not None:
-                c = cell_of(nav[key])
-                if c is not None and nav["have"][c]:
-                    marks.append([-nav[key][0], nav["H"][c] + a.agent_h, nav[key][1]]); mcol.append(col)
+            if nav[key] is not None:
+                if nav.get(key + "_y") is None and nav["H"] is not None:                    # fixed at placement: the ground then, plus the traveller's height
+                    c = cell_of(nav[key]); nav[key + "_y"] = (nav["H"][c] + a.agent_h) if (c is not None and nav["have"][c]) else st["alt"]
+                if nav.get(key + "_y") is not None:
+                    marks.append([-nav[key][0], nav[key + "_y"], nav[key][1]]); mcol.append(col)
         if marks:
             nav["markers"] = ctx.vertex_array(iso_prog, [(ctx.buffer(np.array(marks, np.float32).tobytes()), "3f", "in_pos"), (ctx.buffer(np.array(mcol, np.float32).tobytes()), "3f", "in_col")])
         if len(pts):
@@ -356,7 +358,7 @@ def main():
                     build_height_map(fw, fh)
             if hit is None:
                 nav["note"] = "no surface under the cursor"; return
-            nav["end" if shift else "start"] = np.asarray(hit, np.float64); plan_path()
+            key = "end" if shift else "start"; nav[key] = np.asarray(hit, np.float64); nav[key + "_y"] = None; plan_path()
             if nav["path"] is None and not nav["note"].startswith("no path"):
                 nav["note"] = ("end" if shift else "start") + f" placed at east {hit[0]:.1f} north {hit[1]:.1f}" + ("" if nav["start"] is not None and nav["end"] is not None else "; place the other")
         except Exception as e:
@@ -422,8 +424,6 @@ def main():
         if st["play"]:
             st["alt"] += 0.5 * dt; st["dirty"] = True
         draw_frame()
-        if nav.get("stale") and now - nav["stale"] > 0.5 and not st["dirty"]:
-            nav["stale"] = None; plan_path()
         if a.bench:
             st["iso"] = False; bench("plan, default zoom"); st["ppm"] *= 6; bench("plan, zoomed in 6x"); st["ppm"] /= 6
             st["iso"] = True; st["dirty"] = True; draw_frame(); bench("height map (terrain built once)"); break
@@ -431,10 +431,8 @@ def main():
             st["clicked"] = True
             for spec in a.click.split(";"):
                 parts = spec.split(","); place(float(parts[0]), float(parts[1]), len(parts) > 2 and parts[2] == "s"); print("test click:", nav["note"], "start", nav["start"], "end", nav["end"])
-            nav["stale"] = None; continue
+            continue
         if a.shot:
-            if nav.get("stale"):
-                nav["stale"] = None; plan_path(); draw_frame()
             from PIL import Image
             Image.frombytes("RGB", (fw_last[0], fw_last[1]), ctx.screen.read(components=3)).transpose(Image.FLIP_TOP_BOTTOM).save(a.shot, quality=92); print("->", a.shot, nav["note"]); break
         glfw.swap_buffers(win); glfw.poll_events(); frames += 1
