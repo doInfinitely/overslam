@@ -13,6 +13,11 @@ Controls: wheel moves the altitude (shift: 5x) · drag pans (plan) or turns (hei
 zoom (or ctrl + wheel) · [ and ] thin and thicken the slab (plan) or shrink and widen the cylinder (height map) ·
 C colours the terrain by the points instead of by height · F toggles --fill (a hole takes the nearest surface within
 the fill radius, the point check widened until it hits) · P plays the altitude upward · R resets · Esc quits.
+Paths (height-map view): right click places the start on the surface under the cursor, shift + right click the end,
+and an A* path is drawn when one exists.  The traveller is a point 1.3 m above the ground directly below it, moving
+between neighbouring cells; a step is allowed when the straight line between its two positions crosses no occupied
+voxel of the point cloud (--voxel) and climbs no more than --max-climb.  --start / --end east,north place them from
+the command line.
 East is right, north is up (the files are mirrored for the fly viewers; this undoes it).  --shot renders one frame.
 
   py -3.12 slice_view.py D:\\maps\\kr5_redo2\\mesh\\kr5_owned_points.ply --alt 1.0 --thick 0.3
@@ -87,6 +92,8 @@ def main():
     ap.add_argument("--cell", type=float, default=0.25, help="height-map cell (m)"); ap.add_argument("--centre", default=None, help="east,north to start on")
     ap.add_argument("--by-colour", action="store_true", help="height map coloured by the points rather than by height")
     ap.add_argument("--fill", type=float, default=0.0, help="fill holes in the height map: an empty cell takes the nearest cell with a surface, searching outward up to this radius (m); 0 = off; F toggles")
+    ap.add_argument("--agent-h", type=float, default=1.3, help="the traveller's height above the ground under it (m)"); ap.add_argument("--max-climb", type=float, default=0.6, help="largest rise of the ground between neighbouring cells a step may take (m)")
+    ap.add_argument("--voxel", type=float, default=0.25, help="occupancy voxel for the free-space test (m)"); ap.add_argument("--start", default=None, help="east,north"); ap.add_argument("--end", default=None, help="east,north")
     a = ap.parse_args()
     import glfw, moderngl
     W, H = (int(v) for v in a.size.split("x")); t0 = time.time()
@@ -122,6 +129,17 @@ def main():
     hm_prog = ctx.program(vertex_shader=HM_VERT, fragment_shader=HM_FRAG)
     hm_vao = ctx.vertex_array(hm_prog, [(ctx.buffer(P.tobytes()), "3f", "in_pos"), (ctx.buffer(C.tobytes()), "3f", "in_col")])
     ymin = float(P[:, 1].min())
+    # ---- occupancy of the whole cloud for the free-space test: sorted voxel keys
+    VB = 1 << 20; vx = np.floor(east / a.voxel).astype(np.int64) + VB // 2; vy = np.floor(P[:, 1] / a.voxel).astype(np.int64) + VB // 2; vz = np.floor(north / a.voxel).astype(np.int64) + VB // 2
+    occ_keys = np.unique((vx * VB + vy) * VB + vz); print(f"{len(occ_keys):,} occupied voxels of {a.voxel} m", flush=True)
+    def occupied(E, Y, Nn):
+        k = ((np.floor(E / a.voxel).astype(np.int64) + VB // 2) * VB + (np.floor(Y / a.voxel).astype(np.int64) + VB // 2)) * VB + (np.floor(Nn / a.voxel).astype(np.int64) + VB // 2)
+        j = np.minimum(np.searchsorted(occ_keys, k), len(occ_keys) - 1); return occ_keys[j] == k
+    nav = dict(start=None, end=None, path=None, note="", H=None, have=None, lo=None, cell=None, dims=None, vao=None, markers=None)
+    if a.start:
+        nav["start"] = np.array([float(v) for v in a.start.split(",")])
+    if a.end:
+        nav["end"] = np.array([float(v) for v in a.end.split(",")])
     ISO_VERT = """
     #version 330
     uniform mat4 mvp; in vec3 in_pos; in vec3 in_col; out vec3 v_pos; out vec3 v_col;
@@ -171,7 +189,7 @@ def main():
         e = lo[0] + (np.arange(nx) + 0.5) * span[0] / nx; nn = lo[1] + (np.arange(ny) + 0.5) * span[1] / ny
         E, Nn = np.meshgrid(e, nn); V = np.stack([-E, np.where(have, Hm, ymin), Nn], -1).astype(np.float32)             # back to the files' mirrored x for the shared camera
         lo_h, hi_h = (np.percentile(Hm[have], [2, 98]) if have.any() else (0, 1)); ramp = turbo((Hm - lo_h) / max(hi_h - lo_h, 1e-3))
-        Cc = (col if st["by_colour"] else ramp).astype(np.float32); Cc[~have] = 0
+        Cc = (col if st["by_colour"] else ramp).astype(np.float32); Cc[~have] = 0; iso["colours"] = Cc.copy()
         idx = np.arange(nx * ny).reshape(ny, nx); i00 = idx[:-1, :-1]; i10 = idx[:-1, 1:]; i01 = idx[1:, :-1]; i11 = idx[1:, 1:]
         ok = have[:-1, :-1] & have[:-1, 1:] & have[1:, :-1] & have[1:, 1:]
         tris = np.concatenate([np.stack([i00[ok], i10[ok], i11[ok]], 1), np.stack([i00[ok], i11[ok], i01[ok]], 1)]).astype(np.uint32)
@@ -186,7 +204,103 @@ def main():
         if iso["plane"] is not None:
             iso["plane"].release()
         iso["plane"] = ctx.vertex_array(iso_prog, [(ctx.buffer(pq.tobytes()), "3f", "in_pos"), (ctx.buffer(cq.tobytes()), "3f", "in_col")])
-        st["dirty"] = False; return nx, ny, int(have.sum())
+        nav.update(H=Hm.copy(), have=have.copy(), lo=lo.copy(), cell=cell, dims=(nx, ny), span=span.copy())
+        st["dirty"] = False; plan_path(); return nx, ny, int(have.sum())
+    def cell_of(pt):
+        if nav["lo"] is None:
+            return None
+        cx = int((pt[0] - nav["lo"][0]) / nav["cell"]); cy = int((pt[1] - nav["lo"][1]) / nav["cell"]); nx, ny = nav["dims"]
+        return (cy, cx) if 0 <= cx < nx and 0 <= cy < ny else None
+    def plan_path():
+        """A* on the height-map cells, 8-connected; a step needs free space along the traveller's straight line and a climb within --max-climb."""
+        import heapq
+        nav["path"] = None
+        if nav["start"] is None or nav["end"] is None or nav["H"] is None:
+            return
+        s0 = cell_of(nav["start"]); g0 = cell_of(nav["end"]); H = nav["H"]; have = nav["have"]; cell = nav["cell"]; lo = nav["lo"]; ny, nx = H.shape
+        if s0 is None or g0 is None or not have[s0] or not have[g0]:
+            nav["note"] = "start or end is not on a surface"; return
+        def pos(c):
+            return np.array([lo[0] + (c[1] + 0.5) * cell, H[c] + a.agent_h, lo[1] + (c[0] + 0.5) * cell])     # east, altitude, north
+        def free(pa, pb):
+            n = max(2, int(np.ceil(np.linalg.norm(pb - pa) / (a.voxel * 0.5))) + 1); t = np.linspace(0, 1, n)[:, None]; q = pa + (pb - pa) * t
+            return not occupied(q[:, 0], q[:, 1], q[:, 2]).any()
+        goal = pos(g0); openq = [(0.0, s0)]; came = {s0: None}; gsc = {s0: 0.0}; expanded = 0; found = False
+        while openq:
+            f, c = heapq.heappop(openq); expanded += 1
+            if c == g0:
+                found = True; break
+            if f > gsc.get(c, np.inf) + np.hypot(*((pos(c) - goal)[[0, 2]])) + 1e-9:
+                continue
+            pc = pos(c)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nb = (c[0] + dy, c[1] + dx)
+                    if not (0 <= nb[0] < ny and 0 <= nb[1] < nx) or not have[nb]:
+                        continue
+                    if H[nb] - H[c] > a.max_climb:
+                        continue
+                    pn = pos(nb); step = float(np.linalg.norm(pn - pc)); g2 = gsc[c] + step
+                    if g2 < gsc.get(nb, np.inf) and free(pc, pn):
+                        gsc[nb] = g2; came[nb] = c; heapq.heappush(openq, (g2 + float(np.hypot(*((pn - goal)[[0, 2]]))), nb))
+            if expanded > 400000:
+                break
+        if not found:
+            nav["note"] = f"no path ({expanded:,} cells searched; the cells reached are tinted magenta)"; build_path_vao([])
+            tint = iso["colours"].copy(); rr = np.array([c[0] for c in gsc]); cc = np.array([c[1] for c in gsc]); tint[rr, cc] = tint[rr, cc] * 0.4 + np.array([0.9, 0.1, 0.9], np.float32) * 0.6
+            iso["vbo_c"].write(tint.reshape(-1, 3).tobytes()); return
+        iso["vbo_c"].write(iso["colours"].reshape(-1, 3).tobytes())
+        cells = []; c = g0
+        while c is not None:
+            cells.append(c); c = came[c]
+        cells.reverse(); pts = np.array([pos(c) for c in cells]); nav["path"] = pts
+        nav["note"] = f"path {gsc[g0]:.1f} m over {len(cells)} cells, climbs {float(np.clip(np.diff(pts[:, 1]), 0, None).sum()):.1f} m ({expanded:,} cells searched)"; build_path_vao(pts)
+    def build_path_vao(pts):
+        for key in ("vao", "markers"):
+            if nav[key] is not None:
+                nav[key].release(); nav[key] = None
+        marks = []; mcol = []
+        for key, col in (("start", (0.2, 1.0, 0.3)), ("end", (1.0, 0.3, 0.3))):
+            if nav[key] is not None and nav["H"] is not None:
+                c = cell_of(nav[key])
+                if c is not None and nav["have"][c]:
+                    marks.append([-nav[key][0], nav["H"][c] + a.agent_h, nav[key][1]]); mcol.append(col)
+        if marks:
+            nav["markers"] = ctx.vertex_array(iso_prog, [(ctx.buffer(np.array(marks, np.float32).tobytes()), "3f", "in_pos"), (ctx.buffer(np.array(mcol, np.float32).tobytes()), "3f", "in_col")])
+        if len(pts):
+            V = np.stack([-pts[:, 0], pts[:, 1], pts[:, 2]], 1).astype(np.float32); Cc = np.tile(np.array([1.0, 0.9, 0.2], np.float32), (len(V), 1))
+            nav["vao"] = ctx.vertex_array(iso_prog, [(ctx.buffer(V.tobytes()), "3f", "in_pos"), (ctx.buffer(Cc.tobytes()), "3f", "in_col")])
+    # ---- picking: the terrain's cell index rendered under the cursor
+    PICK_FRAG = """
+    #version 330
+    in vec3 v_pos; in vec3 v_col; out vec4 f_col;
+    void main() { f_col = vec4(v_col, 1.0); }
+    """
+    pick_prog = ctx.program(vertex_shader=ISO_VERT, fragment_shader=PICK_FRAG); pick = dict(fbo=None, size=None, vao=None, vbo_c=None)
+    def pick_surface(mx, my, fw, fh):
+        if iso["vbo_p"] is None or nav["dims"] is None:
+            return None
+        nx, ny = nav["dims"]; n = nx * ny
+        if pick["size"] != (fw, fh):
+            if pick["fbo"] is not None:
+                pick["fbo"].release()
+            pick["fbo"] = ctx.framebuffer(color_attachments=[ctx.texture((fw, fh), 4)], depth_attachment=ctx.depth_texture((fw, fh))); pick["size"] = (fw, fh)
+        if pick["vbo_c"] is None or pick.get("n") != n:
+            idx = np.arange(n, dtype=np.uint32) + 1; enc = np.stack([(idx & 255), ((idx >> 8) & 255), ((idx >> 16) & 255)], 1).astype(np.float32) / 255.0
+            if pick["vbo_c"] is not None:
+                pick["vbo_c"].release()
+            pick["vbo_c"] = ctx.buffer(enc.tobytes()); pick["n"] = n
+        if pick["vao"] is not None:
+            pick["vao"].release()
+        pick["vao"] = ctx.vertex_array(pick_prog, [(iso["vbo_p"], "3f", "in_pos"), (pick["vbo_c"], "3f", "in_col")], iso["ibo"], index_element_size=4)
+        pick["fbo"].use(); ctx.viewport = (0, 0, fw, fh); pick["fbo"].clear(0, 0, 0, 0, depth=1.0); pick_prog["mvp"].write(iso_mvp(fw, fh).T.tobytes()); pick["vao"].render(moderngl.TRIANGLES)
+        px = int(mx); py = int(fh - 1 - my); data = np.frombuffer(pick["fbo"].read(viewport=(max(0, px), max(0, py), 1, 1), components=4), np.uint8); ctx.screen.use()
+        k = int(data[0]) + (int(data[1]) << 8) + (int(data[2]) << 16)
+        if k == 0:
+            return None
+        k -= 1; cy, cx = divmod(k, nx); return np.array([nav["lo"][0] + (cx + 0.5) * nav["cell"], nav["lo"][1] + (cy + 0.5) * nav["cell"]])
     def iso_mvp(fw, fh):
         """Orthographic isometric: turn by yaw about the vertical, look down by elev; the scale is the plan's pixels per metre."""
         cy, sy, ce, se = math.cos(st["yaw"]), math.sin(st["yaw"]), math.cos(st["elev"]), math.sin(st["elev"])
@@ -219,6 +333,12 @@ def main():
         elif key == glfw.KEY_P: st["play"] = not st["play"]
         elif key == glfw.KEY_R: st.update(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy(), radius=a.radius, yaw=math.radians(45), elev=math.radians(35), dirty=True)
     def on_button(w, b, action, mods):
+        if b == glfw.MOUSE_BUTTON_RIGHT and action == glfw.PRESS and st["iso"]:
+            mx, my = glfw.get_cursor_pos(w); fw, fh = glfw.get_framebuffer_size(w); ww, wh = glfw.get_window_size(w)
+            hit = pick_surface(mx * fw / max(ww, 1), my * fh / max(wh, 1), fw, fh)
+            if hit is not None:
+                nav["end" if (mods & glfw.MOD_SHIFT) else "start"] = hit; plan_path()
+            return
         st["drag"] = glfw.get_cursor_pos(w) if (b == glfw.MOUSE_BUTTON_LEFT and action == glfw.PRESS) else None
     def on_move(w, x, y):
         if st["drag"] is not None:
@@ -247,6 +367,11 @@ def main():
             ctx.viewport = (0, 0, fw, fh); ctx.clear(0.03, 0.03, 0.04)
             if iso["vao"] is not None:
                 mvp = iso_mvp(fw, fh); iso_prog["mvp"].write(mvp.T.tobytes()); iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 1; ctx.disable(moderngl.BLEND); iso["vao"].render(moderngl.TRIANGLES)
+                iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 0; ctx.line_width = 3.0; ctx.point_size = 12.0
+                if nav["vao"] is not None:
+                    nav["vao"].render(moderngl.LINE_STRIP)
+                if nav["markers"] is not None:
+                    nav["markers"].render(moderngl.POINTS)
                 ctx.enable(moderngl.BLEND); ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA; iso_prog["alpha"].value = 0.18; iso_prog["lit"].value = 0; iso["plane"].render(moderngl.TRIANGLES); ctx.disable(moderngl.BLEND)
         else:
             ctx.viewport = (0, 0, fw, fh)
@@ -255,12 +380,12 @@ def main():
             ctx.clear(0.03, 0.03, 0.04); vao.render(moderngl.POINTS)
         if a.shot:
             from PIL import Image
-            Image.frombytes("RGB", (fw, fh), ctx.screen.read(components=3)).transpose(Image.FLIP_TOP_BOTTOM).save(a.shot, quality=92); print("->", a.shot); break
+            Image.frombytes("RGB", (fw, fh), ctx.screen.read(components=3)).transpose(Image.FLIP_TOP_BOTTOM).save(a.shot, quality=92); print("->", a.shot, nav["note"]); break
         glfw.swap_buffers(win); glfw.poll_events()
         if now - t_title > 0.2:
             t_title = now; probe = "point" if st["radius"] <= 0 else "%.2f m cylinder" % st["radius"]
             mode = ("height map: probe %s, %.2f m cells%s" % (probe, st.get("cell_eff", a.cell), (", fill to %.1f m" % a.fill) if st["fill"] and a.fill > 0 else "")) if st["iso"] else ("plan: slab %.2f m" % st["thick"])
-            glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   {mode}   {st['ppm']:.1f} px/m   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}")
+            glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   {mode}   {st['ppm']:.1f} px/m   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}" + (f"   |   {nav['note']}" if st["iso"] and nav["note"] else ""))
     glfw.terminate()
 
 
