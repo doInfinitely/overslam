@@ -81,16 +81,29 @@ def main():
     cam_h = float(D["cam_h"]); fov = float(D["fov"]) if "fov" in D.files else 103.0
     mask = torch.tensor(cv2.imread(str(data / "mask.png"), 0) > 0, device=dev)
     Z = np.load(Path(a.splat) / "splat.npz"); Gs = [torch.tensor(Z[k], device=dev) for k in ("means", "quats", "scales", "opacities", "colors")]
+    # each Gaussian's orientation: the axis of its smallest scale is its normal, and its flatness (1 - smallest / middle
+    # scale) says how much of a surface it is.  Rendered through the same band profile as the colour, every picked
+    # surface carries the vertical component of the normal of the Gaussians that form it: a floor faces up, a wall
+    # sideways, a ceiling down, with no finite differences over a depth map made of flat Gaussian footprints
+    qn = F.normalize(Gs[1], dim=-1); qw, qx, qy, qz = qn.unbind(-1)
+    Rg = torch.stack([torch.stack([1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy)], -1),
+                      torch.stack([2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx)], -1),
+                      torch.stack([2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx * qx + qy * qy)], -1)], 1)          # (N,3,3): the columns are the Gaussian's axes
+    s_sorted, s_idx = torch.sort(Gs[2], dim=1); g_normal = torch.gather(Rg, 2, s_idx[:, :1, None].expand(-1, 3, 1))[..., 0]; g_flat = (1 - s_sorted[:, 0] / s_sorted[:, 1].clamp(min=1e-9)).clamp(0, 1)
+    del Rg, qn, qw, qx, qy, qz
     edges = np.exp(np.linspace(math.log(a.near), math.log(a.far), a.bands + 1)); sig_d = [float(v) for v in a.sigma_depth.split(",")]
     print(f"{n} keyframes, {len(Gs[0]):,} Gaussians, {a.bands} bands {a.near}..{a.far} m", flush=True)
     bursts = [int(nm[3:7]) for nm in names[:n]]
     depth_all = torch.full((n, H, W), float("nan"), device=dev); conf_all = torch.zeros((n, H, W), device=dev); ed_all = torch.full((n, H, W), float("nan"), device=dev); zda_all = torch.full((n, H, W), float("nan"), device=dev)
+    up_all = torch.zeros((n, H, W), device=dev)
     t0 = time.time()
     # ---------------- stage 1: rays into the splat ----------------
     for i in range(n):
         if a.owners_only:
             z = np.load(out / "splat_depth" / f"burst_{bursts[i]:04d}.npz")
             depth_all[i] = torch.tensor(z["depth"], device=dev); conf_all[i] = torch.tensor(z["conf"].astype(np.float32), device=dev); ed_all[i] = torch.tensor(z["ed"], device=dev); zda_all[i] = torch.tensor(z["zda"], device=dev)
+            if "up" in z.files:
+                up_all[i] = torch.tensor(z["up"].astype(np.float32), device=dev)
             torch.save(dict(remap=(z["remap_x"].tolist(), z["remap_y"].tolist()) if len(z["remap_x"]) else None), out / "splat_depth" / f"remap_{bursts[i]:04d}.pt"); continue
         b = bursts[i]; vm = views[i][None]
         img = torch.tensor(cv2.imread(str(data / "images" / names[i]))[..., ::-1].copy(), device=dev).float() / 255.0
@@ -107,15 +120,20 @@ def main():
         ed_full = torch.where(alpha_full[0, ..., 0] > 0.5, full[0, ..., 3], torch.full_like(full[0, ..., 3], float("nan")))
         # the profile: cumulative renders (near plane fixed, far plane stepping out), differenced per band.  RGB+D gives
         # the colour and depth accumulated with opacity, so differences are each band's own share after occlusion.
-        A = torch.zeros((a.bands, H, W), device=dev); Cb = torch.zeros((a.bands, H, W, 3), device=dev); Eb = torch.zeros((a.bands, H, W), device=dev)
-        prev_rgb = torch.zeros((H, W, 3), device=dev); prev_d = torch.zeros((H, W), device=dev); prev_al = torch.zeros((H, W), device=dev)
+        A = torch.zeros((a.bands, H, W), device=dev); Cb = torch.zeros((a.bands, H, W, 3), device=dev); Eb = torch.zeros((a.bands, H, W), device=dev); Fb = torch.zeros((2, a.bands, H, W), device=dev)
+        prev_rgb = torch.zeros((H, W, 3), device=dev); prev_d = torch.zeros((H, W), device=dev); prev_al = torch.zeros((H, W), device=dev); prev_f = torch.zeros((H, W, 2), device=dev)
+        # the normals oriented towards this camera (a floor seen from above points up, a ceiling seen from below down),
+        # rendered as two more colour channels: flatness x vertical component, and flatness
+        cam_w = -(views[i][:3, :3].T @ views[i][:3, 3]); sgn = torch.sign(((cam_w[None] - Gs[0]) * g_normal).sum(-1, keepdim=True)); sgn = torch.where(sgn == 0, torch.ones_like(sgn), sgn)
+        feat = torch.cat([g_flat[:, None] * (g_normal * sgn)[:, 1:2], g_flat[:, None]], 1); Gs5 = Gs[:4] + [torch.cat([Gs[4], feat], 1)]
         for k in range(a.bands):
-            r, al, _ = rasterization(*Gs, vm, K0[None], W, H, packed=False, render_mode="RGB+D", near_plane=a.near, far_plane=float(edges[k + 1]))
-            al = al[0, ..., 0]; rgb = r[0, ..., :3]; dacc = r[0, ..., 3]
+            r, al, _ = rasterization(*Gs5, vm, K0[None], W, H, packed=False, render_mode="RGB+D", near_plane=a.near, far_plane=float(edges[k + 1]))
+            al = al[0, ..., 0]; rgb = r[0, ..., :3]; facc = r[0, ..., 3:5]; dacc = r[0, ..., 5]
             da_ = (al - prev_al).clamp(min=0); A[k] = da_
             Cb[k] = ((rgb - prev_rgb) / da_.clamp(min=1e-3)[..., None]).clamp(0, 1)
+            fb = (facc - prev_f) / da_.clamp(min=1e-3)[..., None]; Fb[0, k] = fb[..., 0].clamp(-1, 1); Fb[1, k] = fb[..., 1].clamp(0, 1)
             Eb[k] = torch.where(da_ > 1e-3, ((dacc - prev_d) / da_.clamp(min=1e-3)).clamp(float(edges[k]) * 0.8, float(edges[k + 1]) * 1.25), torch.full_like(al, float(math.sqrt(edges[k] * edges[k + 1]))))
-            prev_rgb, prev_d, prev_al = rgb, dacc, al
+            prev_rgb, prev_d, prev_al, prev_f = rgb, dacc, al, facc
         cmatch = torch.exp(-((Cb - img[None]) ** 2).sum(-1) / (2 * a.sigma_colour ** 2))          # (bands,H,W)
         logE = torch.log(Eb.clamp(min=a.near)); logz = torch.log(zda.clamp(min=a.near))
         remap = None
@@ -130,11 +148,13 @@ def main():
             conf, pick = score.max(0)
             # the depth: opacity-weighted over the picked band and its two neighbours, where their score is comparable,
             # so a surface whose Gaussians straddle a band edge is not pulled toward either band's centre
-            zp = torch.zeros((H, W), device=dev); wp = torch.zeros((H, W), device=dev)
+            zp = torch.zeros((H, W), device=dev); wp = torch.zeros((H, W), device=dev); fu = torch.zeros((H, W), device=dev); ff = torch.zeros((H, W), device=dev)
             for dk in (-1, 0, 1):
                 kk = (pick + dk).clamp(0, a.bands - 1); sk = torch.gather(score, 0, kk[None])[0]; ak = torch.gather(A, 0, kk[None])[0]; ek = torch.gather(Eb, 0, kk[None])[0]
                 w = torch.where(sk >= 0.3 * conf, ak, torch.zeros_like(ak)); zp = zp + w * torch.log(ek.clamp(min=a.near)); wp = wp + w
+                fu = fu + w * torch.gather(Fb[0], 0, kk[None])[0]; ff = ff + w * torch.gather(Fb[1], 0, kk[None])[0]
             zpick = torch.exp(zp / wp.clamp(min=1e-6))
+            upk = torch.where(ff > 0.2 * wp, fu / ff.clamp(min=1e-6), torch.zeros_like(ff))                 # the surface's vertical component, where its Gaussians are flat enough to have one
             # refit the monotone remap: binned weighted means of the picked log depth against DepthAnything's, pooled monotone
             ok = valid & (conf > a.min_conf)
             if ok.sum() > 2000:
@@ -154,7 +174,7 @@ def main():
             win = torch.where(F.unfold(torch.isfinite(depth).float()[None, None], 3, padding=1)[0].T.reshape(H, W, 9) > 0.5, win, torch.full_like(win, float("nan")))
             med = torch.exp(torch.nanmedian(win, dim=-1).values); nvalid = torch.isfinite(win).sum(-1)
             depth = torch.where(torch.isnan(depth) & (nvalid >= 5) & mask, med, depth)
-        depth_all[i] = depth; conf_all[i] = conf; ed_all[i] = ed_full; zda_all[i] = torch.where(valid, zda, torch.full_like(zda, float("nan")))
+        depth_all[i] = depth; conf_all[i] = conf; ed_all[i] = ed_full; zda_all[i] = torch.where(valid, zda, torch.full_like(zda, float("nan"))); up_all[i] = torch.where(torch.isfinite(depth), upk, torch.zeros_like(upk))
         if i % 25 == 0 or i == n - 1:
             moved = torch.isfinite(depth) & torch.isfinite(ed_full); frac_moved = float(((depth[moved] - ed_full[moved]).abs() > 0.2 * ed_full[moved]).float().mean()) if moved.any() else float("nan")
             print(f"  kf {b} ({i + 1}/{n}): picked depth on {100 * float(torch.isfinite(depth).float().mean()):.0f}% of pixels, differs from the whole-ray depth by >20% on {100 * frac_moved:.0f}%; {time.time() - t0:.0f}s", flush=True)
@@ -219,7 +239,7 @@ def main():
     for i in range(n):
         b = bursts[i]; rm = torch.load(out / "splat_depth" / f"remap_{b:04d}.pt")["remap"]; (out / "splat_depth" / f"remap_{b:04d}.pt").unlink()
         np.savez_compressed(out / "splat_depth" / f"burst_{b:04d}.npz", depth=depth_all[i].cpu().numpy().astype(np.float32), conf=conf_all[i].cpu().numpy().astype(np.float16),
-                            owned=owned_all[i].cpu().numpy(), ed=ed_all[i].cpu().numpy().astype(np.float32), zda=zda_all[i].cpu().numpy().astype(np.float32),
+                            owned=owned_all[i].cpu().numpy(), ed=ed_all[i].cpu().numpy().astype(np.float32), zda=zda_all[i].cpu().numpy().astype(np.float32), up=up_all[i].cpu().numpy().astype(np.float16),
                             remap_x=np.array([] if rm is None else rm[0], np.float32), remap_y=np.array([] if rm is None else rm[1], np.float32))
     if a.sheets:
         sh = Path(a.sheets); sh.mkdir(parents=True, exist_ok=True)

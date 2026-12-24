@@ -44,7 +44,7 @@ def main():
     Ki = np.linalg.inv(K); vv, uu = np.mgrid[0:H, 0:W]; rays = torch.tensor((np.stack([uu, vv, np.ones_like(uu)], -1) @ Ki.T).astype(np.float32), device=dev)
     t0 = time.time()
     # ---- pool the owned pixels on the voxel grid (sum of positions and colours per voxel, on the GPU)
-    keys = []; sums = []; cols = []; cnts = []
+    keys = []; sums = []; cols = []; cnts = []; ups = []
     for i, nm in enumerate(names):
         b = int(nm[3:7]); f = sd / f"burst_{b:04d}.npz"
         if not f.exists():
@@ -56,14 +56,30 @@ def main():
         Rwc = torch.tensor(V[i, :3, :3], dtype=torch.float32, device=dev); t = torch.tensor(V[i, :3, 3], dtype=torch.float32, device=dev)
         Xw = ((rays * dep[..., None]) @ Rwc) - (t @ Rwc)                          # world = R^T (Xc - t)
         img = torch.tensor(cv2.imread(str(data / "images" / nm))[..., ::-1].copy(), device=dev).float()
-        P = Xw[ok]; C = img[ok]
+        if "up" in z.files:
+            up = torch.tensor(z["up"].astype(np.float32), device=dev)                           # the splat's own orientation per pixel, carried by splat_depth
+        else:
+            # the surface normal at each pixel from the depth map (central differences in the camera frame), its world
+            # vertical component tells ground from wall; computed where the keyframe sees the surface densely
+            Xc = rays * torch.where(torch.isfinite(dep), dep, torch.ones_like(dep))[..., None]
+            R = 6                                                                              # a +-6 pixel stencil: the picked depth is quantised in ~10% bands, and a narrower baseline sits inside one band's plateau, where every surface looks camera-facing
+            dx = torch.zeros_like(Xc); dz = torch.zeros_like(Xc); dx[:, R:-R] = Xc[:, 2 * R:] - Xc[:, :-2 * R]; dz[R:-R] = Xc[2 * R:] - Xc[:-2 * R]
+            nrm = torch.cross(dx, dz, dim=-1); nrm = nrm / nrm.norm(dim=-1, keepdim=True).clamp(min=1e-9)
+            nrm = nrm * torch.sign((nrm * -Xc).sum(-1, keepdim=True))                            # oriented towards the camera: a floor seen from above points up, a ceiling seen from below points down
+            nw = nrm @ Rwc
+            valid_n = torch.isfinite(dep); valid_n[:, :R] = False; valid_n[:, -R:] = False; valid_n[:R, :] = False; valid_n[-R:, :] = False
+            for sh in ((0, R), (0, -R), (R, 0), (-R, 0)):                                      # a neighbour across a depth jump spoils the normal: require the stencil's depths within 20%
+                nb = torch.roll(dep, shifts=sh, dims=(0, 1)); valid_n &= torch.isfinite(nb) & ((nb - dep).abs() < 0.35 * dep)
+            up = torch.where(valid_n, nw[..., 1], torch.zeros_like(dep))                        # signed: +1 a floor, -1 a ceiling, 0 a wall or untagged
+        P = Xw[ok]; C = img[ok]; U = up[ok]
         g = torch.floor(P / a.res).long(); key = (g[:, 0] + 100000) * 4_000_000_000 + (g[:, 1] + 100000) * 40_000 + (g[:, 2] + 100000)
-        keys.append(key); sums.append(P); cols.append(C); cnts.append(torch.ones(len(P), device=dev))
-    key = torch.cat(keys); P = torch.cat(sums); C = torch.cat(cols); n_px = len(key)
+        keys.append(key); sums.append(P); cols.append(C); cnts.append(torch.ones(len(P), device=dev)); ups.append(U)
+    key = torch.cat(keys); P = torch.cat(sums); C = torch.cat(cols); n_px = len(key); UPS = torch.cat(ups)
     if a.raw_points:
         out = Path(a.out); out.parent.mkdir(parents=True, exist_ok=True); pm = P.cpu().numpy().astype(np.float32); pm[:, 0] *= -1; cm = C.cpu().numpy().clip(0, 255).astype(np.uint8)
-        hdr = ("ply\nformat binary_little_endian 1.0\n" + f"element vertex {n_px}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n")
-        vert = np.zeros(n_px, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1")]); vert["x"], vert["y"], vert["z"] = pm[:, 0], pm[:, 1], pm[:, 2]; vert["r"], vert["g"], vert["b"] = cm[:, 0], cm[:, 1], cm[:, 2]
+        um = UPS.cpu().numpy().astype(np.float32)
+        hdr = ("ply\nformat binary_little_endian 1.0\n" + f"element vertex {n_px}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nproperty float up\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n")
+        vert = np.zeros(n_px, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1"), ("up", "<f4")]); vert["x"], vert["y"], vert["z"] = pm[:, 0], pm[:, 1], pm[:, 2]; vert["r"], vert["g"], vert["b"] = cm[:, 0], cm[:, 1], cm[:, 2]; vert["up"] = um
         with open(out, "wb") as fh:
             fh.write(hdr.encode()); fh.write(vert.tobytes())
         export_cams(data, str(out).replace(".ply", ".cams.json")); print(f"{n_px:,} owned pixels as points -> {out} ({out.stat().st_size / 1e6:.0f} MB); {time.time() - t0:.0f}s"); return

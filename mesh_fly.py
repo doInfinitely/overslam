@@ -50,9 +50,16 @@ void main() { f_col = vec4(v_col, 1.0); }
 def read_ply(path):
     raw = open(path, "rb").read(); i = raw.index(b"end_header\n") + 11; hdr = raw[:i].decode()
     nv = int(hdr.split("element vertex ")[1].split()[0]); nf = int(hdr.split("element face ")[1].split()[0])
-    vert = np.frombuffer(raw[i:i + nv * 15], dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1")])
-    face = np.frombuffer(raw[i + nv * 15:i + nv * 15 + nf * 13], dtype=[("n", "u1"), ("a", "<i4"), ("b", "<i4"), ("c", "<i4")])
-    P = np.stack([vert["x"], vert["y"], vert["z"]], 1).astype(np.float32); C = np.stack([vert["r"], vert["g"], vert["b"]], 1).astype(np.float32) / 255.0
+    props = []; cur = None
+    for line in hdr.split("\n"):
+        w = line.split()
+        if w and w[0] == "element":
+            cur = w[1]
+        elif w and w[0] == "property" and cur == "vertex" and w[1] != "list":
+            props.append((w[2], {"float": "<f4", "uchar": "u1", "int": "<i4", "double": "<f8"}[w[1]]))
+    vdt = np.dtype(props); vert = np.frombuffer(raw[i:i + nv * vdt.itemsize], dtype=vdt)
+    face = np.frombuffer(raw[i + nv * vdt.itemsize:i + nv * vdt.itemsize + nf * 13], dtype=[("n", "u1"), ("a", "<i4"), ("b", "<i4"), ("c", "<i4")])
+    P = np.stack([vert["x"], vert["y"], vert["z"]], 1).astype(np.float32); C = np.stack([vert["red" if "red" in vdt.names else "r"], vert["green" if "green" in vdt.names else "g"], vert["blue" if "blue" in vdt.names else "b"]], 1).astype(np.float32) / 255.0
     T = np.stack([face["a"], face["b"], face["c"]], 1).astype(np.uint32)
     return P, C, T
 
