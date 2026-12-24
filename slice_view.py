@@ -11,7 +11,8 @@ surface below the view plane, probed per cell (--radius 0, a point check) or as 
 
 Controls: wheel moves the altitude (shift: 5x) · drag pans (plan) or turns (height map; W A S D pan there) · + and -
 zoom (or ctrl + wheel) · [ and ] thin and thicken the slab (plan) or shrink and widen the cylinder (height map) ·
-C colours the terrain by the points instead of by height · P plays the altitude upward · R resets · Esc quits.
+C colours the terrain by the points instead of by height · F toggles --fill (a hole takes the nearest surface within
+the fill radius, the point check widened until it hits) · P plays the altitude upward · R resets · Esc quits.
 East is right, north is up (the files are mirrored for the fly viewers; this undoes it).  --shot renders one frame.
 
   py -3.12 slice_view.py D:\\maps\\kr5_redo2\\mesh\\kr5_owned_points.ply --alt 1.0 --thick 0.3
@@ -85,6 +86,7 @@ def main():
     ap.add_argument("--iso", action="store_true", help="start in the height-map view"); ap.add_argument("--radius", type=float, default=0.0, help="cylinder radius of the height probe (m); 0 = point check")
     ap.add_argument("--cell", type=float, default=0.25, help="height-map cell (m)"); ap.add_argument("--centre", default=None, help="east,north to start on")
     ap.add_argument("--by-colour", action="store_true", help="height map coloured by the points rather than by height")
+    ap.add_argument("--fill", type=float, default=0.0, help="fill holes in the height map: an empty cell takes the nearest cell with a surface, searching outward up to this radius (m); 0 = off; F toggles")
     a = ap.parse_args()
     import glfw, moderngl
     W, H = (int(v) for v in a.size.split("x")); t0 = time.time()
@@ -101,7 +103,7 @@ def main():
     ctx = moderngl.create_context(); ctx.enable(moderngl.DEPTH_TEST | moderngl.PROGRAM_POINT_SIZE)
     prog = ctx.program(vertex_shader=VERT, fragment_shader=FRAG)
     vao = ctx.vertex_array(prog, [(ctx.buffer(P.tobytes()), "3f", "in_pos"), (ctx.buffer(C.tobytes()), "3f", "in_col"), (ctx.buffer(S.tobytes()), "1f", "in_size")])
-    st = dict(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy(), drag=None, play=False, iso=a.iso, radius=a.radius, yaw=math.radians(45), elev=math.radians(35), by_colour=a.by_colour, dirty=True, t_hm=0.0)
+    st = dict(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy(), drag=None, play=False, iso=a.iso, radius=a.radius, yaw=math.radians(45), elev=math.radians(35), by_colour=a.by_colour, dirty=True, t_hm=0.0, fill=a.fill > 0)
     # ---- the height map: points rendered top-down into a small buffer, the highest point below the plane winning
     HM_VERT = """
     #version 330
@@ -161,6 +163,10 @@ def main():
                 for k in range(3):
                     col_d[..., k] = ndimage.maximum_filter(np.where(have, col[..., k] + 0.0, 0.0), footprint=disc, mode="nearest")
             Hm, have, col = Hd, have_d, col_d
+        if st["fill"] and a.fill > 0 and (~have).any() and have.any():
+            # a hole takes the nearest cell that has a surface, if one lies within the fill radius: the point check widened until it hits
+            dist, (iy, ix) = ndimage.distance_transform_edt(~have, return_indices=True); near = (~have) & (dist * cell <= a.fill)
+            Hm = np.where(near, Hm[iy, ix], Hm); col = np.where(near[..., None], col[iy, ix], col); have = have | near
         # the terrain mesh: one vertex per cell, triangles where all three corners have a surface
         e = lo[0] + (np.arange(nx) + 0.5) * span[0] / nx; nn = lo[1] + (np.arange(ny) + 0.5) * span[1] / ny
         E, Nn = np.meshgrid(e, nn); V = np.stack([-E, np.where(have, Hm, ymin), Nn], -1).astype(np.float32)             # back to the files' mirrored x for the shared camera
@@ -209,6 +215,7 @@ def main():
             else: st["thick"] = min(50.0, st["thick"] * 1.4)
         elif key == glfw.KEY_TAB: st["iso"] = not st["iso"]; st["dirty"] = True
         elif key == glfw.KEY_C: st["by_colour"] = not st["by_colour"]; st["dirty"] = True
+        elif key == glfw.KEY_F: st["fill"] = not st["fill"]; st["dirty"] = True
         elif key == glfw.KEY_P: st["play"] = not st["play"]
         elif key == glfw.KEY_R: st.update(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy(), radius=a.radius, yaw=math.radians(45), elev=math.radians(35), dirty=True)
     def on_button(w, b, action, mods):
@@ -252,7 +259,7 @@ def main():
         glfw.swap_buffers(win); glfw.poll_events()
         if now - t_title > 0.2:
             t_title = now; probe = "point" if st["radius"] <= 0 else "%.2f m cylinder" % st["radius"]
-            mode = ("height map: probe %s, %.2f m cells" % (probe, st.get("cell_eff", a.cell))) if st["iso"] else ("plan: slab %.2f m" % st["thick"])
+            mode = ("height map: probe %s, %.2f m cells%s" % (probe, st.get("cell_eff", a.cell), (", fill to %.1f m" % a.fill) if st["fill"] and a.fill > 0 else "")) if st["iso"] else ("plan: slab %.2f m" % st["thick"])
             glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   {mode}   {st['ppm']:.1f} px/m   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}")
     glfw.terminate()
 
