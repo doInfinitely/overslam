@@ -12,7 +12,9 @@ surface below the view plane, probed per cell (--radius 0, a point check) or as 
 Controls: wheel moves the altitude (shift: 5x) · drag pans (plan) or turns (height map; W A S D pan there) · + and -
 zoom (or ctrl + wheel) · [ and ] thin and thicken the slab (plan) or shrink and widen the cylinder (height map) ·
 C colours the terrain by the points instead of by height · F toggles --fill (a hole takes the nearest surface within
-the fill radius, the point check widened until it hits) · P plays the altitude upward · R resets · Esc quits.
+the fill radius, the point check widened until it hits) · G toggles headroom (by default a surface is ground only
+with the traveller's height of free air above it, so sills, signs and lintels below the plane are walked under) ·
+P plays the altitude upward · R resets · Esc quits.
 Paths: right click places the start on the surface under the cursor, shift + right click the end, and a shortest
 path is drawn when one exists.  The points and the path stay put when the view plane moves; placing a point plans
 again, on the terrain as it is then.  The traveller is a point 1.3 m above the ground directly below it, moving
@@ -96,6 +98,7 @@ def main():
     ap.add_argument("--agent-h", type=float, default=1.3, help="the traveller's height above the ground under it (m)"); ap.add_argument("--max-climb", type=float, default=0.6, help="largest rise of the ground between neighbouring cells a step may take (m)")
     ap.add_argument("--voxel", type=float, default=0.25, help="occupancy voxel for the free-space test (m)"); ap.add_argument("--start", default=None, help="east,north"); ap.add_argument("--end", default=None, help="east,north")
     ap.add_argument("--max-drop", type=float, default=3.0, help="largest fall of the ground between neighbouring cells a step may take (m)")
+    ap.add_argument("--no-headroom", action="store_true", help="the height map as the plain highest surface below the plane; by default a surface counts as ground only with the traveller's height of free air above it (G toggles)")
     ap.add_argument("--click", default=None, help="test: perform a right click at these window pixels (x,y) before the shot")
     ap.add_argument("--bench", action="store_true", help="test: time 60 frames while panning in each view and exit")
     a = ap.parse_args()
@@ -119,23 +122,38 @@ def main():
     HM_VERT = """
     #version 330
     uniform vec2 lo; uniform vec2 span; uniform float alt; uniform float ymin;
-    in vec3 in_pos; in vec3 in_col; out vec3 v_col; out float v_y;
+    in vec3 in_pos; in vec3 in_col; out vec3 v_col; out float v_y; out vec2 v_uv;
     void main() { float east = -in_pos.x; float north = in_pos.z; v_y = in_pos.y; v_col = in_col;
-        vec2 p = (vec2(east, north) - lo) / span * 2.0 - 1.0;
+        vec2 p = (vec2(east, north) - lo) / span * 2.0 - 1.0; v_uv = (p + 1.0) * 0.5;
         float z = (alt - in_pos.y) / max(alt - ymin, 1e-3);                   // 0 at the plane, 1 at the lowest point: nearest = highest
         gl_Position = vec4(p, z * 2.0 - 1.0, 1.0); gl_PointSize = 1.0; }
     """
     HM_FRAG = """
     #version 330
-    uniform float alt; in vec3 v_col; in float v_y; layout(location = 0) out vec4 f_col; layout(location = 1) out float f_h;
-    void main() { if (v_y > alt) discard; f_col = vec4(v_col, 1.0); f_h = v_y; }
+    uniform float alt; uniform sampler2D cap; uniform int use_cap;
+    in vec3 v_col; in float v_y; in vec2 v_uv; layout(location = 0) out vec4 f_col; layout(location = 1) out float f_h;
+    void main() { if (v_y > alt) discard; if (use_cap == 1 && v_y > texture(cap, v_uv).r) discard; f_col = vec4(v_col, 1.0); f_h = v_y; }
     """
     hm_prog = ctx.program(vertex_shader=HM_VERT, fragment_shader=HM_FRAG)
     hm_vao = ctx.vertex_array(hm_prog, [(ctx.buffer(P.tobytes()), "3f", "in_pos"), (ctx.buffer(C.tobytes()), "3f", "in_col")])
-    ymin = float(P[:, 1].min())
+    ymin = float(P[:, 1].min()); st_headroom = [not a.no_headroom]
     # ---- occupancy of the whole cloud for the free-space test: sorted voxel keys
     VB = 1 << 20; vx = np.floor(east / a.voxel).astype(np.int64) + VB // 2; vy = np.floor(P[:, 1] / a.voxel).astype(np.int64) + VB // 2; vz = np.floor(north / a.voxel).astype(np.int64) + VB // 2
     occ_keys = np.unique((vx * VB + vy) * VB + vz); print(f"{len(occ_keys):,} occupied voxels of {a.voxel} m", flush=True)
+    ovx = occ_keys // (VB * VB) - VB // 2; ovy = (occ_keys // VB) % VB - VB // 2; ovz = occ_keys % VB - VB // 2        # east, height, north voxel indices
+    cx0, cz0 = int(ovx.min()), int(ovz.min()); ncx, ncz = int(ovx.max()) - cx0 + 1, int(ovz.max()) - cz0 + 1; vy0 = int(ovy.min())
+    def ground_cap(alt):
+        """Per voxel column, the top of the highest voxel below the plane that has the traveller's height of free voxels
+        above it: the ground under the traveller.  Overhead things, sills, signs, lintels, are walked past.  Returns the cap
+        height per column (east col, north row) and the column grid's origin; -inf where no such ground."""
+        k = int(np.ceil(a.agent_h / a.voxel)); zmax = int(np.ceil(alt / a.voxel)); nzz = zmax - vy0 + k + 1
+        sel = (ovy >= vy0) & (ovy < vy0 + nzz)
+        O = np.zeros((nzz, ncz, ncx), bool); O[ovy[sel] - vy0, ovz[sel] - cz0, ovx[sel] - cx0] = True
+        S = np.concatenate([np.zeros((1, ncz, ncx), np.int32), np.cumsum(O, axis=0, dtype=np.int32)])                 # S[z] = occupied count in [0, z)
+        zs = np.arange(nzz); above = S[np.minimum(zs + 1 + k, nzz)] - S[zs + 1]                                         # occupied voxels in (z, z + k]
+        walk = O & (above == 0) & ((zs + vy0) < zmax)[:, None, None]
+        top = (walk * (zs + 1)[:, None, None]).max(axis=0) - 1                                                       # highest walkable z, -1 none
+        cap = np.where(top >= 0, (top + vy0 + 1) * a.voxel, -np.inf).astype(np.float32); return cap
     def occupied(E, Y, Nn):
         k = ((np.floor(E / a.voxel).astype(np.int64) + VB // 2) * VB + (np.floor(Y / a.voxel).astype(np.int64) + VB // 2)) * VB + (np.floor(Nn / a.voxel).astype(np.int64) + VB // 2)
         j = np.minimum(np.searchsorted(occ_keys, k), len(occ_keys) - 1); return occ_keys[j] == k
@@ -171,6 +189,18 @@ def main():
         fbo = iso["fbo"]; fbo.use(); ctx.viewport = (0, 0, nx, ny); fbo.clear(0.0, 0.0, 0.0, 0.0, depth=1.0)
         fbo.color_attachments[1].write(np.full((ny, nx), -1e9, np.float32).tobytes())
         hm_prog["lo"].value = (float(lo[0]), float(lo[1])); hm_prog["span"].value = (float(span[0]), float(span[1])); hm_prog["alt"].value = st["alt"]; hm_prog["ymin"].value = ymin
+        if st_headroom[0]:
+            capv = ground_cap(st["alt"])                                                          # on the voxel column grid
+            ce = np.clip(((lo[0] + (np.arange(nx) + 0.5) * span[0] / nx) / a.voxel).astype(np.int64) - cx0, 0, ncx - 1)
+            cn = np.clip(((lo[1] + (np.arange(ny) + 0.5) * span[1] / ny) / a.voxel).astype(np.int64) - cz0, 0, ncz - 1)
+            capg = np.where(np.isfinite(capv[cn][:, ce]), capv[cn][:, ce], -1e9).astype(np.float32)
+            if iso.get("cap_tex") is None or iso["cap_tex"].size != (nx, ny):
+                if iso.get("cap_tex") is not None:
+                    iso["cap_tex"].release()
+                iso["cap_tex"] = ctx.texture((nx, ny), 1, dtype="f4"); iso["cap_tex"].filter = (moderngl.NEAREST, moderngl.NEAREST)
+            iso["cap_tex"].write(capg.tobytes()); iso["cap_tex"].use(location=3); hm_prog["cap"].value = 3; hm_prog["use_cap"].value = 1
+        else:
+            hm_prog["use_cap"].value = 0
         hm_vao.render(moderngl.POINTS)
         Hm = np.frombuffer(fbo.color_attachments[1].read(), np.float32).reshape(ny, nx).copy(); col = np.frombuffer(fbo.color_attachments[0].read(), np.uint8).reshape(ny, nx, 3).astype(np.float32) / 255.0
         ctx.screen.use()
@@ -344,6 +374,7 @@ def main():
         elif key == glfw.KEY_TAB: st["iso"] = not st["iso"]; st["dirty"] = True
         elif key == glfw.KEY_C: st["by_colour"] = not st["by_colour"]; st["dirty"] = True
         elif key == glfw.KEY_F: st["fill"] = not st["fill"]; st["dirty"] = True
+        elif key == glfw.KEY_G: st_headroom[0] = not st_headroom[0]; st["dirty"] = True
         elif key == glfw.KEY_P: st["play"] = not st["play"]
         elif key == glfw.KEY_R: st.update(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy(), radius=a.radius, yaw=math.radians(45), elev=math.radians(35), dirty=True)
     def place(mx, my, shift):
@@ -424,6 +455,8 @@ def main():
         if st["play"]:
             st["alt"] += 0.5 * dt; st["dirty"] = True
         draw_frame()
+        if (a.start or a.end) and nav["H"] is not None and not st.get("planned_cli"):
+            st["planned_cli"] = True; plan_path()                      # points given on the command line are placed once the terrain exists
         if a.bench:
             st["iso"] = False; bench("plan, default zoom"); st["ppm"] *= 6; bench("plan, zoomed in 6x"); st["ppm"] /= 6
             st["iso"] = True; st["dirty"] = True; draw_frame(); bench("height map (terrain built once)"); break
@@ -440,7 +473,7 @@ def main():
             fps = frames / (now - t_fps); frames = 0; t_fps = now
         if now - t_title > 0.2:
             t_title = now; probe = "point" if st["radius"] <= 0 else "%.2f m cylinder" % st["radius"]
-            mode = ("height map: probe %s, %.2f m cells%s" % (probe, st.get("cell_eff", a.cell), (", fill to %.1f m" % a.fill) if st["fill"] and a.fill > 0 else "")) if st["iso"] else ("plan: slab %.2f m" % st["thick"])
+            mode = ("height map%s: probe %s, %.2f m cells%s" % (" (ground with headroom)" if st_headroom[0] else " (top surface)", probe, st.get("cell_eff", a.cell), (", fill to %.1f m" % a.fill) if st["fill"] and a.fill > 0 else "")) if st["iso"] else ("plan: slab %.2f m" % st["thick"])
             glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   {mode}   {st['ppm']:.1f} px/m   {fps:.0f} fps   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}" + (f"   |   {nav['note']}" if nav["note"] else ""))
     glfw.terminate()
 
