@@ -96,11 +96,15 @@ def main():
     ap.add_argument("--cell", type=float, default=0.25, help="height-map cell (m)"); ap.add_argument("--centre", default=None, help="east,north to start on")
     ap.add_argument("--by-colour", action="store_true", help="height map coloured by the points rather than by height")
     ap.add_argument("--fill", type=float, default=0.0, help="fill holes in the height map: an empty cell takes the nearest cell with a surface, searching outward up to this radius (m); 0 = off; F toggles")
-    ap.add_argument("--agent-h", type=float, default=1.3, help="the traveller's height above the ground under it (m)"); ap.add_argument("--max-climb", type=float, default=0.6, help="largest rise of the ground between neighbouring cells a step may take (m)")
+    ap.add_argument("--agent-h", type=float, default=1.3, help="the traveller's height above the ground under it (m)"); ap.add_argument("--max-climb", type=float, default=0.4, help="largest rise of the ground between neighbouring cells a step may take (m)")
     ap.add_argument("--voxel", type=float, default=0.25, help="occupancy voxel for the free-space test (m)"); ap.add_argument("--start", default=None, help="east,north"); ap.add_argument("--end", default=None, help="east,north")
     ap.add_argument("--max-drop", type=float, default=3.0, help="largest fall of the ground between neighbouring cells a step may take (m)")
+    ap.add_argument("--ground-clear", type=float, default=0.75, help="a voxel is ground only with this much free air directly above it (m); rejects the faces of walls, which the traveller would otherwise climb like a ladder, and clears door arches")
+    ap.add_argument("--solid", type=int, default=12, help="a voxel counts as occupied for navigation only with at least this many points in it (a stray point at head height is not a wall)")
     ap.add_argument("--headroom", action="store_true", help="view only: show as terrain just the surfaces with the traveller's height of free air above them (G toggles); navigation is unaffected")
     ap.add_argument("--click", default=None, help="test: perform a right click at these window pixels (x,y) before the shot")
+    ap.add_argument("--dump-path", default=None, help="test: save the planned path (east, ground height, north per step) to this .npy")
+    ap.add_argument("--dump-reach", default=None, help="test: save every ground voxel (east, height, north, reachable-from-start flag) to this .npy")
     ap.add_argument("--bench", action="store_true", help="test: time 60 frames while panning in each view and exit")
     a = ap.parse_args()
     import glfw, moderngl
@@ -140,7 +144,8 @@ def main():
     ymin = float(P[:, 1].min()); st_headroom = [a.headroom]
     # ---- occupancy of the whole cloud for the free-space test: sorted voxel keys
     VB = 1 << 20; vx = np.floor(east / a.voxel).astype(np.int64) + VB // 2; vy = np.floor(P[:, 1] / a.voxel).astype(np.int64) + VB // 2; vz = np.floor(north / a.voxel).astype(np.int64) + VB // 2
-    occ_keys = np.unique((vx * VB + vy) * VB + vz); print(f"{len(occ_keys):,} occupied voxels of {a.voxel} m", flush=True)
+    occ_keys, occ_cnt = np.unique((vx * VB + vy) * VB + vz, return_counts=True); n_all_vox = len(occ_keys)
+    occ_keys = occ_keys[occ_cnt >= a.solid]; print(f"{n_all_vox:,} occupied voxels of {a.voxel} m, {len(occ_keys):,} solid (>= {a.solid} points)", flush=True)
     def occupied(E, Y, Nn):
         k = ((np.floor(E / a.voxel).astype(np.int64) + VB // 2) * VB + (np.floor(Y / a.voxel).astype(np.int64) + VB // 2)) * VB + (np.floor(Nn / a.voxel).astype(np.int64) + VB // 2)
         j = np.minimum(np.searchsorted(occ_keys, k), len(occ_keys) - 1); return occ_keys[j] == k
@@ -148,14 +153,17 @@ def main():
     cx0, cz0 = int(ovx.min()), int(ovz.min()); ncx, ncz = int(ovx.max()) - cx0 + 1, int(ovz.max()) - cz0 + 1; vy0 = int(ovy.min()); nvy = int(ovy.max()) - vy0 + 1
     # the top of each occupied voxel: the highest point in it (the ground height a traveller stands on)
     allk = (vx * VB + vy) * VB + vz; order = np.argsort(allk, kind="stable"); ks = allk[order]; ys = P[order, 1]
-    starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]]); vox_top = np.maximum.reduceat(ys, starts).astype(np.float32); del allk, order, ks, ys, starts
+    starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]]); tops_all = np.maximum.reduceat(ys, starts).astype(np.float32); keys_all = ks[starts]
+    vox_top = tops_all[np.searchsorted(keys_all, occ_keys)]; del allk, order, ks, ys, starts, tops_all, keys_all
     def build_nodes():
         """Walkable ground, independent of the view: every surface voxel (occupied, free directly above) is a node, a floor,
         a roof, a crate top, a street under a bridge and the bridge, each at its own ground height."""
-        # ground = a surface voxel: occupied, with the voxel directly above it free.  Clearance for the traveller is the
-        # step test's job (its straight line at 1.3 m above the ground must cross nothing), not a condition on the ground.
-        O = np.zeros((nvy + 2, ncz, ncx), bool); O[ovy - vy0, ovz - cz0, ovx - cx0] = True
-        walk = O[:nvy] & ~O[1:nvy + 1]
+        # ground = an occupied voxel with --ground-clear of free voxels above it: a floor, a step, a crate top, a roof, but
+        # not the face of a wall, whose every voxel has more wall above it.  The traveller's own clearance along a step is
+        # the step test's job (its straight line at 1.3 m above the ground must cross nothing).
+        k = max(1, int(np.ceil(a.ground_clear / a.voxel))); O = np.zeros((nvy + k + 1, ncz, ncx), bool); O[ovy - vy0, ovz - cz0, ovx - cx0] = True
+        S = np.concatenate([np.zeros((1, ncz, ncx), np.int32), np.cumsum(O, axis=0, dtype=np.int32)]); zs = np.arange(nvy)
+        above = S[zs + 1 + k] - S[zs + 1]; walk = O[:nvy] & (above == 0)
         wz, wr, wc = np.nonzero(walk); key = ((wc + cx0 + VB // 2) * VB + (wz + vy0 + VB // 2)) * VB + (wr + cz0 + VB // 2)
         j = np.searchsorted(occ_keys, key); h = vox_top[j]
         if a.fill > 0:
@@ -309,6 +317,8 @@ def main():
         if i0 is None or i1 is None:
             nav["note"] = "a point is not on walkable ground (no layer within 0.6 m of the clicked surface)"; build_path_vao([]); return
         t = time.time(); dist, pred = dijkstra(nav_graph, directed=True, indices=i0, return_predecessors=True)
+        if a.dump_reach:
+            np.save(a.dump_reach, np.stack([(nodes["col"] + cx0 + 0.5) * a.voxel, nodes["h"], (nodes["row"] + cz0 + 0.5) * a.voxel, np.isfinite(dist).astype(np.float32)], 1))
         if not np.isfinite(dist[i1]):
             nav["note"] = f"no path ({int(np.isfinite(dist).sum()):,} ground voxels reachable from the start; {nav_graph_note})"; build_path_vao([]); return
         cells = []; c = i1
@@ -317,6 +327,8 @@ def main():
         cells.reverse(); cells = np.array(cells)
         pts = np.stack([(nodes["col"][cells] + cx0 + 0.5) * a.voxel, nodes["h"][cells] + 0.04, (nodes["row"][cells] + cz0 + 0.5) * a.voxel], 1); nav["path"] = pts
         nav["note"] = f"path {dist[i1]:.1f} m over {len(cells)} steps, climbs {float(np.clip(np.diff(pts[:, 1]), 0, None).sum()):.1f} m ({(time.time() - t) * 1000:.0f} ms)"; build_path_vao(pts)
+        if a.dump_path:
+            np.save(a.dump_path, pts)
     def build_path_vao(pts):
         for key in ("vao", "markers"):
             if nav[key] is not None:
