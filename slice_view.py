@@ -94,6 +94,7 @@ def main():
     ap.add_argument("--fill", type=float, default=0.0, help="fill holes in the height map: an empty cell takes the nearest cell with a surface, searching outward up to this radius (m); 0 = off; F toggles")
     ap.add_argument("--agent-h", type=float, default=1.3, help="the traveller's height above the ground under it (m)"); ap.add_argument("--max-climb", type=float, default=0.6, help="largest rise of the ground between neighbouring cells a step may take (m)")
     ap.add_argument("--voxel", type=float, default=0.25, help="occupancy voxel for the free-space test (m)"); ap.add_argument("--start", default=None, help="east,north"); ap.add_argument("--end", default=None, help="east,north")
+    ap.add_argument("--max-drop", type=float, default=3.0, help="largest fall of the ground between neighbouring cells a step may take (m)")
     ap.add_argument("--click", default=None, help="test: perform a right click at these window pixels (x,y) before the shot")
     ap.add_argument("--bench", action="store_true", help="test: time 60 frames while panning in each view and exit")
     a = ap.parse_args()
@@ -206,61 +207,63 @@ def main():
         if iso["plane"] is not None:
             iso["plane"].release()
         iso["plane"] = ctx.vertex_array(iso_prog, [(ctx.buffer(pq.tobytes()), "3f", "in_pos"), (ctx.buffer(cq.tobytes()), "3f", "in_col")])
-        nav.update(H=Hm.copy(), have=have.copy(), lo=lo.copy(), cell=cell, dims=(nx, ny), span=span.copy())
+        nav.update(H=Hm.copy(), have=have.copy(), lo=lo.copy(), cell=cell, dims=(nx, ny), span=span.copy(), graph=None)
         st["dirty"] = False; nav["stale"] = time.time(); build_path_vao([]); return nx, ny, int(have.sum())
     def cell_of(pt):
         if nav["lo"] is None:
             return None
         cx = int((pt[0] - nav["lo"][0]) / nav["cell"]); cy = int((pt[1] - nav["lo"][1]) / nav["cell"]); nx, ny = nav["dims"]
         return (cy, cx) if 0 <= cx < nx and 0 <= cy < ny else None
+    def build_graph():
+        """Every step between neighbouring cells tested at once: climb and drop within limits, and the traveller's straight
+        line (1.3 m above the ground at both ends) crossing no occupied voxel.  The result is a sparse graph weighted by
+        the 3-D step length; a path is then one shortest-path call."""
+        from scipy.sparse import coo_matrix
+        H = nav["H"]; have = nav["have"]; cell = nav["cell"]; lo = nav["lo"]; ny, nx = H.shape; t = time.time()
+        idx = np.arange(nx * ny).reshape(ny, nx); src = []; dst = []; wgt = []; n_tested = 0
+        for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):                                        # four directions; both ways added
+            ya, xa = np.mgrid[max(0, -dy):ny - max(0, dy), max(0, -dx):nx - max(0, dx)]; yb, xb = ya + dy, xa + dx
+            ok = have[ya, xa] & have[yb, xb]; ya, xa, yb, xb = ya[ok], xa[ok], yb[ok], xb[ok]
+            ha, hb = H[ya, xa], H[yb, xb]; rise = hb - ha
+            ok = (rise <= a.max_climb) & (-rise <= a.max_drop)                                   # a -> b
+            ok_rev = (-rise <= a.max_climb) & (rise <= a.max_drop)                               # b -> a
+            keep = ok | ok_rev; ya, xa, yb, xb, ha, hb, ok, ok_rev = ya[keep], xa[keep], yb[keep], xb[keep], ha[keep], hb[keep], ok[keep], ok_rev[keep]
+            pa = np.stack([lo[0] + (xa + 0.5) * cell, ha + a.agent_h, lo[1] + (ya + 0.5) * cell], 1); pb = np.stack([lo[0] + (xb + 0.5) * cell, hb + a.agent_h, lo[1] + (yb + 0.5) * cell], 1)
+            seg = np.linalg.norm(pb - pa, axis=1); nsamp = int(np.ceil(seg.max() / a.voxel)) + 2 if len(seg) else 2
+            free = np.ones(len(pa), bool)
+            for k in range(nsamp):
+                q = pa + (pb - pa) * (k / (nsamp - 1)); free &= ~occupied(q[:, 0], q[:, 1], q[:, 2])
+            n_tested += len(pa)
+            ia = idx[ya, xa]; ib = idx[yb, xb]
+            f1 = free & ok; src.append(ia[f1]); dst.append(ib[f1]); wgt.append(seg[f1])
+            f2 = free & ok_rev; src.append(ib[f2]); dst.append(ia[f2]); wgt.append(seg[f2])
+        src = np.concatenate(src); dst = np.concatenate(dst); wgt = np.concatenate(wgt)
+        nav["graph"] = coo_matrix((wgt, (src, dst)), shape=(nx * ny, nx * ny)).tocsr(); nav["graph_note"] = f"{len(src):,} steps allowed of {2 * n_tested:,} tested in {time.time() - t:.1f}s"
     def plan_path():
-        """A* on the height-map cells, 8-connected; a step needs free space along the traveller's straight line and a climb within --max-climb."""
-        import heapq
+        from scipy.sparse.csgraph import dijkstra
         nav["path"] = None
         if nav["start"] is None or nav["end"] is None or nav["H"] is None:
             if nav["H"] is not None:
                 build_path_vao([])                                      # the placed point shows at once
             return
+        if nav.get("graph") is None:
+            build_graph()
         s0 = cell_of(nav["start"]); g0 = cell_of(nav["end"]); H = nav["H"]; have = nav["have"]; cell = nav["cell"]; lo = nav["lo"]; ny, nx = H.shape
         if s0 is None or g0 is None or not have[s0] or not have[g0]:
-            nav["note"] = "start or end is not on a surface"; return
-        def pos(c):
-            return np.array([lo[0] + (c[1] + 0.5) * cell, H[c] + a.agent_h, lo[1] + (c[0] + 0.5) * cell])     # east, altitude, north
-        def free(pa, pb):
-            n = max(2, int(np.ceil(np.linalg.norm(pb - pa) / (a.voxel * 0.5))) + 1); t = np.linspace(0, 1, n)[:, None]; q = pa + (pb - pa) * t
-            return not occupied(q[:, 0], q[:, 1], q[:, 2]).any()
-        goal = pos(g0); openq = [(0.0, s0)]; came = {s0: None}; gsc = {s0: 0.0}; expanded = 0; found = False
-        while openq:
-            f, c = heapq.heappop(openq); expanded += 1
-            if c == g0:
-                found = True; break
-            if f > gsc.get(c, np.inf) + np.hypot(*((pos(c) - goal)[[0, 2]])) + 1e-9:
-                continue
-            pc = pos(c)
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
-                    if dx == 0 and dy == 0:
-                        continue
-                    nb = (c[0] + dy, c[1] + dx)
-                    if not (0 <= nb[0] < ny and 0 <= nb[1] < nx) or not have[nb]:
-                        continue
-                    if H[nb] - H[c] > a.max_climb:
-                        continue
-                    pn = pos(nb); step = float(np.linalg.norm(pn - pc)); g2 = gsc[c] + step
-                    if g2 < gsc.get(nb, np.inf) and free(pc, pn):
-                        gsc[nb] = g2; came[nb] = c; heapq.heappush(openq, (g2 + float(np.hypot(*((pn - goal)[[0, 2]]))), nb))
-            if expanded > 400000:
-                break
-        if not found:
-            nav["note"] = f"no path ({expanded:,} cells searched; the cells reached are tinted magenta)"; build_path_vao([])
-            tint = iso["colours"].copy(); rr = np.array([c[0] for c in gsc]); cc = np.array([c[1] for c in gsc]); tint[rr, cc] = tint[rr, cc] * 0.4 + np.array([0.9, 0.1, 0.9], np.float32) * 0.6
+            nav["note"] = "start or end is not on a surface"; build_path_vao([]); return
+        i0 = s0[0] * nx + s0[1]; i1 = g0[0] * nx + g0[1]; t = time.time()
+        dist, pred = dijkstra(nav["graph"], directed=True, indices=i0, return_predecessors=True)
+        if not np.isfinite(dist[i1]):
+            reached = np.flatnonzero(np.isfinite(dist)); nav["note"] = f"no path ({len(reached):,} cells reachable from the start, tinted magenta; {nav['graph_note']})"; build_path_vao([])
+            tint = iso["colours"].copy(); rr, cc = np.divmod(reached, nx); tint[rr, cc] = tint[rr, cc] * 0.4 + np.array([0.9, 0.1, 0.9], np.float32) * 0.6
             iso["vbo_c"].write(tint.reshape(-1, 3).tobytes()); return
         iso["vbo_c"].write(iso["colours"].reshape(-1, 3).tobytes())
-        cells = []; c = g0
-        while c is not None:
-            cells.append(c); c = came[c]
-        cells.reverse(); pts = np.array([pos(c) for c in cells]); nav["path"] = pts
-        nav["note"] = f"path {gsc[g0]:.1f} m over {len(cells)} cells, climbs {float(np.clip(np.diff(pts[:, 1]), 0, None).sum()):.1f} m ({expanded:,} cells searched)"; build_path_vao(pts)
+        cells = []; c = i1
+        while c != -9999 and c >= 0:
+            cells.append(c); c = pred[c]
+        cells.reverse(); rr, cc = np.divmod(np.array(cells), nx)
+        pts = np.stack([lo[0] + (cc + 0.5) * cell, H[rr, cc] + a.agent_h, lo[1] + (rr + 0.5) * cell], 1); nav["path"] = pts
+        nav["note"] = f"path {dist[i1]:.1f} m over {len(cells)} cells, climbs {float(np.clip(np.diff(pts[:, 1]), 0, None).sum()):.1f} m ({(time.time() - t) * 1000:.0f} ms; {nav['graph_note']})"; build_path_vao(pts)
     def build_path_vao(pts):
         for key in ("vao", "markers"):
             if nav[key] is not None:
