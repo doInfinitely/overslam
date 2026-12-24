@@ -96,12 +96,16 @@ def main():
     ap.add_argument("--cell", type=float, default=0.25, help="height-map cell (m)"); ap.add_argument("--centre", default=None, help="east,north to start on")
     ap.add_argument("--by-colour", action="store_true", help="height map coloured by the points rather than by height")
     ap.add_argument("--fill", type=float, default=0.0, help="fill holes in the height map: an empty cell takes the nearest cell with a surface, searching outward up to this radius (m); 0 = off; F toggles")
-    ap.add_argument("--agent-h", type=float, default=1.3, help="the traveller's height above the ground under it (m)"); ap.add_argument("--max-climb", type=float, default=0.4, help="largest rise of the ground between neighbouring cells a step may take (m)")
+    ap.add_argument("--agent-h", type=float, default=1.3, help="the traveller's height above the ground under it (m)"); ap.add_argument("--max-climb", type=float, default=0.22, help="largest rise of the ground a step to the next cell may take (m): a stair tread rises 0.17-0.20, a wall-face ladder exactly one voxel, 0.25, because a wall fills its voxels to the top")
     ap.add_argument("--voxel", type=float, default=0.25, help="occupancy voxel for the free-space test (m)"); ap.add_argument("--start", default=None, help="east,north[,height]"); ap.add_argument("--end", default=None, help="east,north[,height]")
     ap.add_argument("--max-drop", type=float, default=3.0, help="largest fall of the ground between neighbouring cells a step may take (m)")
     ap.add_argument("--ground-clear", type=float, default=0.75, help="a voxel is ground only with this much free air directly above it (m); rejects the faces of walls, which the traveller would otherwise climb like a ladder, and clears door arches")
     ap.add_argument("--solid", type=int, default=12, help="a voxel blocks the traveller's line only with at least this many points in it (a stray point at head height is not a wall)")
     ap.add_argument("--ground-solid", type=int, default=3, help="a voxel can be ground with this many points (a sparse stair tread is still a tread)")
+    ap.add_argument("--support", type=int, default=0, help="optional: a ground voxel must have ground within one voxel of its height in at least this many of its 8 neighbouring columns (0: off)")
+    ap.add_argument("--max-slope", type=float, default=90.0, help="optional: a voxel is ground only if the plane through its 75 cm block of points faces up within this many degrees of vertical (90: off; at 45 it keeps 82% of a crumpled floor and 19% of a wall, too blunt to be the default)")
+    ap.add_argument("--stride", type=int, default=2, help="steps may also reach cells two away (bridging a missing tread), with the climb limit scaled by the distance")
+    ap.add_argument("--batch", type=int, default=0, help="test: plan this many random street-level routes and report how far each rises above its ends")
     ap.add_argument("--headroom", action="store_true", help="view only: show as terrain just the surfaces with the traveller's height of free air above them (G toggles); navigation is unaffected")
     ap.add_argument("--click", default=None, help="test: perform a right click at these window pixels (x,y) before the shot")
     ap.add_argument("--dump-path", default=None, help="test: save the planned path (east, ground height, north per step) to this .npy")
@@ -156,7 +160,27 @@ def main():
     # the top of each occupied voxel: the highest point in it (the ground height a traveller stands on)
     allk = (vx * VB + vy) * VB + vz; order = np.argsort(allk, kind="stable"); ks = allk[order]; ys = P[order, 1]
     starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]]); tops_all = np.maximum.reduceat(ys, starts).astype(np.float32); keys_all = ks[starts]
-    vox_top = tops_all[np.searchsorted(keys_all, ground_keys)]; del allk, order, ks, ys, starts, tops_all, keys_all
+    vox_top = tops_all[np.searchsorted(keys_all, ground_keys)]
+    # the plane through the points of each ground candidate's 3 x 3 x 3 block (75 cm): its normal's vertical
+    # component decides whether the voxel faces up.  One voxel alone is too small: a crumpled floor's points inside
+    # 25 cm are a blob and the fitted normal is random; over 75 cm the floor is a plane and a facade is still vertical.
+    inv_a = np.searchsorted(keys_all, allk); na = len(keys_all)
+    Xa = np.stack([east, P[:, 1], north], 1).astype(np.float64)
+    M0 = np.bincount(inv_a, minlength=na).astype(np.float64); M1 = np.stack([np.bincount(inv_a, weights=Xa[:, k], minlength=na) for k in range(3)], 1)
+    M2 = np.stack([np.bincount(inv_a, weights=Xa[:, i_] * Xa[:, j_], minlength=na) for i_ in range(3) for j_ in range(i_, 3)], 1)     # xx xy xz yy yz zz
+    del inv_a, Xa
+    P0 = np.zeros(len(ground_keys)); P1 = np.zeros((len(ground_keys), 3)); P2 = np.zeros((len(ground_keys), 6))
+    for ddx in (-1, 0, 1):
+        for ddy in (-1, 0, 1):
+            for ddz in (-1, 0, 1):
+                q = ground_keys + ddx * VB * VB + ddy * VB + ddz; j = np.minimum(np.searchsorted(keys_all, q), na - 1); hit = keys_all[j] == q
+                P0 += np.where(hit, M0[j], 0); P1 += np.where(hit[:, None], M1[j], 0); P2 += np.where(hit[:, None], M2[j], 0)
+    mean = P1 / np.maximum(P0, 1)[:, None]; cov = np.zeros((len(ground_keys), 3, 3)); idx6 = {(0, 0): 0, (0, 1): 1, (0, 2): 2, (1, 1): 3, (1, 2): 4, (2, 2): 5}
+    for i_ in range(3):
+        for j_ in range(i_, 3):
+            cov[:, i_, j_] = cov[:, j_, i_] = P2[:, idx6[(i_, j_)]] / np.maximum(P0, 1) - mean[:, i_] * mean[:, j_]
+    cov += np.eye(3) * 1e-8; evals, evecs = np.linalg.eigh(cov); vox_up = np.abs(evecs[:, 1, 0])                     # smallest eigenvector's vertical component
+    del allk, order, ks, ys, starts, tops_all, keys_all, M0, M1, M2, P0, P1, P2, cov, evals, evecs
     def build_nodes():
         """Walkable ground, independent of the view: every surface voxel (occupied, free directly above) is a node, a floor,
         a roof, a crate top, a street under a bridge and the bridge, each at its own ground height."""
@@ -171,8 +195,29 @@ def main():
         Cn = np.zeros(O.shape, np.int32); Cn[ay[ins] - vy0, az[ins] - cz0, ax[ins] - cx0] = all_cnt[ins]
         S = np.concatenate([np.zeros((1, ncz, ncx), np.int32), np.cumsum(Cn, axis=0, dtype=np.int32)]); zs = np.arange(nvy)
         above = S[zs + 1 + k] - S[zs + 1]; walk = O[:nvy] & (above < a.solid)
+        # the face of a wall, however sparse, has wall directly above AND directly below the same voxel; a floor or a
+        # tread has neither.  Any occupied voxel counts here, density is not the question.
+        Oa = np.zeros(O.shape, bool); Oa[ay[ins] - vy0, az[ins] - cz0, ax[ins] - cx0] = True
+        Sa = np.concatenate([np.zeros((1, ncz, ncx), np.int32), np.cumsum(Oa, axis=0, dtype=np.int32)])
+        up2 = Sa[np.minimum(zs + 3, Oa.shape[0])] - Sa[zs + 1]; dn2 = Sa[zs] - Sa[np.maximum(zs - 2, 0)]
+        walk &= ~((up2 > 0) & (dn2 > 0))
+        # support: ground within one voxel of height in most neighbouring columns (a surface), else it is the edge of
+        # something or a face seen on edge, and the traveller would climb it
+        if a.support > 0:
+            band = walk[:-1] | walk[1:]; band = np.concatenate([walk[:1] | walk[1:2], band])                     # ground at z or z+1 ... simpler: any ground within z-1..z+1
+            W = walk.astype(np.int8); near = np.zeros_like(W); near[1:] += W[:-1]; near += W; near[:-1] += W[1:]; near = near > 0            # ground within one voxel of height, per column
+            cnt_n = np.zeros(walk.shape, np.int8)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    sh = np.zeros_like(near); ys_, ye_ = max(0, dy), ncz + min(0, dy); xs_, xe_ = max(0, dx), ncx + min(0, dx)
+                    sh[:, ys_:ye_, xs_:xe_] = near[:, ys_ - dy:ye_ - dy, xs_ - dx:xe_ - dx]; cnt_n += sh
+            walk &= cnt_n >= a.support
         wz, wr, wc = np.nonzero(walk); key = ((wc + cx0 + VB // 2) * VB + (wz + vy0 + VB // 2)) * VB + (wr + cz0 + VB // 2)
         j = np.searchsorted(ground_keys, key); h = vox_top[j]
+        faces_up = vox_up[j] >= math.cos(math.radians(a.max_slope)); wz, wr, wc, h = wz[faces_up], wr[faces_up], wc[faces_up], h[faces_up]
+        n_raw = len(wz)
         if a.fill > 0:
             # holes in the ground: an empty column within the fill radius takes the layers of the nearest column that has any
             from scipy import ndimage
@@ -182,6 +227,7 @@ def main():
             src_col = iy[tr, tc].astype(np.int64) * ncx + ix[tr, tc]; lo_ = np.searchsorted(cs, src_col); hi_ = np.searchsorted(cs, src_col, side="right"); cnt = hi_ - lo_
             tot = int(cnt.sum()); rep_t = np.repeat(np.arange(len(tr)), cnt); within = np.arange(tot) - np.repeat(np.cumsum(cnt) - cnt, cnt); src_nodes = order[lo_[rep_t] + within]
             wc = np.concatenate([wc, tc[rep_t]]); wr = np.concatenate([wr, tr[rep_t]]); wz = np.concatenate([wz, wz[src_nodes]]); h = np.concatenate([h, h[src_nodes]])
+        print(f"ground voxels: {n_raw:,} before the fill, {len(wz):,} after", flush=True)
         return dict(col=wc, row=wr, z=wz, h=h, key=(wr.astype(np.int64) * ncx + wc) * 4096 + wz, n=len(wz))
     def build_nav_graph(nodes):
         """Steps between neighbouring columns' layers: climb and drop within limits, the traveller's straight line free."""
@@ -189,11 +235,13 @@ def main():
         t = time.time(); col, row, z, h = nodes["col"], nodes["row"], nodes["z"], nodes["h"]; keys = nodes["key"]; order = np.argsort(keys); ks = keys[order]
         D_up = int(np.ceil(a.max_climb / a.voxel)) + 1; D_dn = int(np.ceil(a.max_drop / a.voxel)) + 1
         src = []; dst = []; wgt = []; tested = 0
-        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+        dirs = [(dy, dx) for dy in range(-a.stride, a.stride + 1) for dx in range(-a.stride, a.stride + 1) if (dy, dx) != (0, 0) and max(abs(dy), abs(dx)) <= a.stride]
+        for dy, dx in dirs:
+            reach = max(abs(dy), abs(dx)); climb_lim = a.max_climb * reach; D_up = int(np.ceil(climb_lim / a.voxel)) + 1     # the climb limit grows with the stride in cells (a diagonal is not a longer ladder)
             for dz in range(-D_dn, D_up + 1):
                 r2 = row + dy; c2 = col + dx; z2 = z + dz; ok = (r2 >= 0) & (r2 < ncz) & (c2 >= 0) & (c2 < ncx) & (z2 >= 0) & (z2 < nvy)
                 k2 = (r2.astype(np.int64) * ncx + c2) * 4096 + z2; j = np.minimum(np.searchsorted(ks, k2), len(ks) - 1); hit = ok & (ks[j] == k2); jb = order[j[hit]]; ia = np.flatnonzero(hit)
-                rise = h[jb] - h[ia]; fine = (rise <= a.max_climb) & (-rise <= a.max_drop); ia = ia[fine]; jb = jb[fine]
+                rise = h[jb] - h[ia]; fine = (rise <= climb_lim) & (-rise <= a.max_drop); ia = ia[fine]; jb = jb[fine]
                 if not len(ia):
                     continue
                 pa = np.stack([(col[ia] + cx0 + 0.5) * a.voxel, h[ia] + a.agent_h, (row[ia] + cz0 + 0.5) * a.voxel], 1); pb = np.stack([(col[jb] + cx0 + 0.5) * a.voxel, h[jb] + a.agent_h, (row[jb] + cz0 + 0.5) * a.voxel], 1)
@@ -205,6 +253,18 @@ def main():
         return coo_matrix((wgt, (src, dst)), shape=(nodes["n"], nodes["n"])).tocsr(), f"{len(src):,} steps of {tested:,} tested, {nodes['n']:,} ground voxels, {time.time() - t:.1f}s"
     nodes = build_nodes(); nav_graph, nav_graph_note = build_nav_graph(nodes); print("navigation graph:", nav_graph_note, flush=True)
     node_order = np.argsort(nodes["key"]); node_keys_sorted = nodes["key"][node_order]
+    if a.batch:
+        from scipy.sparse.csgraph import dijkstra
+        rng = np.random.default_rng(0); low = np.flatnonzero(nodes["h"] < 1.5); exc = []; fails = 0
+        for t_ in range(a.batch):
+            i0, i1 = rng.choice(low, 2); dist, pred = dijkstra(nav_graph, directed=True, indices=int(i0), return_predecessors=True)
+            if not np.isfinite(dist[i1]):
+                fails += 1; continue
+            c = int(i1); hs = []
+            while c >= 0:
+                hs.append(nodes["h"][c]); c = pred[c]
+            hs = np.array(hs); exc.append(hs.max() - max(hs[0], hs[-1]))
+        exc = np.array(exc); print(f"batch: {a.batch} street-level pairs, {fails} unreachable; rise above both ends: median {np.median(exc):.2f} m, p90 {np.percentile(exc, 90):.2f}, max {exc.max():.2f}; routes rising > 2 m above their ends: {(exc > 2).sum()}", flush=True); sys.exit(0)
     def node_at(east, north, h_hint, tol=0.6):
         """The ground layer at a column nearest the clicked surface height."""
         c = int(np.floor(east / a.voxel)) - cx0; r = int(np.floor(north / a.voxel)) - cz0
