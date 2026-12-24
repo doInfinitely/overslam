@@ -5,9 +5,14 @@ Takes the owned-points world (splat_mesh --raw-points), any mesh .ply (its verti
 (splat_export / binarised_*.ply: Gaussian centres, colours from the SH constant term, sizes from the scales).
 Everything goes to the GPU once; the slab is a shader test, so scrolling is instant whatever the size.
 
-Controls: wheel moves the altitude (shift: 5x) · drag pans · + and - zoom (or ctrl + wheel) · [ and ] thin and
-thicken the slab · P plays the altitude upward · R resets · Esc quits.  East is right, north is up (the files are
-mirrored for the fly viewers; this undoes it).  --shot <file.jpg> renders one frame and exits.
+Two views, Tab switches.  Plan: the slab seen from above.  Height map: an isometric terrain of the highest
+surface below the view plane, probed per cell (--radius 0, a point check) or as the maximum within a cylinder of
+--radius around each cell; the view plane hangs above it as a faint sheet.
+
+Controls: wheel moves the altitude (shift: 5x) · drag pans (plan) or turns (height map; W A S D pan there) · + and -
+zoom (or ctrl + wheel) · [ and ] thin and thicken the slab (plan) or shrink and widen the cylinder (height map) ·
+C colours the terrain by the points instead of by height · P plays the altitude upward · R resets · Esc quits.
+East is right, north is up (the files are mirrored for the fly viewers; this undoes it).  --shot renders one frame.
 
   py -3.12 slice_view.py D:\\maps\\kr5_redo2\\mesh\\kr5_owned_points.ply --alt 1.0 --thick 0.3
   py -3.12 slice_view.py D:\\maps\\kr5_redo2\\splat\\binarised_0.5.ply --alt 1.0
@@ -77,11 +82,16 @@ def main():
     ap.add_argument("--thick", type=float, default=0.3, help="slab thickness (m)"); ap.add_argument("--ppm", type=float, default=12.0, help="pixels per metre at the start")
     ap.add_argument("--point-size", type=float, default=0.12, help="point footprint in metres for files without sizes")
     ap.add_argument("--size", default="1600x1000"); ap.add_argument("--shot", default=None)
+    ap.add_argument("--iso", action="store_true", help="start in the height-map view"); ap.add_argument("--radius", type=float, default=0.0, help="cylinder radius of the height probe (m); 0 = point check")
+    ap.add_argument("--cell", type=float, default=0.25, help="height-map cell (m)"); ap.add_argument("--centre", default=None, help="east,north to start on")
+    ap.add_argument("--by-colour", action="store_true", help="height map coloured by the points rather than by height")
     a = ap.parse_args()
     import glfw, moderngl
     W, H = (int(v) for v in a.size.split("x")); t0 = time.time()
     P, C, S = read_any_ply(a.ply); n = len(P); print(f"{n:,} points read in {time.time() - t0:.1f}s; y {P[:, 1].min():.1f}..{P[:, 1].max():.1f} m", flush=True)
     east = -P[:, 0]; north = P[:, 2]; c0 = np.array([np.median(east), np.median(north)], np.float32)
+    if a.centre:
+        c0 = np.array([float(v) for v in a.centre.split(",")], np.float32)
     if not glfw.init():
         sys.exit("glfw failed")
     glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3); glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3); glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
@@ -91,43 +101,158 @@ def main():
     ctx = moderngl.create_context(); ctx.enable(moderngl.DEPTH_TEST | moderngl.PROGRAM_POINT_SIZE)
     prog = ctx.program(vertex_shader=VERT, fragment_shader=FRAG)
     vao = ctx.vertex_array(prog, [(ctx.buffer(P.tobytes()), "3f", "in_pos"), (ctx.buffer(C.tobytes()), "3f", "in_col"), (ctx.buffer(S.tobytes()), "1f", "in_size")])
-    st = dict(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy(), drag=None, play=False)
+    st = dict(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy(), drag=None, play=False, iso=a.iso, radius=a.radius, yaw=math.radians(45), elev=math.radians(35), by_colour=a.by_colour, dirty=True, t_hm=0.0)
+    # ---- the height map: points rendered top-down into a small buffer, the highest point below the plane winning
+    HM_VERT = """
+    #version 330
+    uniform vec2 lo; uniform vec2 span; uniform float alt; uniform float ymin;
+    in vec3 in_pos; in vec3 in_col; out vec3 v_col; out float v_y;
+    void main() { float east = -in_pos.x; float north = in_pos.z; v_y = in_pos.y; v_col = in_col;
+        vec2 p = (vec2(east, north) - lo) / span * 2.0 - 1.0;
+        float z = (alt - in_pos.y) / max(alt - ymin, 1e-3);                   // 0 at the plane, 1 at the lowest point: nearest = highest
+        gl_Position = vec4(p, z * 2.0 - 1.0, 1.0); gl_PointSize = 1.0; }
+    """
+    HM_FRAG = """
+    #version 330
+    uniform float alt; in vec3 v_col; in float v_y; layout(location = 0) out vec4 f_col; layout(location = 1) out float f_h;
+    void main() { if (v_y > alt) discard; f_col = vec4(v_col, 1.0); f_h = v_y; }
+    """
+    hm_prog = ctx.program(vertex_shader=HM_VERT, fragment_shader=HM_FRAG)
+    hm_vao = ctx.vertex_array(hm_prog, [(ctx.buffer(P.tobytes()), "3f", "in_pos"), (ctx.buffer(C.tobytes()), "3f", "in_col")])
+    ymin = float(P[:, 1].min())
+    ISO_VERT = """
+    #version 330
+    uniform mat4 mvp; in vec3 in_pos; in vec3 in_col; out vec3 v_pos; out vec3 v_col;
+    void main() { v_pos = in_pos; v_col = in_col; gl_Position = mvp * vec4(in_pos, 1.0); }
+    """
+    ISO_FRAG = """
+    #version 330
+    uniform float alpha; uniform int lit; in vec3 v_pos; in vec3 v_col; out vec4 f_col;
+    void main() { vec3 n = normalize(cross(dFdx(v_pos), dFdy(v_pos))); float s = lit == 1 ? 0.5 + 0.5 * abs(dot(n, normalize(vec3(0.3, 1.0, 0.2)))) : 1.0; f_col = vec4(v_col * s, alpha); }
+    """
+    iso_prog = ctx.program(vertex_shader=ISO_VERT, fragment_shader=ISO_FRAG)
+    iso = dict(vao=None, vbo_p=None, vbo_c=None, ibo=None, ntri=0, plane=None, fbo=None, dims=None)
+    def turbo(t):
+        t = np.clip(t, 0, 1)[..., None]; r = np.clip(1.5 - np.abs(4 * t - 3), 0, 1); g = np.clip(1.5 - np.abs(4 * t - 2), 0, 1); b = np.clip(1.5 - np.abs(4 * t - 1), 0, 1); return np.concatenate([r, g, b], -1).astype(np.float32)
+    def build_height_map(fw, fh):
+        from scipy import ndimage
+        half = np.array([fw, fh], np.float64) / (2 * st["ppm"]); lo = st["centre"] - half; span = 2 * half
+        nx = int(min(1024, max(16, round(span[0] / a.cell)))); ny = int(min(1024, max(16, round(span[1] / a.cell))))
+        if iso["dims"] != (nx, ny):
+            if iso["fbo"] is not None:
+                iso["fbo"].release()
+            iso["fbo"] = ctx.framebuffer(color_attachments=[ctx.texture((nx, ny), 3), ctx.texture((nx, ny), 1, dtype="f4")], depth_attachment=ctx.depth_texture((nx, ny))); iso["dims"] = (nx, ny)
+        fbo = iso["fbo"]; fbo.use(); ctx.viewport = (0, 0, nx, ny); fbo.clear(0.0, 0.0, 0.0, 0.0, depth=1.0)
+        fbo.color_attachments[1].write(np.full((ny, nx), -1e9, np.float32).tobytes())
+        hm_prog["lo"].value = (float(lo[0]), float(lo[1])); hm_prog["span"].value = (float(span[0]), float(span[1])); hm_prog["alt"].value = st["alt"]; hm_prog["ymin"].value = ymin
+        hm_vao.render(moderngl.POINTS)
+        Hm = np.frombuffer(fbo.color_attachments[1].read(), np.float32).reshape(ny, nx).copy(); col = np.frombuffer(fbo.color_attachments[0].read(), np.uint8).reshape(ny, nx, 3).astype(np.float32) / 255.0
+        ctx.screen.use()
+        have = Hm > -1e8; Hm[~have] = -1e9
+        r_cells = int(round(st["radius"] / a.cell))
+        if r_cells > 0:
+            yy, xx = np.mgrid[-r_cells:r_cells + 1, -r_cells:r_cells + 1]; disc = (xx * xx + yy * yy) <= r_cells * r_cells
+            Hd = ndimage.maximum_filter(Hm, footprint=disc, mode="nearest"); have_d = Hd > -1e8
+            # the colour travels with the height it came from, approximately: the colour of the cell nearest in height within the disc
+            col_d = col.copy()
+            if st["by_colour"]:
+                for k in range(3):
+                    col_d[..., k] = ndimage.maximum_filter(np.where(have, col[..., k] + 0.0, 0.0), footprint=disc, mode="nearest")
+            Hm, have, col = Hd, have_d, col_d
+        # the terrain mesh: one vertex per cell, triangles where all three corners have a surface
+        e = lo[0] + (np.arange(nx) + 0.5) * span[0] / nx; nn = lo[1] + (np.arange(ny) + 0.5) * span[1] / ny
+        E, Nn = np.meshgrid(e, nn); V = np.stack([-E, np.where(have, Hm, ymin), Nn], -1).astype(np.float32)             # back to the files' mirrored x for the shared camera
+        lo_h, hi_h = (np.percentile(Hm[have], [2, 98]) if have.any() else (0, 1)); ramp = turbo((Hm - lo_h) / max(hi_h - lo_h, 1e-3))
+        Cc = (col if st["by_colour"] else ramp).astype(np.float32); Cc[~have] = 0
+        idx = np.arange(nx * ny).reshape(ny, nx); i00 = idx[:-1, :-1]; i10 = idx[:-1, 1:]; i01 = idx[1:, :-1]; i11 = idx[1:, 1:]
+        ok = have[:-1, :-1] & have[:-1, 1:] & have[1:, :-1] & have[1:, 1:]
+        tris = np.concatenate([np.stack([i00[ok], i10[ok], i11[ok]], 1), np.stack([i00[ok], i11[ok], i01[ok]], 1)]).astype(np.uint32)
+        for key in ("vao", "vbo_p", "vbo_c", "ibo"):
+            if iso[key] is not None:
+                iso[key].release()
+        iso["vbo_p"] = ctx.buffer(V.reshape(-1, 3).tobytes()); iso["vbo_c"] = ctx.buffer(Cc.reshape(-1, 3).tobytes()); iso["ibo"] = ctx.buffer(tris.tobytes())
+        iso["vao"] = ctx.vertex_array(iso_prog, [(iso["vbo_p"], "3f", "in_pos"), (iso["vbo_c"], "3f", "in_col")], iso["ibo"], index_element_size=4); iso["ntri"] = len(tris)
+        # the view plane as a faint sheet
+        q = np.array([[-lo[0], st["alt"], lo[1]], [-(lo[0] + span[0]), st["alt"], lo[1]], [-(lo[0] + span[0]), st["alt"], lo[1] + span[1]], [-lo[0], st["alt"], lo[1] + span[1]]], np.float32)
+        pq = q[[0, 1, 2, 0, 2, 3]]; cq = np.full((6, 3), 0.6, np.float32)
+        if iso["plane"] is not None:
+            iso["plane"].release()
+        iso["plane"] = ctx.vertex_array(iso_prog, [(ctx.buffer(pq.tobytes()), "3f", "in_pos"), (ctx.buffer(cq.tobytes()), "3f", "in_col")])
+        st["dirty"] = False; return nx, ny, int(have.sum())
+    def iso_mvp(fw, fh):
+        """Orthographic isometric: turn by yaw about the vertical, look down by elev; the scale is the plan's pixels per metre."""
+        cy, sy, ce, se = math.cos(st["yaw"]), math.sin(st["yaw"]), math.cos(st["elev"]), math.sin(st["elev"])
+        # world (mirrored x, y up, z north) -> camera: right = (cos yaw, 0, -sin yaw) in (east, north) terms; east = -x
+        R = np.array([[-cy, 0, -sy], [-sy * se, ce, cy * se], [sy * ce, se, -cy * ce]], np.float64)          # rows: right, up, back (toward the viewer)
+        c = np.array([-st["centre"][0], st["alt"] - 2.0, st["centre"][1]])
+        M = np.eye(4); M[:3, :3] = R; M[:3, 3] = -R @ c
+        sx = 2 * st["ppm"] / fw; sz = 2 * st["ppm"] / fh; O = np.diag([sx, sz, -1.0 / 400.0, 1.0]); O[2, 3] = 0.0
+        return (O @ M).astype(np.float32)
     def on_scroll(w, dx, dy):
         if glfw.get_key(w, glfw.KEY_LEFT_CONTROL) == glfw.PRESS:
             st["ppm"] = max(0.5, min(400.0, st["ppm"] * (1.15 ** dy)))
         else:
             st["alt"] += dy * (0.5 if glfw.get_key(w, glfw.KEY_LEFT_SHIFT) == glfw.PRESS else 0.1)
+        st["dirty"] = True
     def on_key(w, key, sc, action, mods):
         if action != glfw.PRESS:
             return
         if key == glfw.KEY_ESCAPE: glfw.set_window_should_close(w, True)
-        elif key in (glfw.KEY_EQUAL, glfw.KEY_KP_ADD): st["ppm"] = min(400.0, st["ppm"] * 1.3)
-        elif key in (glfw.KEY_MINUS, glfw.KEY_KP_SUBTRACT): st["ppm"] = max(0.5, st["ppm"] / 1.3)
-        elif key == glfw.KEY_LEFT_BRACKET: st["thick"] = max(0.02, st["thick"] / 1.4)
-        elif key == glfw.KEY_RIGHT_BRACKET: st["thick"] = min(50.0, st["thick"] * 1.4)
+        elif key in (glfw.KEY_EQUAL, glfw.KEY_KP_ADD): st["ppm"] = min(400.0, st["ppm"] * 1.3); st["dirty"] = True
+        elif key in (glfw.KEY_MINUS, glfw.KEY_KP_SUBTRACT): st["ppm"] = max(0.5, st["ppm"] / 1.3); st["dirty"] = True
+        elif key == glfw.KEY_LEFT_BRACKET:
+            if st["iso"]: st["radius"] = 0.0 if st["radius"] <= a.cell * 1.01 else max(0.0, st["radius"] / 1.4); st["dirty"] = True
+            else: st["thick"] = max(0.02, st["thick"] / 1.4)
+        elif key == glfw.KEY_RIGHT_BRACKET:
+            if st["iso"]: st["radius"] = a.cell if st["radius"] < a.cell else min(20.0, st["radius"] * 1.4); st["dirty"] = True
+            else: st["thick"] = min(50.0, st["thick"] * 1.4)
+        elif key == glfw.KEY_TAB: st["iso"] = not st["iso"]; st["dirty"] = True
+        elif key == glfw.KEY_C: st["by_colour"] = not st["by_colour"]; st["dirty"] = True
         elif key == glfw.KEY_P: st["play"] = not st["play"]
-        elif key == glfw.KEY_R: st.update(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy())
+        elif key == glfw.KEY_R: st.update(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy(), radius=a.radius, yaw=math.radians(45), elev=math.radians(35), dirty=True)
     def on_button(w, b, action, mods):
         st["drag"] = glfw.get_cursor_pos(w) if (b == glfw.MOUSE_BUTTON_LEFT and action == glfw.PRESS) else None
     def on_move(w, x, y):
         if st["drag"] is not None:
-            x0, y0 = st["drag"]; st["centre"] = st["centre"] - np.array([(x - x0), -(y - y0)], np.float32) / st["ppm"]; st["drag"] = (x, y)
+            x0, y0 = st["drag"]
+            if st["iso"]:
+                st["yaw"] += (x - x0) * 0.005; st["elev"] = max(math.radians(5), min(math.radians(89), st["elev"] + (y - y0) * 0.005))
+            else:
+                st["centre"] = st["centre"] - np.array([(x - x0), -(y - y0)], np.float32) / st["ppm"]; st["dirty"] = True
+            st["drag"] = (x, y)
     glfw.set_scroll_callback(win, on_scroll); glfw.set_key_callback(win, on_key); glfw.set_mouse_button_callback(win, on_button); glfw.set_cursor_pos_callback(win, on_move)
     last = time.time(); t_title = 0.0
     while not glfw.window_should_close(win):
         now = time.time(); dt = now - last; last = now
         if st["play"]:
-            st["alt"] += 0.5 * dt
-        fw, fh = glfw.get_framebuffer_size(win); ctx.viewport = (0, 0, fw, fh)
-        prog["centre"].value = (float(st["centre"][0]), float(st["centre"][1])); prog["ppm"].value = st["ppm"]; prog["half_px"].value = (fw / 2, fh / 2)
-        prog["alt"].value = st["alt"]; prog["thick"].value = st["thick"]; prog["psize"].value = a.point_size
-        ctx.clear(0.03, 0.03, 0.04); vao.render(moderngl.POINTS)
+            st["alt"] += 0.5 * dt; st["dirty"] = True
+        fw, fh = glfw.get_framebuffer_size(win)
+        if st["iso"]:
+            v = 0.6 * dt * fw / st["ppm"]
+            ey, ex = math.cos(st["yaw"]), math.sin(st["yaw"])
+            if glfw.get_key(win, glfw.KEY_W) == glfw.PRESS: st["centre"] = st["centre"] + np.array([ex, ey], np.float32) * v; st["dirty"] = True
+            if glfw.get_key(win, glfw.KEY_S) == glfw.PRESS: st["centre"] = st["centre"] - np.array([ex, ey], np.float32) * v; st["dirty"] = True
+            if glfw.get_key(win, glfw.KEY_D) == glfw.PRESS: st["centre"] = st["centre"] + np.array([ey, -ex], np.float32) * v; st["dirty"] = True
+            if glfw.get_key(win, glfw.KEY_A) == glfw.PRESS: st["centre"] = st["centre"] - np.array([ey, -ex], np.float32) * v; st["dirty"] = True
+            if st["dirty"] and (now - st["t_hm"] > 0.15 or a.shot):
+                st["t_hm"] = now; build_height_map(fw, fh)
+            ctx.viewport = (0, 0, fw, fh); ctx.clear(0.03, 0.03, 0.04)
+            if iso["vao"] is not None:
+                mvp = iso_mvp(fw, fh); iso_prog["mvp"].write(mvp.T.tobytes()); iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 1; ctx.disable(moderngl.BLEND); iso["vao"].render(moderngl.TRIANGLES)
+                ctx.enable(moderngl.BLEND); ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA; iso_prog["alpha"].value = 0.18; iso_prog["lit"].value = 0; iso["plane"].render(moderngl.TRIANGLES); ctx.disable(moderngl.BLEND)
+        else:
+            ctx.viewport = (0, 0, fw, fh)
+            prog["centre"].value = (float(st["centre"][0]), float(st["centre"][1])); prog["ppm"].value = st["ppm"]; prog["half_px"].value = (fw / 2, fh / 2)
+            prog["alt"].value = st["alt"]; prog["thick"].value = st["thick"]; prog["psize"].value = a.point_size
+            ctx.clear(0.03, 0.03, 0.04); vao.render(moderngl.POINTS)
         if a.shot:
             from PIL import Image
             Image.frombytes("RGB", (fw, fh), ctx.screen.read(components=3)).transpose(Image.FLIP_TOP_BOTTOM).save(a.shot, quality=92); print("->", a.shot); break
         glfw.swap_buffers(win); glfw.poll_events()
         if now - t_title > 0.2:
-            t_title = now; glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   slab {st['thick']:.2f} m   {st['ppm']:.1f} px/m   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}")
+            t_title = now; probe = "point" if st["radius"] <= 0 else "%.2f m cylinder" % st["radius"]
+            mode = ("height map: probe %s, %g m cells" % (probe, a.cell)) if st["iso"] else ("plan: slab %.2f m" % st["thick"])
+            glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   {mode}   {st['ppm']:.1f} px/m   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}")
     glfw.terminate()
 
 
