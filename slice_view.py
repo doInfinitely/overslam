@@ -456,7 +456,7 @@ def main():
             st["alt"] += 0.5 * dt; st["dirty"] = True
         draw_frame()
         if (a.start or a.end) and nav["H"] is not None and not st.get("planned_cli"):
-            st["planned_cli"] = True; plan_path()                      # points given on the command line are placed once the terrain exists
+            st["planned_cli"] = True; plan_path(); draw_frame()        # points given on the command line are placed once the terrain exists
         if a.bench:
             st["iso"] = False; bench("plan, default zoom"); st["ppm"] *= 6; bench("plan, zoomed in 6x"); st["ppm"] /= 6
             st["iso"] = True; st["dirty"] = True; draw_frame(); bench("height map (terrain built once)"); break
