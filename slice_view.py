@@ -146,7 +146,7 @@ def main():
     # ---- occupancy of the whole cloud for the free-space test: sorted voxel keys
     VB = 1 << 20; vx = np.floor(east / a.voxel).astype(np.int64) + VB // 2; vy = np.floor(P[:, 1] / a.voxel).astype(np.int64) + VB // 2; vz = np.floor(north / a.voxel).astype(np.int64) + VB // 2
     occ_keys, occ_cnt = np.unique((vx * VB + vy) * VB + vz, return_counts=True); n_all_vox = len(occ_keys)
-    ground_keys = occ_keys[occ_cnt >= a.ground_solid]; occ_keys = occ_keys[occ_cnt >= a.solid]
+    all_keys, all_cnt = occ_keys, occ_cnt; ground_keys = occ_keys[occ_cnt >= a.ground_solid]; occ_keys = occ_keys[occ_cnt >= a.solid]
     print(f"{n_all_vox:,} occupied voxels of {a.voxel} m: {len(occ_keys):,} solid (>= {a.solid} points, block the line), {len(ground_keys):,} can be ground (>= {a.ground_solid})", flush=True)
     def occupied(E, Y, Nn):
         k = ((np.floor(E / a.voxel).astype(np.int64) + VB // 2) * VB + (np.floor(Y / a.voxel).astype(np.int64) + VB // 2)) * VB + (np.floor(Nn / a.voxel).astype(np.int64) + VB // 2)
@@ -164,12 +164,13 @@ def main():
         # not the face of a wall, whose every voxel has more wall above it.  The traveller's own clearance along a step is
         # the step test's job (its straight line at 1.3 m above the ground must cross nothing).
         k = max(1, int(np.ceil(a.ground_clear / a.voxel))); O = np.zeros((nvy + k + 1, ncz, ncx), bool); O[ovy - vy0, ovz - cz0, ovx - cx0] = True
-        # the air above a ground voxel must be free of SOLID voxels (fog over a floor does not take the floor away)
-        sx = occ_keys // (VB * VB) - VB // 2; sy = (occ_keys // VB) % VB - VB // 2; sz = occ_keys % VB - VB // 2
-        ins = (sx >= cx0) & (sx < cx0 + ncx) & (sz >= cz0) & (sz < cz0 + ncz) & (sy >= vy0) & (sy < vy0 + nvy + k + 1)
-        Os = np.zeros_like(O); Os[sy[ins] - vy0, sz[ins] - cz0, sx[ins] - cx0] = True
-        S = np.concatenate([np.zeros((1, ncz, ncx), np.int32), np.cumsum(Os, axis=0, dtype=np.int32)]); zs = np.arange(nvy)
-        above = S[zs + 1 + k] - S[zs + 1]; walk = O[:nvy] & (above == 0)
+        # the air above a ground voxel must hold fewer points in total than one solid voxel: a lone stray over a floor
+        # passes (fog does not take the floor away), the face of a wall does not (its sparse voxels add up)
+        ax = all_keys // (VB * VB) - VB // 2; ay = (all_keys // VB) % VB - VB // 2; az = all_keys % VB - VB // 2
+        ins = (ax >= cx0) & (ax < cx0 + ncx) & (az >= cz0) & (az < cz0 + ncz) & (ay >= vy0) & (ay < vy0 + nvy + k + 1)
+        Cn = np.zeros(O.shape, np.int32); Cn[ay[ins] - vy0, az[ins] - cz0, ax[ins] - cx0] = all_cnt[ins]
+        S = np.concatenate([np.zeros((1, ncz, ncx), np.int32), np.cumsum(Cn, axis=0, dtype=np.int32)]); zs = np.arange(nvy)
+        above = S[zs + 1 + k] - S[zs + 1]; walk = O[:nvy] & (above < a.solid)
         wz, wr, wc = np.nonzero(walk); key = ((wc + cx0 + VB // 2) * VB + (wz + vy0 + VB // 2)) * VB + (wr + cz0 + VB // 2)
         j = np.searchsorted(ground_keys, key); h = vox_top[j]
         if a.fill > 0:
