@@ -74,6 +74,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ply"); ap.add_argument("--size", default="1920x1080"); ap.add_argument("--shot", default=None, help="render one frame to this file and exit")
     ap.add_argument("--frame", type=int, default=0, help="start at this frame of the capture's path")
+    ap.add_argument("--pose", default=None, help="start at east,north,height,heading_deg,pitch_deg instead (map frame: heading 0 = north, 90 = east)")
     ap.add_argument("--evolve", default=None, help="a mesh_evolve.py output dir: scrub its step_NNNN.npy snapshots"); ap.add_argument("--step", type=int, default=-1, help="with --evolve: start at this snapshot index (-1: the latest)")
     ap.add_argument("--fuse", type=float, default=None, help="polygon fusion threshold (cosine between normals, e.g. 0.95): run mesh_fuse.py in the background and scrub its iterations"); ap.add_argument("--fuse-iters", type=int, default=20)
     ap.add_argument("--by-polygon", action="store_true", help="start coloured by polygon (C toggles)")
@@ -152,6 +153,9 @@ def main():
             return
         k = max(0, min(len(cams["pos"]) - 1, k)); state["frame"] = k; state["pos"] = np.array(cams["pos"][k], float); look_along(cams["fwd"][k])
     go_frame(a.frame)
+    if a.pose:
+        e, n, hgt, hd, pt = (float(v) for v in a.pose.split(",")); state["pos"] = np.array([-e, hgt, n]); hd_r, pt_r = math.radians(hd), math.radians(pt)
+        look_along([-math.sin(hd_r) * math.cos(pt_r), math.sin(pt_r), math.cos(hd_r) * math.cos(pt_r)])       # the files are mirrored in x: east = -x
     def on_key(w, key, sc, action, mods):
         if action != glfw.PRESS:
             return

@@ -332,7 +332,7 @@ def main():
         while c >= 0:
             cells.append(c); c = pred[c]
         cells.reverse(); cells = np.array(cells)
-        pts = np.stack([(nodes["col"][cells] + cx0 + 0.5) * a.voxel, nodes["h"][cells] + 0.04, (nodes["row"][cells] + cz0 + 0.5) * a.voxel], 1); nav["path"] = pts
+        pts = np.stack([(nodes["col"][cells] + cx0 + 0.5) * a.voxel, nodes["h"][cells] + 0.12, (nodes["row"][cells] + cz0 + 0.5) * a.voxel], 1); nav["path"] = pts
         nav["note"] = f"path {dist[i1]:.1f} m over {len(cells)} steps, climbs {float(np.clip(np.diff(pts[:, 1]), 0, None).sum()):.1f} m ({(time.time() - t) * 1000:.0f} ms)"; build_path_vao(pts)
         if a.dump_path:
             np.save(a.dump_path, pts)
@@ -465,11 +465,16 @@ def main():
             ctx.viewport = (0, 0, fw, fh); ctx.clear(0.03, 0.03, 0.04)
             if iso["vao"] is not None:
                 mvp = iso_mvp(fw, fh); iso_prog["mvp"].write(mvp.T.tobytes()); iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 1; iso_prog["psize"].value = 1.0; ctx.disable(moderngl.BLEND); iso["vao"].render(moderngl.TRIANGLES)
-                iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 0; ctx.disable(moderngl.DEPTH_TEST)
-                if nav["vao"] is not None:
-                    iso_prog["psize"].value = 5.0; nav["vao"].render(moderngl.LINE_STRIP); nav["vao"].render(moderngl.POINTS)
-                if nav["markers"] is not None:
-                    iso_prog["psize"].value = 16.0; nav["markers"].render(moderngl.POINTS)
+                # the path: solid where it is in view, faint where a surface above it covers it (a lower turn of a stair
+                # under its upper turn), so a hidden stretch reads as hidden, not as tunnelling
+                iso_prog["lit"].value = 0
+                for depth_on, alpha in ((True, 1.0), (False, 0.22)):
+                    (ctx.enable if depth_on else ctx.disable)(moderngl.DEPTH_TEST); ctx.enable(moderngl.BLEND); ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA; iso_prog["alpha"].value = alpha
+                    if nav["vao"] is not None:
+                        iso_prog["psize"].value = 5.0; nav["vao"].render(moderngl.LINE_STRIP); nav["vao"].render(moderngl.POINTS)
+                    if nav["markers"] is not None:
+                        iso_prog["psize"].value = 16.0; nav["markers"].render(moderngl.POINTS)
+                    ctx.disable(moderngl.BLEND)
                 ctx.enable(moderngl.DEPTH_TEST)
                 ctx.enable(moderngl.BLEND); ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA; iso_prog["alpha"].value = 0.18; iso_prog["lit"].value = 0; iso["plane"].render(moderngl.TRIANGLES); ctx.disable(moderngl.BLEND)
         else:
