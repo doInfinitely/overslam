@@ -94,6 +94,7 @@ def main():
     ap.add_argument("--fill", type=float, default=0.0, help="fill holes in the height map: an empty cell takes the nearest cell with a surface, searching outward up to this radius (m); 0 = off; F toggles")
     ap.add_argument("--agent-h", type=float, default=1.3, help="the traveller's height above the ground under it (m)"); ap.add_argument("--max-climb", type=float, default=0.6, help="largest rise of the ground between neighbouring cells a step may take (m)")
     ap.add_argument("--voxel", type=float, default=0.25, help="occupancy voxel for the free-space test (m)"); ap.add_argument("--start", default=None, help="east,north"); ap.add_argument("--end", default=None, help="east,north")
+    ap.add_argument("--click", default=None, help="test: perform a right click at these window pixels (x,y) before the shot")
     a = ap.parse_args()
     import glfw, moderngl
     W, H = (int(v) for v in a.size.split("x")); t0 = time.time()
@@ -216,6 +217,8 @@ def main():
         import heapq
         nav["path"] = None
         if nav["start"] is None or nav["end"] is None or nav["H"] is None:
+            if nav["H"] is not None:
+                build_path_vao([])                                      # the placed point shows at once
             return
         s0 = cell_of(nav["start"]); g0 = cell_of(nav["end"]); H = nav["H"]; have = nav["have"]; cell = nav["cell"]; lo = nav["lo"]; ny, nx = H.shape
         if s0 is None or g0 is None or not have[s0] or not have[g0]:
@@ -332,13 +335,26 @@ def main():
         elif key == glfw.KEY_F: st["fill"] = not st["fill"]; st["dirty"] = True
         elif key == glfw.KEY_P: st["play"] = not st["play"]
         elif key == glfw.KEY_R: st.update(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy(), radius=a.radius, yaw=math.radians(45), elev=math.radians(35), dirty=True)
+    def place(mx, my, shift):
+        """A right click: on the visible surface in the height-map view, on the ground under the cursor in the plan."""
+        try:
+            fw, fh = glfw.get_framebuffer_size(win); ww, wh = glfw.get_window_size(win); fx = mx * fw / max(ww, 1); fy = my * fh / max(wh, 1)
+            if st["iso"]:
+                hit = pick_surface(fx, fy, fw, fh)
+            else:
+                hit = st["centre"] + np.array([fx - fw / 2, fh / 2 - fy], np.float64) / st["ppm"]
+                if nav["H"] is None:
+                    build_height_map(fw, fh)
+            if hit is None:
+                nav["note"] = "no surface under the cursor"; return
+            nav["end" if shift else "start"] = np.asarray(hit, np.float64); plan_path()
+            if nav["path"] is None and not nav["note"].startswith("no path"):
+                nav["note"] = ("end" if shift else "start") + f" placed at east {hit[0]:.1f} north {hit[1]:.1f}" + ("" if nav["start"] is not None and nav["end"] is not None else "; place the other")
+        except Exception as e:
+            import traceback; traceback.print_exc(); nav["note"] = f"click failed: {e!r}"
     def on_button(w, b, action, mods):
-        if b == glfw.MOUSE_BUTTON_RIGHT and action == glfw.PRESS and st["iso"]:
-            mx, my = glfw.get_cursor_pos(w); fw, fh = glfw.get_framebuffer_size(w); ww, wh = glfw.get_window_size(w)
-            hit = pick_surface(mx * fw / max(ww, 1), my * fh / max(wh, 1), fw, fh)
-            if hit is not None:
-                nav["end" if (mods & glfw.MOD_SHIFT) else "start"] = hit; plan_path()
-            return
+        if b == glfw.MOUSE_BUTTON_RIGHT and action == glfw.PRESS:
+            mx, my = glfw.get_cursor_pos(w); place(mx, my, bool(mods & glfw.MOD_SHIFT)); return
         st["drag"] = glfw.get_cursor_pos(w) if (b == glfw.MOUSE_BUTTON_LEFT and action == glfw.PRESS) else None
     def on_move(w, x, y):
         if st["drag"] is not None:
@@ -378,6 +394,15 @@ def main():
             prog["centre"].value = (float(st["centre"][0]), float(st["centre"][1])); prog["ppm"].value = st["ppm"]; prog["half_px"].value = (fw / 2, fh / 2)
             prog["alt"].value = st["alt"]; prog["thick"].value = st["thick"]; prog["psize"].value = a.point_size
             ctx.clear(0.03, 0.03, 0.04); vao.render(moderngl.POINTS)
+            if nav["path"] is not None or nav["markers"] is not None:
+                # the path and markers in plan coordinates through the plan program: reuse the iso program with an orthographic top-down matrix
+                top = np.array([[-2 * st["ppm"] / fw, 0, 0, 2 * st["ppm"] / fw * st["centre"][0]], [0, 0, 2 * st["ppm"] / fh, -2 * st["ppm"] / fh * st["centre"][1]], [0, 0, 0, -0.5], [0, 0, 0, 1]], np.float32)
+                iso_prog["mvp"].write(top.T.tobytes()); iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 0; ctx.line_width = 3.0; ctx.point_size = 12.0; ctx.disable(moderngl.DEPTH_TEST)
+                if nav["vao"] is not None: nav["vao"].render(moderngl.LINE_STRIP)
+                if nav["markers"] is not None: nav["markers"].render(moderngl.POINTS)
+                ctx.enable(moderngl.DEPTH_TEST)
+        if a.click and not st.get("clicked"):
+            st["clicked"] = True; cx_, cy_ = (float(v) for v in a.click.split(",")); place(cx_, cy_, False); print("test click:", nav["note"], nav["start"]); continue
         if a.shot:
             from PIL import Image
             Image.frombytes("RGB", (fw, fh), ctx.screen.read(components=3)).transpose(Image.FLIP_TOP_BOTTOM).save(a.shot, quality=92); print("->", a.shot, nav["note"]); break
@@ -385,7 +410,7 @@ def main():
         if now - t_title > 0.2:
             t_title = now; probe = "point" if st["radius"] <= 0 else "%.2f m cylinder" % st["radius"]
             mode = ("height map: probe %s, %.2f m cells%s" % (probe, st.get("cell_eff", a.cell), (", fill to %.1f m" % a.fill) if st["fill"] and a.fill > 0 else "")) if st["iso"] else ("plan: slab %.2f m" % st["thick"])
-            glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   {mode}   {st['ppm']:.1f} px/m   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}" + (f"   |   {nav['note']}" if st["iso"] and nav["note"] else ""))
+            glfw.set_window_title(win, f"{os.path.basename(a.ply)}   altitude {st['alt']:+.2f} m   {mode}   {st['ppm']:.1f} px/m   centre east {st['centre'][0]:.1f} north {st['centre'][1]:.1f}{'   playing' if st['play'] else ''}" + (f"   |   {nav['note']}" if nav["note"] else ""))
     glfw.terminate()
 
 
