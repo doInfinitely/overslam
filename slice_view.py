@@ -110,7 +110,7 @@ def main():
     ap.add_argument("--seen-above", type=float, default=0.5, help="ground must have been seen from above: its owning cameras stood at least this far (m) over it (the top of a surface is invisible from below); needs the kf tag in the file")
     ap.add_argument("--min-fill", type=float, default=0.0, help="optional: ground needs at least this fraction of the points a fully captured surface would have given its owners (0: off)")
     ap.add_argument("--embed", type=int, default=0, help="optional: a slab with this many points in its 75 cm block both 0.5-2 m above and 0.5-2 m below it is a fragment of a wall, not ground (0: off; --seen-above makes it redundant, and it also rejects the treads of a narrow spiral staircase)")
-    ap.add_argument("--max-thick", type=float, default=0.7, help="a slab of points taller than this (m) is a wall or a face, not ground; a floor crumpled by depth noise stays well under it")
+    ap.add_argument("--min-conc", type=float, default=0.5, help="a slab is a surface only if its densest 30 cm band holds this fraction of its points; a wall spreads its points over its height, a tread beside a balustrade still concentrates")
     ap.add_argument("--stride", type=int, default=2, help="steps may also reach cells two away (bridging a missing tread), with the climb limit scaled by the distance")
     ap.add_argument("--batch", type=int, default=0, help="test: plan this many random street-level routes and report how far each rises above its ends")
     ap.add_argument("--no-walked", action="store_true", help="do not add the capture's own path (the .cams.json beside the file) as walked ground: the floor under every camera is a node, consecutive ones are joined, each joins the ground around it")
@@ -204,36 +204,47 @@ def main():
         l_cnt = np.bincount(inv, weights=Cn[zz, rr, cc], minlength=nl)
         l_zt = np.full(nl, -1, np.int64); np.maximum.at(l_zt, inv, zz); l_zb = np.full(nl, shp[0], np.int64); np.minimum.at(l_zb, inv, zz)
         l_r = np.zeros(nl, np.int64); l_r[inv] = rr; l_c = np.zeros(nl, np.int64); l_c[inv] = cc
+        # ---- the dominant band: a slab's points in 10 cm bins; the densest 30 cm window is the surface one stands
+        # on.  A floor or a tread holds nearly all its slab's points there even when a rail, a balustrade or the foot
+        # of a wall shares the column and stretches the slab; a wall spreads its points over its whole height.  The
+        # band's mean height is the ground height (the slab's top is a noise maximum), and its owners decide whether
+        # the surface was seen from above
+        SlabId = np.full(shp, -1, np.int32); SlabId[zz, rr, cc] = inv
+        pz = np.floor(P[:, 1] / a.voxel).astype(np.int64) - vy0; pr = np.floor(north / a.voxel).astype(np.int64) - cz0; pc = np.floor(east / a.voxel).astype(np.int64) - cx0
+        pin = (pz >= 0) & (pz < shp[0]) & (pr >= 0) & (pr < ncz) & (pc >= 0) & (pc < ncx); sid = np.full(n, -1, np.int64); sid[pin] = SlabId[pz[pin], pr[pin], pc[pin]]; del SlabId, pz, pr, pc, pin
+        has = np.flatnonzero(sid >= 0); sh = sid[has]; yh = P[has, 1]; NB = 64
+        bins = np.minimum(((yh - l_bot[sh]) / 0.1).astype(np.int64), NB - 1)
+        hist = np.bincount(sh * NB + bins, minlength=nl * NB).reshape(nl, NB); h3 = hist[:, :-2] + hist[:, 1:-1] + hist[:, 2:]; peak = np.argmax(h3, axis=1); del hist, h3
+        inb = (bins >= peak[sh]) & (bins <= peak[sh] + 2); sb = sh[inb]
+        n_b = np.bincount(sb, minlength=nl).astype(np.float64); l_h = np.where(n_b > 0, np.bincount(sb, weights=yh[inb], minlength=nl) / np.maximum(n_b, 1), l_top).astype(np.float32)
+        l_conc = (n_b / np.maximum(l_cnt, 1)).astype(np.float32)
         l_fill = np.full(nl, np.nan, np.float32); l_dh = np.full(nl, np.nan, np.float32)
         if pt_E is not None:
-            SlabId = np.full(shp, -1, np.int32); SlabId[zz, rr, cc] = inv
-            pz = np.floor(P[:, 1] / a.voxel).astype(np.int64) - vy0; pr = np.floor(north / a.voxel).astype(np.int64) - cz0; pc = np.floor(east / a.voxel).astype(np.int64) - cx0
-            pin = (pz >= 0) & (pz < shp[0]) & (pr >= 0) & (pr < ncz) & (pc >= 0) & (pc < ncx); sid = np.full(n, -1, np.int64); sid[pin] = SlabId[pz[pin], pr[pin], pc[pin]]; del SlabId, pz, pr, pc
-            has = sid >= 0; n_s = np.bincount(sid[has], minlength=nl).astype(np.float64); sumE = np.bincount(sid[has], weights=pt_E[has], minlength=nl); sumdh = np.bincount(sid[has], weights=pt_dh[has], minlength=nl)
-            okn = n_s > 0; l_fill[okn] = (n_s[okn] / np.maximum(sumE[okn] / n_s[okn], 1e-6)).astype(np.float32); l_dh[okn] = (sumdh[okn] / n_s[okn]).astype(np.float32); del sid, has
-        # covered: a solid voxel (>= --solid points, the same solidity that blocks the traveller's line) anywhere in the
-        # traveller's height above the slab: the floor under a table or a low arch.  Sparse things, a rail, a post, fog,
-        # do not cover
-        above = np.zeros(nl, np.int32)
-        for j in range(1, int(np.ceil(a.agent_h / a.voxel)) + 1):
-            above = np.maximum(above, Cn[np.minimum(l_zt + j, shp[0] - 1), l_r, l_c])
+            sumE = np.bincount(sb, weights=pt_E[has][inb], minlength=nl); sumdh = np.bincount(sb, weights=pt_dh[has][inb], minlength=nl); okn = n_b > 0
+            l_fill[okn] = (n_b[okn] / np.maximum(sumE[okn] / n_b[okn], 1e-6)).astype(np.float32); l_dh[okn] = (sumdh[okn] / n_b[okn]).astype(np.float32); del sumE, sumdh
+        del sid, has, sh, yh, bins, inb, sb
+        l_zh = np.clip(np.floor(l_h / a.voxel).astype(np.int64) - vy0, 0, shp[0] - 1)                     # the voxel of the ground height
+        # covered: a solid voxel (>= --solid points, the same solidity that blocks the traveller's line) between half a
+        # metre and the traveller's height above the ground: the floor under a table or a low arch.  Anything lower is
+        # a step the traveller would stand on instead (the first tread over the floor at a stair's foot); sparse
+        # things, a rail, a post, fog, do not cover
+        above = np.zeros(nl, np.int32); z_lo = np.clip(np.floor((l_h + 0.5) / a.voxel).astype(np.int64) - vy0, 0, shp[0] - 1); z_hi = np.clip(np.floor((l_h + a.agent_h) / a.voxel).astype(np.int64) - vy0, 0, shp[0] - 1)
+        for j in range(int(np.ceil(a.agent_h / a.voxel)) + 1):
+            zq = np.minimum(z_lo + j, z_hi); above = np.maximum(above, Cn[zq, l_r, l_c])
         # the face of a wall, however sparse, has more wall just above AND just below the slab; a floor or a tread has neither
         Sa = np.concatenate([np.zeros((1, ncz, ncx), np.int32), np.cumsum(Cn > 0, axis=0, dtype=np.int32)])
         up2 = Sa[np.minimum(l_zt + 3, shp[0]), l_r, l_c] - Sa[l_zt + 1, l_r, l_c]; dn2 = Sa[l_zb, l_r, l_c] - Sa[np.maximum(l_zb - 2, 0), l_r, l_c]; del Sa
-        # a wall seen at a grazing angle smears into sparse specks, each voxel a thin "slab" with gaps around it, and a
-        # traveller could climb them like rungs.  The wall as a whole is still dense over a 75 cm block: a slab with
-        # --embed points in the block between 0.5 and 2 m above it AND between 0.5 and 2 m below it sits inside a
-        # wall.  A tread's neighbours are within half a metre, under the window; a floor has nothing below it
+        # optional: a slab inside a dense 75 cm block, with --embed points both 0.5-2 m above and 0.5-2 m below it
         Cb = Cn.copy(); Cb[:, 1:] += Cn[:, :-1]; Cb[:, :-1] += Cn[:, 1:]; Cb2 = Cb.copy(); Cb2[:, :, 1:] += Cb[:, :, :-1]; Cb2[:, :, :-1] += Cb[:, :, 1:]; del Cb
         Sb = np.concatenate([np.zeros((1, ncz, ncx), np.int32), np.cumsum(Cb2, axis=0, dtype=np.int32)]); del Cb2
         far_up = Sb[np.minimum(l_zt + 9, shp[0]), l_r, l_c] - Sb[np.minimum(l_zt + 3, shp[0]), l_r, l_c]; far_dn = Sb[np.maximum(l_zb - 2, 0), l_r, l_c] - Sb[np.maximum(l_zb - 8, 0), l_r, l_c]; del Sb
-        tall = (l_top - l_bot) > a.max_thick; covered = above >= a.solid; sandwiched = (up2 > 0) & (dn2 > 0); embedded = (far_up >= a.embed) & (far_dn >= a.embed) if a.embed > 0 else np.zeros(nl, bool)
+        wall = l_conc < a.min_conc; covered = above >= a.solid; sandwiched = (up2 > 0) & (dn2 > 0); embedded = (far_up >= a.embed) & (far_dn >= a.embed) if a.embed > 0 else np.zeros(nl, bool)
         # the top of a surface is invisible from below: a slab whose owners stood less than --seen-above over it is the
         # underside or the face of something (a facade's rungs above eye height, a landing's soffit), never ground
         unseen = np.zeros(nl, bool); thin = np.zeros(nl, bool)
         if pt_E is not None:
             unseen = ~(l_dh >= a.seen_above); thin = (a.min_fill > 0) & (l_fill < a.min_fill)
-        good = (l_cnt >= a.ground_solid) & ~tall & ~covered & ~sandwiched & ~embedded & ~unseen & ~thin & (l_zt < nvy)
+        good = (l_cnt >= a.ground_solid) & ~wall & ~covered & ~sandwiched & ~embedded & ~unseen & ~thin & (l_zh < nvy)
         # width: nothing walkable is narrower than about half a metre.  A ground slab must have ground at about its
         # own height in at least --support of its 8 neighbouring columns: a floor has 8, a tread 6 or more (the next
         # treads are within the tolerance), a floor's edge 5, a window sill or a moulding 4 along the wall, a speck
@@ -255,11 +266,11 @@ def main():
                 e_, n_ = (float(v) for v in pt.split(",")); c = int(np.floor(e_ / a.voxel)) - cx0; r = int(np.floor(n_ / a.voxel)) - cz0
                 sel = np.flatnonzero((l_r == r) & (l_c == c)); print(f"column ({e_}, {n_}):" + ("  no slabs" if not len(sel) else ""))
                 for j in sel[np.argsort(l_bot[sel])]:
-                    why = [w for w, f in (("too tall", tall[j]), ("covered", covered[j]), ("sandwiched", sandwiched[j]), ("embedded", embedded[j]), ("too few points", l_cnt[j] < a.ground_solid), ("too narrow", unsupported[j]), ("not seen from above", unseen[j]), ("too thin a fill", thin[j])) if f]
-                    print(f"   slab {l_bot[j]:6.2f}..{l_top[j]:6.2f} m, {int(l_cnt[j]):5d} points, fill {l_fill[j]:.3f}, owner {l_dh[j]:+.2f} m above; above {int(above[j])}, near up/down {int(up2[j])}/{int(dn2[j])}, block far up/down {int(far_up[j])}/{int(far_dn[j])} -> " + ("ground" if good[j] else ", ".join(why)))
+                    why = [w for w, f in (("a wall (points spread over its height)", wall[j]), ("covered", covered[j]), ("sandwiched", sandwiched[j]), ("embedded", embedded[j]), ("too few points", l_cnt[j] < a.ground_solid), ("too narrow", unsupported[j]), ("not seen from above", unseen[j]), ("too thin a fill", thin[j])) if f]
+                    print(f"   slab {l_bot[j]:6.2f}..{l_top[j]:6.2f} m, {int(l_cnt[j]):5d} points; band at {l_h[j]:.2f} holds {100 * l_conc[j]:.0f}%, fill {l_fill[j]:.2f}, owner {l_dh[j]:+.2f} m above; solid above {int(above[j])}, near up/down {int(up2[j])}/{int(dn2[j])} -> " + ("ground" if good[j] else ", ".join(why)))
             sys.exit(0)
-        wz = l_zt[good]; wr = l_r[good]; wc = l_c[good]; h = l_top[good].astype(np.float32)
-        print(f"slabs: {nl:,} in {ncz * ncx:,} columns; {int(tall.sum()):,} too tall, {int(covered.sum()):,} covered, {int(sandwiched.sum()):,} sandwiched, {int(embedded.sum()):,} embedded in a wall, {int(unsupported.sum()):,} too narrow, {int(unseen.sum()):,} not seen from above; {int(good.sum()):,} ground", flush=True)
+        wz = l_zh[good]; wr = l_r[good]; wc = l_c[good]; h = l_h[good].astype(np.float32)
+        print(f"slabs: {nl:,} in {ncz * ncx:,} columns; {int(wall.sum()):,} walls, {int(covered.sum()):,} covered, {int(sandwiched.sum()):,} sandwiched, {int(embedded.sum()):,} embedded in a wall, {int(unsupported.sum()):,} too narrow, {int(unseen.sum()):,} not seen from above; {int(good.sum()):,} ground", flush=True)
         n_raw = len(wz)
         if a.fill > 0:
             # holes in the ground: an empty column within the fill radius takes the layers of the nearest column that has any
@@ -348,12 +359,13 @@ def main():
         from scipy.sparse.csgraph import connected_components
         ncomp, lab = connected_components(nav_graph, directed=True, connection="weak"); main_frac = np.bincount(lab).max() / nodes["n"]
         exc = np.array(exc); print(f"batch: {a.batch} street-level pairs, {fails} unreachable; rise above both ends: median {np.median(exc):.2f} m, p90 {np.percentile(exc, 90):.2f}, max {exc.max():.2f}; routes rising > 2 m above their ends: {(exc > 2).sum()}; largest connected piece holds {main_frac * 100:.0f}% of the ground", flush=True); sys.exit(0)
-    def node_at(east, north, h_hint, tol=0.6):
-        """The ground layer nearest the clicked surface height, in the clicked column or, failing that, within two
-        columns of it (a click is coarser than a 25 cm voxel, and a floor's column next to a post has no slab)."""
-        c0 = int(np.floor(east / a.voxel)) - cx0; r0 = int(np.floor(north / a.voxel)) - cz0
+    def nodes_at(east, north, h_hint, tol=0.6):
+        """Ground layers within tol of the clicked height: the clicked column's first, then those within two columns of
+        it, nearest height first in each ring.  A click is coarser than a 25 cm voxel, and the nearest layer can be an
+        island (a 9-point slab beside a landing), so the planner gets the whole list and tries the next when one is cut off."""
+        c0 = int(np.floor(east / a.voxel)) - cx0; r0 = int(np.floor(north / a.voxel)) - cz0; out = []
         for ring in range(3):
-            best = None
+            ring_c = []
             for dr in range(-ring, ring + 1):
                 for dc in range(-ring, ring + 1):
                     if max(abs(dr), abs(dc)) != ring:
@@ -362,14 +374,14 @@ def main():
                     if not (0 <= c < ncx and 0 <= r < ncz):
                         continue
                     base = (r * ncx + c) * 4096; cand = node_order[np.searchsorted(node_keys_sorted, base):np.searchsorted(node_keys_sorted, base + 4096)]
-                    if not len(cand):
-                        continue
-                    d = np.abs(nodes["h"][cand] - h_hint); j = int(np.argmin(d))
-                    if d[j] <= tol and (best is None or d[j] < best[0]):
-                        best = (float(d[j]), int(cand[j]))
-            if best is not None:
-                return best[1]
-        return None
+                    for j in cand:
+                        d = abs(float(nodes["h"][j]) - h_hint)
+                        if d <= tol:
+                            ring_c.append((d, int(j)))
+            ring_c.sort(); out += [j for _, j in ring_c]
+        return out
+    def node_at(east, north, h_hint, tol=0.6):
+        c = nodes_at(east, north, h_hint, tol); return c[0] if c else None
     def ground_cap(alt):
         """Per voxel column, the top of the highest voxel below the plane that has the traveller's height of free voxels
         above it: the ground under the traveller.  Overhead things, sills, signs, lintels, are walked past.  Returns the cap
@@ -485,11 +497,17 @@ def main():
                 return "no ground in that column" if not len(cand) else "ground at " + ", ".join(f"{v:.2f}" for v in sorted(nodes["h"][cand])) + " m"
             which = "start" if i0 is None else "end"; pt = nav[which]
             nav["note"] = f"the {which} is not on walkable ground within 0.6 m of the clicked height {nav.get(which + '_y', 0) - 0.04:.2f} m ({layers(pt)})"; build_path_vao([]); return
-        t = time.time(); dist, pred = dijkstra(nav_graph, directed=True, indices=i0, return_predecessors=True)
-        if a.dump_reach:
-            np.save(a.dump_reach, np.stack([(nodes["col"] + cx0 + 0.5) * a.voxel, nodes["h"], (nodes["row"] + cz0 + 0.5) * a.voxel, np.isfinite(dist).astype(np.float32)], 1))
-        if not np.isfinite(dist[i1]):
-            nav["note"] = f"no path ({int(np.isfinite(dist).sum()):,} ground voxels reachable from the start; {nav_graph_note})"; build_path_vao([]); return
+        t = time.time(); S_c = nav.get("start_cands") or [i0]; E_c = nav.get("end_cands") or [i1]; found = False
+        for k_, s_ in enumerate(S_c[:6]):                                     # the nearest layers first; an island yields to the next candidate
+            dist, pred = dijkstra(nav_graph, directed=True, indices=int(s_), return_predecessors=True)
+            if a.dump_reach and k_ == 0:
+                np.save(a.dump_reach, np.stack([(nodes["col"] + cx0 + 0.5) * a.voxel, nodes["h"], (nodes["row"] + cz0 + 0.5) * a.voxel, np.isfinite(dist).astype(np.float32)], 1))
+            reach = [int(e_) for e_ in E_c if np.isfinite(dist[e_])]
+            if reach:
+                i0 = int(s_); i1 = reach[0]; found = True; break
+        if not found:
+            ends = ", ".join(f"{float(nodes['h'][e_]):.2f}" for e_ in E_c[:8]) or "none"
+            nav["note"] = f"no path ({int(np.isfinite(dist).sum()):,} ground voxels reachable from the start; {len(S_c)} start and {len(E_c)} end layers tried, end layers at {ends} m; {nav_graph_note})"; build_path_vao([]); return
         cells = []; c = i1
         while c >= 0:
             cells.append(c); c = pred[c]
@@ -593,7 +611,7 @@ def main():
             if hit is None:
                 nav["note"] = "no surface under the cursor"; return
             key = "end" if shift else "start"; nav[key] = np.asarray(hit, np.float64); c = cell_of(nav[key]); h_vis = float(nav["H"][c]) if (c is not None and nav["have"][c]) else st["alt"]
-            nav[key + "_y"] = h_vis + 0.04; nav[key + "_node"] = node_at(hit[0], hit[1], h_vis); plan_path()
+            nav[key + "_y"] = h_vis + 0.04; nav[key + "_cands"] = nodes_at(hit[0], hit[1], h_vis); nav[key + "_node"] = nav[key + "_cands"][0] if nav[key + "_cands"] else None; plan_path()
             if nav["path"] is None and not nav["note"].startswith("no path"):
                 nav["note"] = ("end" if shift else "start") + f" placed at east {hit[0]:.1f} north {hit[1]:.1f}" + ("" if nav["start"] is not None and nav["end"] is not None else "; place the other")
         except Exception as e:
@@ -673,7 +691,7 @@ def main():
                         h_vis = float(pt[2]); nav[key] = pt[:2]
                     else:
                         c = cell_of(pt); h_vis = float(nav["H"][c]) if (c is not None and nav["have"][c]) else st["alt"]
-                    nav[key + "_y"] = h_vis + 0.04; nav[key + "_node"] = node_at(nav[key][0], nav[key][1], h_vis)
+                    nav[key + "_y"] = h_vis + 0.04; nav[key + "_cands"] = nodes_at(nav[key][0], nav[key][1], h_vis); nav[key + "_node"] = nav[key + "_cands"][0] if nav[key + "_cands"] else None
             plan_path(); draw_frame()                                  # points given on the command line are placed once the terrain exists
         if a.bench:
             st["iso"] = False; bench("plan, default zoom"); st["ppm"] *= 6; bench("plan, zoomed in 6x"); st["ppm"] /= 6
