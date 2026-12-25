@@ -44,7 +44,7 @@ def main():
     Ki = np.linalg.inv(K); vv, uu = np.mgrid[0:H, 0:W]; rays = torch.tensor((np.stack([uu, vv, np.ones_like(uu)], -1) @ Ki.T).astype(np.float32), device=dev)
     t0 = time.time()
     # ---- pool the owned pixels on the voxel grid (sum of positions and colours per voxel, on the GPU)
-    keys = []; sums = []; cols = []; cnts = []; ups = []
+    keys = []; sums = []; cols = []; cnts = []; ups = []; kfs = []
     for i, nm in enumerate(names):
         b = int(nm[3:7]); f = sd / f"burst_{b:04d}.npz"
         if not f.exists():
@@ -73,13 +73,15 @@ def main():
             up = torch.where(valid_n, nw[..., 1], torch.zeros_like(dep))                        # signed: +1 a floor, -1 a ceiling, 0 a wall or untagged
         P = Xw[ok]; C = img[ok]; U = up[ok]
         g = torch.floor(P / a.res).long(); key = (g[:, 0] + 100000) * 4_000_000_000 + (g[:, 1] + 100000) * 40_000 + (g[:, 2] + 100000)
-        keys.append(key); sums.append(P); cols.append(C); cnts.append(torch.ones(len(P), device=dev)); ups.append(U)
+        keys.append(key); sums.append(P); cols.append(C); cnts.append(torch.ones(len(P), device=dev)); ups.append(U); kfs.append(torch.full((len(P),), i, dtype=torch.int32, device=dev))
     key = torch.cat(keys); P = torch.cat(sums); C = torch.cat(cols); n_px = len(key); UPS = torch.cat(ups)
     if a.raw_points:
         out = Path(a.out); out.parent.mkdir(parents=True, exist_ok=True); pm = P.cpu().numpy().astype(np.float32); pm[:, 0] *= -1; cm = C.cpu().numpy().clip(0, 255).astype(np.uint8)
-        um = UPS.cpu().numpy().astype(np.float32)
-        hdr = ("ply\nformat binary_little_endian 1.0\n" + f"element vertex {n_px}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nproperty float up\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n")
-        vert = np.zeros(n_px, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1"), ("up", "<f4")]); vert["x"], vert["y"], vert["z"] = pm[:, 0], pm[:, 1], pm[:, 2]; vert["r"], vert["g"], vert["b"] = cm[:, 0], cm[:, 1], cm[:, 2]; vert["up"] = um
+        um = UPS.cpu().numpy().astype(np.float32); km = torch.cat(kfs).cpu().numpy().astype(np.uint16)
+        # kf: the owning keyframe's index into the .cams.json path; fx: the owner's focal length in pixels, so a reader can
+        # tell how many points a real surface would have produced at each point's distance
+        hdr = ("ply\nformat binary_little_endian 1.0\n" + f"comment fx {float(K[0, 0]):.3f}\ncomment width {W}\nelement vertex {n_px}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nproperty float up\nproperty ushort kf\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n")
+        vert = np.zeros(n_px, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1"), ("up", "<f4"), ("kf", "<u2")]); vert["x"], vert["y"], vert["z"] = pm[:, 0], pm[:, 1], pm[:, 2]; vert["r"], vert["g"], vert["b"] = cm[:, 0], cm[:, 1], cm[:, 2]; vert["up"] = um; vert["kf"] = km
         with open(out, "wb") as fh:
             fh.write(hdr.encode()); fh.write(vert.tobytes())
         export_cams(data, str(out).replace(".ply", ".cams.json")); print(f"{n_px:,} owned pixels as points -> {out} ({out.stat().st_size / 1e6:.0f} MB); {time.time() - t0:.0f}s"); return

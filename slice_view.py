@@ -64,7 +64,7 @@ void main() {
 def read_any_ply(path):
     """Vertices of any binary little-endian ply: positions, colours (uchar rgb, or SH f_dc_*), a size per point (from a splat's scales, else 0)."""
     raw = open(path, "rb").read(); i = raw.index(b"end_header\n") + 11; hdr = raw[:i].decode()
-    nv = 0; props = []; cur = None
+    nv = 0; props = []; cur = None; comments = {}
     for line in hdr.split("\n"):
         w = line.split()
         if not w:
@@ -72,7 +72,9 @@ def read_any_ply(path):
         if w[0] == "element":
             cur = w[1]; nv = int(w[2]) if cur == "vertex" else nv
         elif w[0] == "property" and cur == "vertex" and w[1] != "list":
-            props.append((w[2], {"float": "<f4", "float32": "<f4", "uchar": "u1", "uint8": "u1", "double": "<f8", "int": "<i4"}[w[1]]))
+            props.append((w[2], {"float": "<f4", "float32": "<f4", "uchar": "u1", "uint8": "u1", "double": "<f8", "int": "<i4", "ushort": "<u2", "uint16": "<u2"}[w[1]]))
+        elif w[0] == "comment" and len(w) == 3:
+            comments[w[1]] = w[2]
     dt = np.dtype(props); V = np.frombuffer(raw[i:i + nv * dt.itemsize], dtype=dt)
     P = np.stack([V["x"], V["y"], V["z"]], 1).astype(np.float32)
     names = {p[0] for p in props}
@@ -83,8 +85,8 @@ def read_any_ply(path):
     else:
         C = np.full((nv, 3), 0.7, np.float32)
     size = np.exp(np.stack([V["scale_0"], V["scale_1"], V["scale_2"]], 1)).mean(1).astype(np.float32) * 2 if "scale_0" in names else np.zeros(nv, np.float32)
-    up = V["up"].astype(np.float32) if "up" in names else None
-    return P, C, size, up
+    extras = dict(up=V["up"].astype(np.float32) if "up" in names else None, kf=V["kf"].astype(np.int64) if "kf" in names else None, fx=float(comments.get("fx", 0)) or None)
+    return P, C, size, extras
 
 
 def main():
@@ -105,7 +107,9 @@ def main():
     ap.add_argument("--ground-solid", type=int, default=3, help="a voxel can be ground with this many points (a sparse stair tread is still a tread)")
     ap.add_argument("--explain", default=None, help="test: east,north[;east,north...]: print every slab in those columns with the outcome of each ground test, then exit")
     ap.add_argument("--support", type=int, default=0, help="optional width test: a ground slab needs ground at about its own height in this many of its 8 neighbouring columns (0: off; at 5 it removes sills but also the holey floors of the owned points, and severs the map)")
-    ap.add_argument("--embed", type=int, default=12, help="a slab with this many points in its 75 cm block both 0.5-2 m above and 0.5-2 m below it is a fragment of a wall (a speck of a smeared facade, a sill under a window), not ground; it also rejects the treads of a narrow spiral staircase, which the walked ground supplies")
+    ap.add_argument("--seen-above", type=float, default=0.5, help="ground must have been seen from above: its owning cameras stood at least this far (m) over it (the top of a surface is invisible from below); needs the kf tag in the file")
+    ap.add_argument("--min-fill", type=float, default=0.0, help="optional: ground needs at least this fraction of the points a fully captured surface would have given its owners (0: off)")
+    ap.add_argument("--embed", type=int, default=0, help="optional: a slab with this many points in its 75 cm block both 0.5-2 m above and 0.5-2 m below it is a fragment of a wall, not ground (0: off; --seen-above makes it redundant, and it also rejects the treads of a narrow spiral staircase)")
     ap.add_argument("--max-thick", type=float, default=0.7, help="a slab of points taller than this (m) is a wall or a face, not ground; a floor crumpled by depth noise stays well under it")
     ap.add_argument("--stride", type=int, default=2, help="steps may also reach cells two away (bridging a missing tread), with the climb limit scaled by the distance")
     ap.add_argument("--batch", type=int, default=0, help="test: plan this many random street-level routes and report how far each rises above its ends")
@@ -118,7 +122,7 @@ def main():
     a = ap.parse_args()
     import glfw, moderngl
     W, H = (int(v) for v in a.size.split("x")); t0 = time.time()
-    P, C, S, UP = read_any_ply(a.ply); n = len(P); print(f"{n:,} points read in {time.time() - t0:.1f}s; y {P[:, 1].min():.1f}..{P[:, 1].max():.1f} m", flush=True)
+    P, C, S, X = read_any_ply(a.ply); n = len(P); print(f"{n:,} points read in {time.time() - t0:.1f}s; y {P[:, 1].min():.1f}..{P[:, 1].max():.1f} m", flush=True)
     east = -P[:, 0]; north = P[:, 2]; c0 = np.array([np.median(east), np.median(north)], np.float32)
     if a.centre:
         c0 = np.array([float(v) for v in a.centre.split(",")], np.float32)
@@ -155,6 +159,16 @@ def main():
     VB = 1 << 20; vx = np.floor(east / a.voxel).astype(np.int64) + VB // 2; vy = np.floor(P[:, 1] / a.voxel).astype(np.int64) + VB // 2; vz = np.floor(north / a.voxel).astype(np.int64) + VB // 2
     occ_keys, occ_cnt = np.unique((vx * VB + vy) * VB + vz, return_counts=True); n_all_vox = len(occ_keys)
     all_keys, all_cnt = occ_keys, occ_cnt; ground_keys = occ_keys[occ_cnt >= a.ground_solid]
+    # ---- the owner's view of each point: every point is one pixel of the keyframe that owns it, so a real horizontal
+    # surface the size of a voxel's top produces about voxel^2 * fx^2 * (owner height above it) / distance^3 points.
+    # A voxel's count against that expectation says whether it is a surface or a smear; an owner below the surface
+    # cannot have seen its top at all
+    pt_E = pt_dh = None; cjp = a.ply[:-4] + ".cams.json"
+    if X.get("kf") is not None and X.get("fx") and os.path.exists(cjp):
+        cams = np.array(json.load(open(cjp))["pos"], np.float32); kf = np.minimum(X["kf"], len(cams) - 1); cp_ = cams[kf]
+        d_ = np.maximum(np.linalg.norm(cp_ - P, axis=1), 0.5); pt_dh = cp_[:, 1] - P[:, 1]
+        pt_E = (a.voxel * a.voxel * X["fx"] * X["fx"]) * np.maximum(pt_dh, 0) / d_ ** 3; del cp_, d_, kf
+        print(f"owners known: {len(cams)} keyframes, fx {X['fx']:.0f}px; points seen from above {100 * np.mean(pt_dh > 0):.0f}%", flush=True)
     occ_keys = occ_keys[occ_cnt >= a.solid]
     print(f"{n_all_vox:,} occupied voxels of {a.voxel} m: {len(occ_keys):,} solid (>= {a.solid} points, block the line), {len(ground_keys):,} can be ground (>= {a.ground_solid})", flush=True)
     def occupied(E, Y, Nn):
@@ -190,6 +204,13 @@ def main():
         l_cnt = np.bincount(inv, weights=Cn[zz, rr, cc], minlength=nl)
         l_zt = np.full(nl, -1, np.int64); np.maximum.at(l_zt, inv, zz); l_zb = np.full(nl, shp[0], np.int64); np.minimum.at(l_zb, inv, zz)
         l_r = np.zeros(nl, np.int64); l_r[inv] = rr; l_c = np.zeros(nl, np.int64); l_c[inv] = cc
+        l_fill = np.full(nl, np.nan, np.float32); l_dh = np.full(nl, np.nan, np.float32)
+        if pt_E is not None:
+            SlabId = np.full(shp, -1, np.int32); SlabId[zz, rr, cc] = inv
+            pz = np.floor(P[:, 1] / a.voxel).astype(np.int64) - vy0; pr = np.floor(north / a.voxel).astype(np.int64) - cz0; pc = np.floor(east / a.voxel).astype(np.int64) - cx0
+            pin = (pz >= 0) & (pz < shp[0]) & (pr >= 0) & (pr < ncz) & (pc >= 0) & (pc < ncx); sid = np.full(n, -1, np.int64); sid[pin] = SlabId[pz[pin], pr[pin], pc[pin]]; del SlabId, pz, pr, pc
+            has = sid >= 0; n_s = np.bincount(sid[has], minlength=nl).astype(np.float64); sumE = np.bincount(sid[has], weights=pt_E[has], minlength=nl); sumdh = np.bincount(sid[has], weights=pt_dh[has], minlength=nl)
+            okn = n_s > 0; l_fill[okn] = (n_s[okn] / np.maximum(sumE[okn] / n_s[okn], 1e-6)).astype(np.float32); l_dh[okn] = (sumdh[okn] / n_s[okn]).astype(np.float32); del sid, has
         # covered: a solid voxel (>= --solid points, the same solidity that blocks the traveller's line) anywhere in the
         # traveller's height above the slab: the floor under a table or a low arch.  Sparse things, a rail, a post, fog,
         # do not cover
@@ -206,8 +227,13 @@ def main():
         Cb = Cn.copy(); Cb[:, 1:] += Cn[:, :-1]; Cb[:, :-1] += Cn[:, 1:]; Cb2 = Cb.copy(); Cb2[:, :, 1:] += Cb[:, :, :-1]; Cb2[:, :, :-1] += Cb[:, :, 1:]; del Cb
         Sb = np.concatenate([np.zeros((1, ncz, ncx), np.int32), np.cumsum(Cb2, axis=0, dtype=np.int32)]); del Cb2
         far_up = Sb[np.minimum(l_zt + 9, shp[0]), l_r, l_c] - Sb[np.minimum(l_zt + 3, shp[0]), l_r, l_c]; far_dn = Sb[np.maximum(l_zb - 2, 0), l_r, l_c] - Sb[np.maximum(l_zb - 8, 0), l_r, l_c]; del Sb
-        tall = (l_top - l_bot) > a.max_thick; covered = above >= a.solid; sandwiched = (up2 > 0) & (dn2 > 0); embedded = (far_up >= a.embed) & (far_dn >= a.embed)
-        good = (l_cnt >= a.ground_solid) & ~tall & ~covered & ~sandwiched & ~embedded & (l_zt < nvy)
+        tall = (l_top - l_bot) > a.max_thick; covered = above >= a.solid; sandwiched = (up2 > 0) & (dn2 > 0); embedded = (far_up >= a.embed) & (far_dn >= a.embed) if a.embed > 0 else np.zeros(nl, bool)
+        # the top of a surface is invisible from below: a slab whose owners stood less than --seen-above over it is the
+        # underside or the face of something (a facade's rungs above eye height, a landing's soffit), never ground
+        unseen = np.zeros(nl, bool); thin = np.zeros(nl, bool)
+        if pt_E is not None:
+            unseen = ~(l_dh >= a.seen_above); thin = (a.min_fill > 0) & (l_fill < a.min_fill)
+        good = (l_cnt >= a.ground_solid) & ~tall & ~covered & ~sandwiched & ~embedded & ~unseen & ~thin & (l_zt < nvy)
         # width: nothing walkable is narrower than about half a metre.  A ground slab must have ground at about its
         # own height in at least --support of its 8 neighbouring columns: a floor has 8, a tread 6 or more (the next
         # treads are within the tolerance), a floor's edge 5, a window sill or a moulding 4 along the wall, a speck
@@ -229,11 +255,11 @@ def main():
                 e_, n_ = (float(v) for v in pt.split(",")); c = int(np.floor(e_ / a.voxel)) - cx0; r = int(np.floor(n_ / a.voxel)) - cz0
                 sel = np.flatnonzero((l_r == r) & (l_c == c)); print(f"column ({e_}, {n_}):" + ("  no slabs" if not len(sel) else ""))
                 for j in sel[np.argsort(l_bot[sel])]:
-                    why = [w for w, f in (("too tall", tall[j]), ("covered", covered[j]), ("sandwiched", sandwiched[j]), ("embedded", embedded[j]), ("too few points", l_cnt[j] < a.ground_solid), ("too narrow", unsupported[j])) if f]
-                    print(f"   slab {l_bot[j]:6.2f}..{l_top[j]:6.2f} m, {int(l_cnt[j]):5d} points, {int(above)} above" if False else f"   slab {l_bot[j]:6.2f}..{l_top[j]:6.2f} m, {int(l_cnt[j]):5d} points; above {int(above[j])}, near up/down {int(up2[j])}/{int(dn2[j])}, block far up/down {int(far_up[j])}/{int(far_dn[j])} -> " + ("ground" if good[j] else ", ".join(why)))
+                    why = [w for w, f in (("too tall", tall[j]), ("covered", covered[j]), ("sandwiched", sandwiched[j]), ("embedded", embedded[j]), ("too few points", l_cnt[j] < a.ground_solid), ("too narrow", unsupported[j]), ("not seen from above", unseen[j]), ("too thin a fill", thin[j])) if f]
+                    print(f"   slab {l_bot[j]:6.2f}..{l_top[j]:6.2f} m, {int(l_cnt[j]):5d} points, fill {l_fill[j]:.3f}, owner {l_dh[j]:+.2f} m above; above {int(above[j])}, near up/down {int(up2[j])}/{int(dn2[j])}, block far up/down {int(far_up[j])}/{int(far_dn[j])} -> " + ("ground" if good[j] else ", ".join(why)))
             sys.exit(0)
         wz = l_zt[good]; wr = l_r[good]; wc = l_c[good]; h = l_top[good].astype(np.float32)
-        print(f"slabs: {nl:,} in {ncz * ncx:,} columns; {int(tall.sum()):,} too tall, {int(covered.sum()):,} covered, {int(sandwiched.sum()):,} sandwiched, {int(embedded.sum()):,} embedded in a wall, {int(unsupported.sum()):,} too narrow; {int(good.sum()):,} ground", flush=True)
+        print(f"slabs: {nl:,} in {ncz * ncx:,} columns; {int(tall.sum()):,} too tall, {int(covered.sum()):,} covered, {int(sandwiched.sum()):,} sandwiched, {int(embedded.sum()):,} embedded in a wall, {int(unsupported.sum()):,} too narrow, {int(unseen.sum()):,} not seen from above; {int(good.sum()):,} ground", flush=True)
         n_raw = len(wz)
         if a.fill > 0:
             # holes in the ground: an empty column within the fill radius takes the layers of the nearest column that has any
