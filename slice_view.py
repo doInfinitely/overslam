@@ -107,7 +107,8 @@ def main():
     ap.add_argument("--ground-solid", type=int, default=3, help="a voxel can be ground with this many points (a sparse stair tread is still a tread)")
     ap.add_argument("--explain", default=None, help="test: east,north[;east,north...]: print every slab in those columns with the outcome of each ground test, then exit")
     ap.add_argument("--support", type=int, default=0, help="optional width test: a ground slab needs ground at about its own height in this many of its 8 neighbouring columns (0: off; at 5 it removes sills but also the holey floors of the owned points, and severs the map)")
-    ap.add_argument("--seen-above", type=float, default=0.5, help="ground must have been seen from above: its owning cameras stood at least this far (m) over it (the top of a surface is invisible from below); needs the kf tag in the file")
+    ap.add_argument("--seen-above", type=float, default=0.1, help="ground must have been seen from above: a point counts as seen from above if its owning camera stood at least this far (m) over it (the top of a surface is invisible from below; a grazing view still gives the right height); needs the kf tag in the file")
+    ap.add_argument("--above-share", type=float, default=0.25, help="a slab's band is seen from above if at least this share of its points (and 5 of them) were; the rest may be the soffit under a tread, owned by the camera below")
     ap.add_argument("--min-fill", type=float, default=0.0, help="optional: ground needs at least this fraction of the points a fully captured surface would have given its owners (0: off)")
     ap.add_argument("--embed", type=int, default=0, help="optional: a slab with this many points in its 75 cm block both 0.5-2 m above and 0.5-2 m below it is a fragment of a wall, not ground (0: off; --seen-above makes it redundant, and it also rejects the treads of a narrow spiral staircase)")
     ap.add_argument("--min-conc", type=float, default=0.5, help="a slab is a surface only if its densest 30 cm band holds this fraction of its points; a wall spreads its points over its height, a tread beside a balustrade still concentrates")
@@ -218,10 +219,14 @@ def main():
         inb = (bins >= peak[sh]) & (bins <= peak[sh] + 2); sb = sh[inb]
         n_b = np.bincount(sb, minlength=nl).astype(np.float64); l_h = np.where(n_b > 0, np.bincount(sb, weights=yh[inb], minlength=nl) / np.maximum(n_b, 1), l_top).astype(np.float32)
         l_conc = (n_b / np.maximum(l_cnt, 1)).astype(np.float32)
-        l_fill = np.full(nl, np.nan, np.float32); l_dh = np.full(nl, np.nan, np.float32)
+        l_fill = np.full(nl, np.nan, np.float32); l_dh = np.full(nl, np.nan, np.float32); l_nabove = np.zeros(nl, np.float64)
         if pt_E is not None:
             sumE = np.bincount(sb, weights=pt_E[has][inb], minlength=nl); sumdh = np.bincount(sb, weights=pt_dh[has][inb], minlength=nl); okn = n_b > 0
             l_fill[okn] = (n_b[okn] / np.maximum(sumE[okn] / n_b[okn], 1e-6)).astype(np.float32); l_dh[okn] = (sumdh[okn] / n_b[okn]).astype(np.float32); del sumE, sumdh
+            # a tread and the soffit under it share one band (the camera below owns the soffit); the surface was seen
+            # from above if enough of the band's points were, and those points give its height
+            abv = pt_dh[has][inb] >= a.seen_above; sa = sb[abv]; l_nabove = np.bincount(sa, minlength=nl).astype(np.float64)
+            ya = np.bincount(sa, weights=yh[inb][abv], minlength=nl); use = l_nabove >= 5; l_h[use] = (ya[use] / l_nabove[use]).astype(np.float32); del abv, sa, ya
         del sid, has, sh, yh, bins, inb, sb
         l_zh = np.clip(np.floor(l_h / a.voxel).astype(np.int64) - vy0, 0, shp[0] - 1)                     # the voxel of the ground height
         # covered: a solid voxel (>= --solid points, the same solidity that blocks the traveller's line) between half a
@@ -243,7 +248,7 @@ def main():
         # underside or the face of something (a facade's rungs above eye height, a landing's soffit), never ground
         unseen = np.zeros(nl, bool); thin = np.zeros(nl, bool)
         if pt_E is not None:
-            unseen = ~(l_dh >= a.seen_above); thin = (a.min_fill > 0) & (l_fill < a.min_fill)
+            unseen = ~((l_nabove >= 5) & (l_nabove >= a.above_share * n_b)); thin = (a.min_fill > 0) & (l_fill < a.min_fill)
         good = (l_cnt >= a.ground_solid) & ~wall & ~covered & ~sandwiched & ~embedded & ~unseen & ~thin & (l_zh < nvy)
         # width: nothing walkable is narrower than about half a metre.  A ground slab must have ground at about its
         # own height in at least --support of its 8 neighbouring columns: a floor has 8, a tread 6 or more (the next
@@ -267,7 +272,7 @@ def main():
                 sel = np.flatnonzero((l_r == r) & (l_c == c)); print(f"column ({e_}, {n_}):" + ("  no slabs" if not len(sel) else ""))
                 for j in sel[np.argsort(l_bot[sel])]:
                     why = [w for w, f in (("a wall (points spread over its height)", wall[j]), ("covered", covered[j]), ("sandwiched", sandwiched[j]), ("embedded", embedded[j]), ("too few points", l_cnt[j] < a.ground_solid), ("too narrow", unsupported[j]), ("not seen from above", unseen[j]), ("too thin a fill", thin[j])) if f]
-                    print(f"   slab {l_bot[j]:6.2f}..{l_top[j]:6.2f} m, {int(l_cnt[j]):5d} points; band at {l_h[j]:.2f} holds {100 * l_conc[j]:.0f}%, fill {l_fill[j]:.2f}, owner {l_dh[j]:+.2f} m above; solid above {int(above[j])}, near up/down {int(up2[j])}/{int(dn2[j])} -> " + ("ground" if good[j] else ", ".join(why)))
+                    print(f"   slab {l_bot[j]:6.2f}..{l_top[j]:6.2f} m, {int(l_cnt[j]):5d} points; band at {l_h[j]:.2f} holds {100 * l_conc[j]:.0f}%, fill {l_fill[j]:.2f}, owner {l_dh[j]:+.2f} m above ({int(l_nabove[j])} pts seen from above); solid above {int(above[j])}, near up/down {int(up2[j])}/{int(dn2[j])} -> " + ("ground" if good[j] else ", ".join(why)))
             sys.exit(0)
         wz = l_zh[good]; wr = l_r[good]; wc = l_c[good]; h = l_h[good].astype(np.float32)
         print(f"slabs: {nl:,} in {ncz * ncx:,} columns; {int(wall.sum()):,} walls, {int(covered.sum()):,} covered, {int(sandwiched.sum()):,} sandwiched, {int(embedded.sum()):,} embedded in a wall, {int(unsupported.sum()):,} too narrow, {int(unseen.sum()):,} not seen from above; {int(good.sum()):,} ground", flush=True)

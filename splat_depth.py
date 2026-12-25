@@ -64,8 +64,9 @@ def main():
     ap.add_argument("--sigma-colour", type=float, default=0.18); ap.add_argument("--sigma-depth", default="0.6,0.35,0.22", help="log-depth prior widths per round")
     ap.add_argument("--min-alpha", type=float, default=0.12, help="a band needs to add this much opacity (after occlusion) to be a candidate")
     ap.add_argument("--min-conf", type=float, default=0.08)
-    ap.add_argument("--owner-tol", type=float, default=0.06, help="visibility test: relative depth agreement in the other keyframe")
-    ap.add_argument("--owner-abs", type=float, default=0.12)
+    ap.add_argument("--owner-tol", type=float, default=0.03, help="visibility test: a point is on another keyframe's surface if it lies within this fraction of its depth (plus --owner-abs) of that surface's tangent plane; the plane makes the test blind to depth noise along grazing rays, so it can be tight enough that a tread top 20 cm behind a nosing is not claimed by the camera below that sees only the riser")
+    ap.add_argument("--owner-abs", type=float, default=0.04)
+    ap.add_argument("--blind-alpha", type=float, default=0.0, help="optional: under the gun/HUD mask a pixel takes the splat's most opaque band if that band holds at least this opacity (0: off; at 0.5 the smear the splat often holds near the camera became junk at knee and head height and cut the kr5 spiral's lower flight)")
     ap.add_argument("--reach", type=float, default=20.0, help="other keyframes considered as owners: cameras within this (m)")
     ap.add_argument("--owner-margin", type=float, default=0.03, help="a keyframe keeps a point unless another camera is closer by more than this fraction")
     ap.add_argument("--owners-only", action="store_true", help="skip stage 1: reuse the depth maps already in --out")
@@ -95,7 +96,7 @@ def main():
     print(f"{n} keyframes, {len(Gs[0]):,} Gaussians, {a.bands} bands {a.near}..{a.far} m", flush=True)
     bursts = [int(nm[3:7]) for nm in names[:n]]
     depth_all = torch.full((n, H, W), float("nan"), device=dev); conf_all = torch.zeros((n, H, W), device=dev); ed_all = torch.full((n, H, W), float("nan"), device=dev); zda_all = torch.full((n, H, W), float("nan"), device=dev)
-    up_all = torch.zeros((n, H, W), device=dev)
+    up_all = torch.zeros((n, H, W), device=dev); blind_all = torch.zeros((n, H, W), dtype=torch.bool, device=dev)
     t0 = time.time()
     # ---------------- stage 1: rays into the splat ----------------
     for i in range(n):
@@ -104,6 +105,8 @@ def main():
             depth_all[i] = torch.tensor(z["depth"], device=dev); conf_all[i] = torch.tensor(z["conf"].astype(np.float32), device=dev); ed_all[i] = torch.tensor(z["ed"], device=dev); zda_all[i] = torch.tensor(z["zda"], device=dev)
             if "up" in z.files:
                 up_all[i] = torch.tensor(z["up"].astype(np.float32), device=dev)
+            if "blind" in z.files:
+                blind_all[i] = torch.tensor(z["blind"], device=dev)
             torch.save(dict(remap=(z["remap_x"].tolist(), z["remap_y"].tolist()) if len(z["remap_x"]) else None), out / "splat_depth" / f"remap_{bursts[i]:04d}.pt"); continue
         b = bursts[i]; vm = views[i][None]
         img = torch.tensor(cv2.imread(str(data / "images" / names[i]))[..., ::-1].copy(), device=dev).float() / 255.0
@@ -135,6 +138,10 @@ def main():
             Eb[k] = torch.where(da_ > 1e-3, ((dacc - prev_d) / da_.clamp(min=1e-3)).clamp(float(edges[k]) * 0.8, float(edges[k + 1]) * 1.25), torch.full_like(al, float(math.sqrt(edges[k] * edges[k + 1]))))
             prev_rgb, prev_d, prev_al, prev_f = rgb, dacc, al, facc
         cmatch = torch.exp(-((Cb - img[None]) ** 2).sum(-1) / (2 * a.sigma_colour ** 2))          # (bands,H,W)
+        # under the gun and the HUD the frame says nothing about the world: there the colour cannot vote and the
+        # DepthAnything prior is already off (valid needs the mask), so the pick is the splat's own most opaque band,
+        # kept only where that band is solid (--blind-alpha).  Those pixels are flagged blind in the output
+        cmatch = torch.where(mask[None], cmatch, torch.ones_like(cmatch))
         logE = torch.log(Eb.clamp(min=a.near)); logz = torch.log(zda.clamp(min=a.near))
         remap = None
         for rnd, sd in enumerate(sig_d):
@@ -167,13 +174,14 @@ def main():
                         xs.append(np.average(x[m], weights=w[m])); ys.append(np.average(y[m], weights=w[m])); ws.append(w[m].sum())
                 if len(xs) >= 4:
                     ys_m = pava(np.array(ys), np.array(ws)); remap = (np.array(xs), ys_m)
-        depth = torch.where((conf > a.min_conf) & mask, zpick, torch.full_like(zpick, float("nan")))
+        apick = torch.gather(A, 0, pick[None])[0]; keep = torch.where(mask, conf > a.min_conf, (apick >= a.blind_alpha) if a.blind_alpha > 0 else torch.zeros_like(mask))
+        depth = torch.where(keep, zpick, torch.full_like(zpick, float("nan"))); blind_all[i] = ~mask & keep
         # fill one-pixel holes from the 3x3 neighbourhood's median (speckle from colour mismatches, not structure)
         for _ in range(2):
             win = F.unfold(torch.log(depth)[None, None], 3, padding=1)[0].T.reshape(H, W, 9)           # NaN pads as 0 -> mark
             win = torch.where(F.unfold(torch.isfinite(depth).float()[None, None], 3, padding=1)[0].T.reshape(H, W, 9) > 0.5, win, torch.full_like(win, float("nan")))
             med = torch.exp(torch.nanmedian(win, dim=-1).values); nvalid = torch.isfinite(win).sum(-1)
-            depth = torch.where(torch.isnan(depth) & (nvalid >= 5) & mask, med, depth)
+            depth = torch.where(torch.isnan(depth) & (nvalid >= 5), med, depth)
         depth_all[i] = depth; conf_all[i] = conf; ed_all[i] = ed_full; zda_all[i] = torch.where(valid, zda, torch.full_like(zda, float("nan"))); up_all[i] = torch.where(torch.isfinite(depth), upk, torch.zeros_like(upk))
         if i % 25 == 0 or i == n - 1:
             moved = torch.isfinite(depth) & torch.isfinite(ed_full); frac_moved = float(((depth[moved] - ed_full[moved]).abs() > 0.2 * ed_full[moved]).float().mean()) if moved.any() else float("nan")
@@ -186,12 +194,19 @@ def main():
     cams = torch.stack([-(views[i, :3, :3].T @ views[i, :3, 3]) for i in range(n)])
     Rcw = torch.stack([views[i, :3, :3].T for i in range(n)])
     owned_all = torch.zeros((n, H, W), dtype=torch.bool, device=dev); foot_own = torch.full((n, H, W), float("nan"), device=dev)
-    # normals from the depth map (camera frame), for the incidence term
+    # every keyframe's surface normals in the world frame (+-2 px stencil, zero where the stencil crosses a depth jump):
+    # the visibility test measures a point's distance from the other keyframe's tangent plane, not along its ray
     def normals(dep):
-        X = rays * dep[..., None]
-        dx = torch.zeros_like(X); dz = torch.zeros_like(X); dx[:, 1:-1] = X[:, 2:] - X[:, :-2]; dz[1:-1] = X[2:] - X[:-2]
+        R = 2; fin_ = torch.isfinite(dep); X = rays * torch.where(fin_, dep, torch.ones_like(dep))[..., None]
+        dx = torch.zeros_like(X); dz = torch.zeros_like(X); dx[:, R:-R] = X[:, 2 * R:] - X[:, :-2 * R]; dz[R:-R] = X[2 * R:] - X[:-2 * R]
         nrm = torch.cross(dx, dz, dim=-1); nrm = nrm / nrm.norm(dim=-1, keepdim=True).clamp(min=1e-9)
-        return nrm
+        ok = fin_.clone(); ok[:, :R] = False; ok[:, -R:] = False; ok[:R] = False; ok[-R:] = False
+        for sh in ((0, R), (0, -R), (R, 0), (-R, 0)):
+            nb = torch.roll(dep, shifts=sh, dims=(0, 1)); ok &= torch.isfinite(nb) & ((nb - dep).abs() < 0.2 * dep)
+        return torch.where(ok[..., None], nrm, torch.zeros_like(nrm))
+    nrm_w = torch.zeros((n, H, W, 3), dtype=torch.float16, device=dev)
+    for j in range(n):
+        nrm_w[j] = (normals(depth_all[j]) @ Rcw[j].T).half()
     for i in range(n):
         dep = depth_all[i]; fin = torch.isfinite(dep)
         if not fin.any():
@@ -205,7 +220,11 @@ def main():
             u = Xj[..., 0] / zj.clamp(min=1e-6) * K0[0, 0] + K0[0, 2]; v = Xj[..., 1] / zj.clamp(min=1e-6) * K0[1, 1] + K0[1, 2]
             inside = (zj > a.near) & (u >= 0) & (u <= W - 1) & (v >= 0) & (v <= H - 1)
             ui = u.round().long().clamp(0, W - 1); vi = v.round().long().clamp(0, H - 1)
-            dj = depth_all[j][vi, ui]; seen = inside & torch.isfinite(dj) & ((dj - zj).abs() < a.owner_tol * zj + a.owner_abs) & mask[vi, ui]
+            dj = depth_all[j][vi, ui]
+            # j's surface at that pixel, and the point's distance from its tangent plane (along j's ray where j has no normal)
+            Xs = (rays[vi, ui] * dj[..., None]) @ Rcw[j].T + cams[j]; nj = nrm_w[j][vi, ui].float(); has_n = nj.norm(dim=-1) > 0.5
+            dev_ = torch.where(has_n, ((Xw - Xs) * nj).sum(-1).abs(), (dj - zj).abs())
+            seen = inside & torch.isfinite(dj) & (dev_ < a.owner_tol * zj + a.owner_abs)
             dist_j = (Xw - cams[j]).norm(dim=-1)
             best = torch.where(seen & (dist_j < best), dist_j, best)
         # decide at block scale: the closest-camera ratio averaged over 9x9 windows (NaN-aware)
@@ -239,7 +258,7 @@ def main():
     for i in range(n):
         b = bursts[i]; rm = torch.load(out / "splat_depth" / f"remap_{b:04d}.pt")["remap"]; (out / "splat_depth" / f"remap_{b:04d}.pt").unlink()
         np.savez_compressed(out / "splat_depth" / f"burst_{b:04d}.npz", depth=depth_all[i].cpu().numpy().astype(np.float32), conf=conf_all[i].cpu().numpy().astype(np.float16),
-                            owned=owned_all[i].cpu().numpy(), ed=ed_all[i].cpu().numpy().astype(np.float32), zda=zda_all[i].cpu().numpy().astype(np.float32), up=up_all[i].cpu().numpy().astype(np.float16),
+                            owned=owned_all[i].cpu().numpy(), ed=ed_all[i].cpu().numpy().astype(np.float32), zda=zda_all[i].cpu().numpy().astype(np.float32), up=up_all[i].cpu().numpy().astype(np.float16), blind=blind_all[i].cpu().numpy(),
                             remap_x=np.array([] if rm is None else rm[0], np.float32), remap_y=np.array([] if rm is None else rm[1], np.float32))
     if a.sheets:
         sh = Path(a.sheets); sh.mkdir(parents=True, exist_ok=True)
