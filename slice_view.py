@@ -105,6 +105,9 @@ def main():
     ap.add_argument("--ground-clear", type=float, default=0.75, help="a voxel is ground only with this much free air directly above it (m); rejects the faces of walls, which the traveller would otherwise climb like a ladder, and clears door arches")
     ap.add_argument("--solid", type=int, default=12, help="a voxel blocks the traveller's line only with at least this many points in it (a stray point at head height is not a wall)")
     ap.add_argument("--ground-solid", type=int, default=3, help="a voxel can be ground with this many points (a sparse stair tread is still a tread)")
+    ap.add_argument("--frontier-min", type=int, default=6, help="a run of frontier cells is listed and marked from this many cells")
+    ap.add_argument("--frontier-list", type=int, default=10, help="how many frontier runs to print at start")
+    ap.add_argument("--dump-frontier", default=None, help="test: save the frontier cells (east, height, north) to this .npy")
     ap.add_argument("--explain", default=None, help="test: east,north[;east,north...]: print every slab in those columns with the outcome of each ground test, then exit")
     ap.add_argument("--support", type=int, default=0, help="optional width test: a ground slab needs ground at about its own height in this many of its 8 neighbouring columns (0: off; at 5 it removes sills but also the holey floors of the owned points, and severs the map)")
     ap.add_argument("--seen-above", type=float, default=0.1, help="ground must have been seen from above: a point counts as seen from above if its owning camera stood at least this far (m) over it (the top of a surface is invisible from below; a grazing view still gives the right height); needs the kf tag in the file")
@@ -287,7 +290,7 @@ def main():
             tot = int(cnt.sum()); rep_t = np.repeat(np.arange(len(tr)), cnt); within = np.arange(tot) - np.repeat(np.cumsum(cnt) - cnt, cnt); src_nodes = order[lo_[rep_t] + within]
             wc = np.concatenate([wc, tc[rep_t]]); wr = np.concatenate([wr, tr[rep_t]]); wz = np.concatenate([wz, wz[src_nodes]]); h = np.concatenate([h, h[src_nodes]])
         print(f"ground voxels: {n_raw:,} before the fill, {len(wz):,} after", flush=True)
-        return dict(col=wc, row=wr, z=wz, h=h, key=(wr.astype(np.int64) * ncx + wc) * 4096 + wz, n=len(wz))
+        return dict(col=wc, row=wr, z=wz, h=h, key=(wr.astype(np.int64) * ncx + wc) * 4096 + wz, n=len(wz), Cn=Cn)
     def build_nav_graph(nodes):
         """Steps between neighbouring columns' layers: climb and drop within limits, the traveller's straight line free."""
         from scipy.sparse import coo_matrix
@@ -333,7 +336,7 @@ def main():
                 new[kk] = nodes["n"] + len(ncol); ncol.append(wc[i]); nrow.append(wr[i]); nz.append(wz[i]); nh.append(wh[i])
             mapped[i] = new[kk]
         if ncol:
-            nodes = dict(col=np.concatenate([nodes["col"], ncol]), row=np.concatenate([nodes["row"], nrow]), z=np.concatenate([nodes["z"], nz]), h=np.concatenate([nodes["h"], np.array(nh, np.float32)]), key=None, n=nodes["n"] + len(ncol))
+            nodes = dict(col=np.concatenate([nodes["col"], ncol]), row=np.concatenate([nodes["row"], nrow]), z=np.concatenate([nodes["z"], nz]), h=np.concatenate([nodes["h"], np.array(nh, np.float32)]), key=None, n=nodes["n"] + len(ncol), Cn=nodes["Cn"])
             nodes["key"] = (nodes["row"].astype(np.int64) * ncx + nodes["col"]) * 4096 + nodes["z"]
         walked = (mapped, len(ncol))
     nav_graph, nav_graph_note = build_nav_graph(nodes)
@@ -344,6 +347,52 @@ def main():
         extra = coo_matrix((np.concatenate([w, w]), (np.concatenate([ia, ib]), np.concatenate([ib, ia]))), shape=nav_graph.shape).tocsr(); nav_graph = nav_graph + extra
         nav_graph_note += f"; {int((mapped >= 0).sum())} walked points ({n_new} new ground), {len(ia)} walked steps"
     print("navigation graph:", nav_graph_note, flush=True)
+    # ---- the frontier: ground that stops without a reason.  Around every ground cell of the main connected piece,
+    # each of the 8 neighbouring columns is one of: more ground within a step (connected), something in the
+    # traveller's body band (a wall, a fence, clutter: the ground stops for a reason), lower ground (a drop one can
+    # see down), or nothing of the kind: unknown.  Cells with an unknown neighbour are the frontier, the places the
+    # next capture should look at; they are grouped into runs and ranked by size, with the direction to look
+    def find_frontier(nodes):
+        from scipy.sparse.csgraph import connected_components
+        from scipy import ndimage
+        ncomp, lab = connected_components(nav_graph, directed=True, connection="weak"); main = lab == np.argmax(np.bincount(lab))
+        col, row, h = nodes["col"], nodes["row"], nodes["h"]; Cn = nodes["Cn"]; nz = Cn.shape[0]; N = nodes["n"]
+        keys = nodes["key"]; order = np.argsort(keys); ks = keys[order]; z_of = np.clip(np.floor(h / a.voxel).astype(np.int64) - vy0, 0, nz - 1)
+        zb = np.clip(np.floor((h + 0.2) / a.voxel).astype(np.int64) - vy0, 0, nz - 1); zt = np.clip(np.floor((h + a.agent_h) / a.voxel).astype(np.int64) - vy0, 0, nz - 1)
+        front = np.zeros(N, bool); fdir = np.zeros((N, 2), np.float32); n_unknown = np.zeros(N, np.int32)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                r2 = row + dy; c2 = col + dx; ok = (r2 >= 0) & (r2 < ncz) & (c2 >= 0) & (c2 < ncx); r2c = np.clip(r2, 0, ncz - 1); c2c = np.clip(c2, 0, ncx - 1)
+                connected = np.zeros(N, bool); lower = np.zeros(N, bool)
+                for dz in range(-24, 5):                                                    # ground up to 6 m below or 1 m above in that column
+                    k2 = (r2c.astype(np.int64) * ncx + c2c) * 4096 + z_of + dz; j = np.minimum(np.searchsorted(ks, k2), len(ks) - 1); hit = ok & (ks[j] == k2); h2 = h[order[j]]
+                    connected |= hit & (np.abs(h2 - h) <= 1.5 * a.max_climb); lower |= hit & (h2 < h - a.max_climb)
+                body = np.zeros(N, np.int32)
+                for j in range(int(np.ceil(a.agent_h / a.voxel)) + 1):
+                    body += Cn[np.minimum(zb + j, zt), r2c, c2c]
+                unknown = ~ok | (~connected & ~lower & (body < a.ground_solid))
+                front |= unknown; n_unknown += unknown; fdir += unknown[:, None] * np.array([dx, dy], np.float32)
+        front &= main
+        # runs of frontier cells (8-connected in plan), ranked by size; each with its centre and the way to look
+        grid = np.zeros((ncz, ncx), np.int32); fi = np.flatnonzero(front); grid[row[fi], col[fi]] = 1
+        labels, nlab = ndimage.label(grid, structure=np.ones((3, 3), int)); lab_of = labels[row[fi], col[fi]]
+        runs = []
+        for L in range(1, nlab + 1):
+            sel = fi[lab_of == L]
+            if len(sel) < a.frontier_min:
+                continue
+            d = fdir[sel].sum(0); bearing = (math.degrees(math.atan2(d[0], d[1])) + 360) % 360                  # 0 = north, 90 = east
+            runs.append(dict(n=len(sel), east=float(((col[sel] + cx0 + 0.5) * a.voxel).mean()), north=float(((row[sel] + cz0 + 0.5) * a.voxel).mean()), h=float(h[sel].mean()), bearing=bearing, cells=sel))
+        runs.sort(key=lambda r: -r["n"])
+        return front, fdir, runs, main
+    front, fdir, front_runs, main_piece = find_frontier(nodes)
+    print(f"frontier: {int(front.sum()):,} ground cells of the main piece stop without a wall or a drop, in {len(front_runs)} runs of {a.frontier_min}+ cells", flush=True)
+    for k_, r_ in enumerate(front_runs[:a.frontier_list]):
+        print(f"   {k_ + 1:2d}. {r_['n']:4d} cells at east {r_['east']:6.1f}, north {r_['north']:6.1f}, height {r_['h']:5.2f}; look towards {r_['bearing']:3.0f} deg", flush=True)
+    if a.dump_frontier:
+        np.save(a.dump_frontier, np.stack([(nodes["col"][front] + cx0 + 0.5) * a.voxel, nodes["h"][front], (nodes["row"][front] + cz0 + 0.5) * a.voxel], 1))
     node_order = np.argsort(nodes["key"]); node_keys_sorted = nodes["key"][node_order]
     if a.batch:
         from scipy.sparse.csgraph import dijkstra
@@ -399,7 +448,7 @@ def main():
         walk = O & (above == 0) & ((zs + vy0) < zmax)[:, None, None]
         top = (walk * (zs + 1)[:, None, None]).max(axis=0) - 1                                                       # highest walkable z, -1 none
         cap = np.where(top >= 0, (top + vy0 + 1) * a.voxel, -np.inf).astype(np.float32); return cap
-    nav = dict(start=None, end=None, path=None, note="", H=None, have=None, lo=None, cell=None, dims=None, vao=None, markers=None)
+    nav = dict(start=None, end=None, path=None, note="", H=None, have=None, lo=None, cell=None, dims=None, vao=None, markers=None, front_vao=None, front_runs_vao=None, front_marks_vao=None, show_front=True)
     if a.start:
         nav["start"] = np.array([float(v) for v in a.start.split(",")])
     if a.end:
@@ -521,6 +570,27 @@ def main():
         nav["note"] = f"path {dist[i1]:.1f} m over {len(cells)} steps, climbs {float(np.clip(np.diff(pts[:, 1]), 0, None).sum()):.1f} m ({(time.time() - t) * 1000:.0f} ms)"; build_path_vao(pts)
         if a.dump_path:
             np.save(a.dump_path, pts)
+    def build_front_vao():
+        """Frontier cells as magenta points on the ground; the listed runs as larger cyan marks with a line the way to look."""
+        if nav["front_vao"] is not None or not front_runs:
+            return
+        fi = np.concatenate([r_["cells"] for r_ in front_runs]); V = np.stack([-(nodes["col"][fi] + cx0 + 0.5) * a.voxel, nodes["h"][fi] + 0.06, (nodes["row"][fi] + cz0 + 0.5) * a.voxel], 1).astype(np.float32)
+        Cc = np.tile(np.array([1.0, 0.25, 0.9], np.float32), (len(V), 1)); nav["front_vao"] = ctx.vertex_array(iso_prog, [(ctx.buffer(V.tobytes()), "3f", "in_pos"), (ctx.buffer(Cc.tobytes()), "3f", "in_col")])
+        L = []
+        for r_ in front_runs[:a.frontier_list]:
+            b = math.radians(r_["bearing"]); e0, n0, y0 = r_["east"], r_["north"], r_["h"] + 0.3
+            L.append([-e0, y0, n0]); L.append([-(e0 + 3.0 * math.sin(b)), y0, n0 + 3.0 * math.cos(b)])
+        if L:
+            V2 = np.array(L, np.float32); C2 = np.tile(np.array([0.3, 1.0, 1.0], np.float32), (len(V2), 1)); nav["front_runs_vao"] = ctx.vertex_array(iso_prog, [(ctx.buffer(V2.tobytes()), "3f", "in_pos"), (ctx.buffer(C2.tobytes()), "3f", "in_col")])
+            V3 = V2[0::2].copy(); C3 = C2[0::2].copy(); nav["front_marks_vao"] = ctx.vertex_array(iso_prog, [(ctx.buffer(V3.tobytes()), "3f", "in_pos"), (ctx.buffer(C3.tobytes()), "3f", "in_col")])
+    def draw_front():
+        if not nav["show_front"]:
+            return
+        build_front_vao()
+        if nav["front_vao"] is not None:
+            iso_prog["psize"].value = float(np.clip(0.9 * st["ppm"] * a.voxel, 2.0, 8.0)); nav["front_vao"].render(moderngl.POINTS)      # a cell's size on screen, never below 2 px
+        if nav["front_runs_vao"] is not None:
+            nav["front_runs_vao"].render(moderngl.LINES); iso_prog["psize"].value = 14.0; nav["front_marks_vao"].render(moderngl.POINTS)
     def build_path_vao(pts):
         for key in ("vao", "markers"):
             if nav[key] is not None:
@@ -601,6 +671,7 @@ def main():
         elif key == glfw.KEY_C: st["by_colour"] = not st["by_colour"]; st["dirty"] = True
         elif key == glfw.KEY_F: st["fill"] = not st["fill"]; st["dirty"] = True
         elif key == glfw.KEY_G: st_headroom[0] = not st_headroom[0]; st["dirty"] = True
+        elif key == glfw.KEY_V: nav["show_front"] = not nav["show_front"]
         elif key == glfw.KEY_P: st["play"] = not st["play"]
         elif key == glfw.KEY_R: st.update(alt=a.alt, thick=a.thick, ppm=a.ppm, centre=c0.copy(), radius=a.radius, yaw=math.radians(45), elev=math.radians(35), dirty=True)
     def place(mx, my, shift):
@@ -659,6 +730,8 @@ def main():
                         iso_prog["psize"].value = 5.0; nav["vao"].render(moderngl.LINE_STRIP); nav["vao"].render(moderngl.POINTS)
                     if nav["markers"] is not None:
                         iso_prog["psize"].value = 16.0; nav["markers"].render(moderngl.POINTS)
+                    if depth_on:
+                        draw_front()
                     ctx.disable(moderngl.BLEND)
                 ctx.enable(moderngl.DEPTH_TEST)
                 ctx.enable(moderngl.BLEND); ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA; iso_prog["alpha"].value = 0.18; iso_prog["lit"].value = 0; iso["plane"].render(moderngl.TRIANGLES); ctx.disable(moderngl.BLEND)
@@ -667,12 +740,13 @@ def main():
             prog["centre"].value = (float(st["centre"][0]), float(st["centre"][1])); prog["ppm"].value = st["ppm"]; prog["half_px"].value = (fw / 2, fh / 2)
             prog["alt"].value = st["alt"]; prog["thick"].value = st["thick"]; prog["psize"].value = a.point_size
             ctx.clear(0.03, 0.03, 0.04); vao.render(moderngl.POINTS)
-            if nav["path"] is not None or nav["markers"] is not None:
-                # the path and markers in plan coordinates through the plan program: reuse the iso program with an orthographic top-down matrix
+            if True:
+                # the path, markers and frontier in plan coordinates: the iso program with an orthographic top-down matrix
                 top = np.array([[-2 * st["ppm"] / fw, 0, 0, 2 * st["ppm"] / fw * st["centre"][0]], [0, 0, 2 * st["ppm"] / fh, -2 * st["ppm"] / fh * st["centre"][1]], [0, 0, 0, -0.5], [0, 0, 0, 1]], np.float32)
                 iso_prog["mvp"].write(top.T.tobytes()); iso_prog["alpha"].value = 1.0; iso_prog["lit"].value = 0; ctx.disable(moderngl.DEPTH_TEST)
                 if nav["vao"] is not None: iso_prog["psize"].value = 5.0; nav["vao"].render(moderngl.LINE_STRIP); nav["vao"].render(moderngl.POINTS)
                 if nav["markers"] is not None: iso_prog["psize"].value = 16.0; nav["markers"].render(moderngl.POINTS)
+                draw_front()
                 ctx.enable(moderngl.DEPTH_TEST)
 
     last = time.time(); t_title = 0.0; frames = 0; t_fps = last; fps = 0.0
