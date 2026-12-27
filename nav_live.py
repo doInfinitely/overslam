@@ -1,0 +1,218 @@
+"""nav_live: the small, fast version of the owned-points pipeline, for path planning beside the live mapper.
+
+No splat.  Each keyframe the live mapper writes (frames/burst_NNNN/depth.npz: DepthAnything + pose) becomes metric
+depth through its floor line (the same fit the dataset exporter uses), is masked for the HUD and the gun, and its
+pixels become points in the map frame.  Ownership is kept incrementally: every keyframe holds, per pixel, the
+distance of the nearest camera that sees that point (visibility against the other keyframe's tangent plane, as in
+splat_depth.py); a new keyframe updates its neighbours' records and takes its own.  A pixel is owned by its keyframe
+while no other camera is closer by more than the margin.
+
+Every few keyframes the owned points of the cameras around the player, with how high their owner stood over them,
+feed nav_core.GroundWorld, which gives the walkable ground, the step graph, the frontier and paths inside a window
+around the player.  --replay runs a finished map in order at full speed and reports the timing; --test runs the
+offline checks (random street routes, a given route) on a world built from every keyframe at the end.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from scipy.sparse.csgraph import dijkstra
+
+import carto_geom as G
+from nav_core import GroundWorld, NavParams
+from stereo_points import rot_world_to_cam
+
+
+class KeyframeStore:
+    """Depth, camera and nearest-seeing-camera distance per keyframe, on the device; ownership falls out of it."""
+
+    def __init__(self, K, W, H, device, reach=20.0, margin=0.01, tol=0.03, abs_tol=0.04, max_neighbours=48):
+        self.K = K; self.W = W; self.H = H; self.dev = device; self.reach = reach; self.margin = margin; self.tol = tol; self.abs_tol = abs_tol; self.max_neighbours = max_neighbours
+        Ki = np.linalg.inv(K); vv, uu = np.mgrid[0:H, 0:W]; self.rays = torch.tensor((np.stack([uu, vv, np.ones_like(uu)], -1) @ Ki.T).astype(np.float32), device=device)
+        self.depth = []; self.best = []; self.cams = []; self.R = []; self.n_px = []
+
+    def _points(self, k):
+        d = self.depth[k].float(); Xc = self.rays * d[..., None]; return Xc @ self.R[k] + self.cams[k], Xc.norm(dim=-1), torch.isfinite(d)
+
+    def _normals(self, k):
+        d = self.depth[k].float(); R = 2; fin = torch.isfinite(d); X = self.rays * torch.where(fin, d, torch.ones_like(d))[..., None]
+        dx = torch.zeros_like(X); dz = torch.zeros_like(X); dx[:, R:-R] = X[:, 2 * R:] - X[:, :-2 * R]; dz[R:-R] = X[2 * R:] - X[:-2 * R]
+        nrm = torch.cross(dx, dz, dim=-1); nrm = nrm / nrm.norm(dim=-1, keepdim=True).clamp(min=1e-9)
+        ok = fin.clone(); ok[:, :R] = False; ok[:, -R:] = False; ok[:R] = False; ok[-R:] = False
+        for sh in ((0, R), (0, -R), (R, 0), (-R, 0)):
+            nb = torch.roll(d, shifts=sh, dims=(0, 1)); ok &= torch.isfinite(nb) & ((nb - d).abs() < 0.2 * d)
+        return torch.where(ok[..., None], nrm @ self.R[k], torch.zeros_like(nrm))                      # camera -> world
+
+    def _seen_by(self, j, Xw, nj):
+        """Which world points lie on keyframe j's surface: within tol of its tangent plane at the pixel they project to."""
+        Xj = (Xw - self.cams[j]) @ self.R[j].T; z = Xj[..., 2]; K = self.K
+        u = Xj[..., 0] / z.clamp(min=1e-6) * K[0, 0] + K[0, 2]; v = Xj[..., 1] / z.clamp(min=1e-6) * K[1, 1] + K[1, 2]
+        inside = (z > 0.3) & (u >= 0) & (u <= self.W - 1) & (v >= 0) & (v <= self.H - 1); ui = u.round().long().clamp(0, self.W - 1); vi = v.round().long().clamp(0, self.H - 1)
+        dj = self.depth[j][vi, ui].float(); Xs = (self.rays[vi, ui] * dj[..., None]) @ self.R[j] + self.cams[j]; n_ = nj[vi, ui]; has = n_.norm(dim=-1) > 0.5
+        dev = torch.where(has, ((Xw - Xs) * n_).sum(-1).abs(), (dj - z).abs())
+        return inside & torch.isfinite(dj) & (dev < self.tol * z + self.abs_tol), (Xw - self.cams[j]).norm(dim=-1)
+
+    def add(self, depth_np, C, R_w2c):
+        """A new keyframe: its own best from the neighbours, and the neighbours' best from it."""
+        k = len(self.depth); self.depth.append(torch.tensor(depth_np, dtype=torch.float16, device=self.dev)); self.cams.append(torch.tensor(C, dtype=torch.float32, device=self.dev))
+        self.R.append(torch.tensor(R_w2c, dtype=torch.float32, device=self.dev)); Xw, dist, fin = self._points(k); self.n_px.append(int(fin.sum()))
+        best = dist.clone(); nk = self._normals(k)
+        if k:
+            dcam = torch.stack(self.cams[:k]).sub(self.cams[k]).norm(dim=1); near = torch.nonzero(dcam < self.reach).flatten()
+            if len(near) > self.max_neighbours:                                                   # the nearest cameras compete; the far ones rarely win a pixel
+                near = near[torch.argsort(dcam[near])[:self.max_neighbours]]
+            near = near.tolist()
+        else:
+            near = []
+        for j in near:
+            nj = self._normals(j)
+            seen, dj = self._seen_by(j, Xw, nj); best = torch.where(seen & (dj < best), dj, best)                 # j sees k's points, closer
+            Xj, dist_j, _ = self._points(j); seen_k, dk = self._seen_by(k, Xj, nk); bj = self.best[j].float()
+            self.best[j] = torch.where(seen_k & (dk < bj), dk, bj).half()                                       # k sees j's points, closer
+        self.best.append(best.half()); return k, len(near)
+
+    def owned(self, k):
+        Xw, dist, fin = self._points(k); return fin & (self.best[k].float() >= (1.0 - self.margin) * dist), Xw
+
+    def owned_points(self, ks):
+        """Owned points of these keyframes as numpy (N,3) east/up/north, with the owner's height above each, and the keyframe index."""
+        P = []; dh = []; kf = []
+        for k in ks:
+            own, Xw = self.owned(k); pts = Xw[own]; P.append(pts.cpu().numpy()); dh.append((self.cams[k][1] - pts[:, 1]).cpu().numpy()); kf.append(np.full(len(pts), k, np.int32))
+        if not P:
+            return np.zeros((0, 3), np.float32), np.zeros(0, np.float32), np.zeros(0, np.int32)
+        return np.concatenate(P), np.concatenate(dh), np.concatenate(kf)
+
+
+def metric_depth(md, burst, K, W, H, cam_h, pose, mask, d_max, fit_cache):
+    """DepthAnything of a keyframe in metres at W x H: the floor line fixes scale and shift (as splat_dataset does), the HUD/gun masked."""
+    z = np.load(md / "frames" / f"burst_{burst:04d}" / "depth.npz"); raw = z["da_raw"].astype(np.float32)
+    if raw.shape != (H, W):
+        raw = cv2.resize(raw, (W, H), interpolation=cv2.INTER_AREA)
+    fit = G.fit_floor_disparity(raw, K, cam_h=cam_h, step=2, pitch=float(pose[4]), min_pts=100)
+    if fit is not None and fit["frac"] >= 0.3:
+        a_, b_ = fit["a"], fit["b"]; far = float(np.percentile(raw[np.isfinite(raw)], 1.0)) - 0.02
+        if b_ > far:                                                                    # the shift must stay under the far end of the frame (plane_view.View does the same)
+            b_ = far; a_ = float(cam_h * np.median((raw[fit["rows"], fit["cols"]][fit["inlier"]] - far) / np.maximum(G.floor_candidate_grid(H, W, 2, K, float(pose[4]))[2][fit["inlier"]], 1e-3)))
+        fit_cache["last"] = (a_, b_); src = "floor"
+    elif "last" in fit_cache:
+        a_, b_ = fit_cache["last"]; src = "previous floor"
+    else:
+        a_, b_ = fit_cache.get("global", (1.0, 0.0)); src = "global scale"
+    dep = G.da_to_metric(raw, a_, b_, d_min=0.3, d_max=d_max); dep[mask] = np.nan; return dep, src
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--map", required=True); ap.add_argument("--maps-dir", default="maps")
+    ap.add_argument("--width", type=int, default=640, help="working width of the depth maps (the live mapper writes 1280)")
+    ap.add_argument("--fov", type=float, default=103.0); ap.add_argument("--cam-h", type=float, default=None)
+    ap.add_argument("--d-max", type=float, default=8.0, help="points farther than this from their camera are dropped (m); DepthAnything's floor line holds to about 6 m and keyframes come every metre, and on kr6 8 m gave the cleanest routes")
+    ap.add_argument("--reach", type=float, default=20.0, help="cameras within this distance compete for ownership (m)")
+    ap.add_argument("--owner-margin", type=float, default=0.01)
+    ap.add_argument("--max-neighbours", type=int, default=48, help="at most this many of the nearest cameras compete for a new keyframe's pixels (ownership cost is linear in it)")
+    ap.add_argument("--window", type=float, default=20.0, help="half-size of the planning window around the player (m)")
+    ap.add_argument("--rebuild-every", type=int, default=10, help="rebuild the ground world every this many keyframes")
+    ap.add_argument("--max-kf", type=int, default=None); ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--replay", action="store_true", help="run the map's keyframes in order at full speed")
+    ap.add_argument("--tail", action="store_true", help="run beside the live mapper: take keyframes as they appear, forever")
+    ap.add_argument("--rebuild-secs", type=float, default=3.0, help="with --tail: also rebuild when this long has passed since the last rebuild and keyframes arrived")
+    ap.add_argument("--test", action="store_true", help="at the end: a world from every keyframe, 40 random routes, the --route")
+    ap.add_argument("--route", default=None, help="east,north,height:east,north,height to plan at the end")
+    ap.add_argument("--dump-ply", default=None, help="write every owned point (with kf) as a .ply slice_view can open")
+    ap.add_argument("--state", default=None, help="write the window's ground, frontier and path here (.npz) after each rebuild")
+    ap.add_argument("--voxel", type=float, default=0.25)
+    a = ap.parse_args()
+    md = Path(a.maps_dir) / a.map; P = np.load(md / "burst_poses.npy").astype(np.float64); n = len(P) if a.max_kf is None else min(len(P), a.max_kf)
+    cam_h = a.cam_h if a.cam_h is not None else G.camera_height(md); W = a.width; H = int(round(W * 9 / 16)); K = G.intrinsics(G.focal_from_fov(a.fov, W), W, H)
+    masks = G.load_screen_masks(md / "masks.npz", (H, W)); mask = masks["any"] if masks is not None else np.zeros((H, W), bool)
+    print(f"{a.map}: {n} keyframes, {W}x{H}, cam_h {cam_h:.2f}, device {a.device}, HUD mask covers {100 * mask.mean():.0f}%", flush=True)
+    store = KeyframeStore(K, W, H, a.device, reach=a.reach, margin=a.owner_margin, max_neighbours=a.max_neighbours); params = NavParams(voxel=a.voxel); fit_cache = {}
+    cal = md / "calibration.json"
+    if cal.exists():
+        fit_cache["global"] = (float(json.loads(cal.read_text()).get("da_scale", 1.0)), 0.0)
+    cams_world = []; t_ingest = []; t_own = []; t_build = []; srcs = {}; state = dict(world=None, last_build=0.0, since_build=0, done=set())
+    def ingest(b, pose):
+        t0 = time.time(); C = np.array([pose[0], cam_h + pose[1], pose[2]]); R = rot_world_to_cam(float(pose[3]), float(pose[4]))
+        dep, src = metric_depth(md, b, K, W, H, cam_h, pose, mask, a.d_max, fit_cache); srcs[src] = srcs.get(src, 0) + 1; t1 = time.time()
+        k, nn = store.add(dep, C, R); cams_world.append(C); t_ingest.append(t1 - t0); t_own.append(time.time() - t1); state["since_build"] += 1; state["done"].add(b); return k, nn, C
+    def rebuild(k, nn, C):
+        t3 = time.time(); cw = np.array(cams_world); near = [j for j in range(len(cw)) if np.linalg.norm(cw[j] - C) < a.window + min(a.d_max, 10.0)]     # cameras that can land points in the window
+        pts, dh, kf = store.owned_points(near); box = (np.abs(pts[:, 0] - C[0]) <= a.window) & (np.abs(pts[:, 2] - C[2]) <= a.window)
+        world = GroundWorld(pts[box], dh[box], params, walked=cw); t_build.append(time.time() - t3); state.update(world=world, last_build=time.time(), since_build=0)
+        print(f"  kf {k:4d}: ingest {1000 * np.mean(t_ingest[-a.rebuild_every:]):.0f} ms, ownership {1000 * np.mean(t_own[-a.rebuild_every:]):.0f} ms ({nn} neighbours); window of {len(near)} keyframes: {world.summary()}; built in {t_build[-1]:.1f}s", flush=True)
+        if a.state:
+            nd = world.nodes; xyz = world.xyz(np.arange(nd["n"])); tmp = a.state + ".tmp.npz"
+            np.savez(tmp, cells=xyz.astype(np.float32), main=world.main, front=world.front, cam=C.astype(np.float32), n_kf=len(cams_world),
+                     runs=np.array([[r["east"], r["north"], r["h"], r["bearing"], r["n"]] for r in world.runs[:20]], np.float32).reshape(-1, 5))
+            Path(tmp).replace(a.state)
+        return world
+    if a.tail:
+        # beside the live mapper: whatever keyframes exist are taken in order as they appear; the world is rebuilt when
+        # enough arrived or enough time passed since the last one
+        print(f"tailing {md}: rebuild every {a.rebuild_every} keyframes or {a.rebuild_secs:.0f} s", flush=True); last = None
+        while True:
+            try:
+                P = np.load(md / "burst_poses.npy").astype(np.float64)
+            except Exception:
+                time.sleep(0.3); continue
+            new = [b for b in range(len(P)) if b not in state["done"] and (md / "frames" / f"burst_{b:04d}" / "depth.npz").exists()]
+            for b in new:
+                try:
+                    last = ingest(b, P[b])
+                except Exception as e:                                                        # a half-written depth file: next round
+                    print(f"  burst {b}: {e}", flush=True); state["done"].discard(b); break
+                if state["since_build"] >= a.rebuild_every or time.time() - state["last_build"] >= a.rebuild_secs:
+                    rebuild(*last)
+            if state["since_build"] > 0 and last is not None and time.time() - state["last_build"] >= a.rebuild_secs:
+                rebuild(*last)
+            if not new:
+                time.sleep(0.25)
+    for b in range(n):
+        if not (md / "frames" / f"burst_{b:04d}" / "depth.npz").exists():
+            continue
+        k, nn, C = ingest(b, P[b])
+        if (k + 1) % a.rebuild_every == 0 or b == n - 1:
+            rebuild(k, nn, C)
+    print(f"done: {len(store.depth)} keyframes; per keyframe ingest {1000 * np.mean(t_ingest):.0f} ms (p90 {1000 * np.percentile(t_ingest, 90):.0f}), ownership {1000 * np.mean(t_own):.0f} ms (p90 {1000 * np.percentile(t_own, 90):.0f}); rebuilds {np.mean(t_build):.1f}s (max {np.max(t_build):.1f}); depth scale from {srcs}; owned {sum(int(store.owned(k)[0].sum()) for k in range(len(store.depth))):,} of {sum(store.n_px):,} pixels", flush=True)
+    if a.dump_ply:
+        pts, dh, kf = store.owned_points(range(len(store.depth))); out = Path(a.dump_ply); out.parent.mkdir(parents=True, exist_ok=True)
+        hdr = ("ply\nformat binary_little_endian 1.0\n" + f"comment fx {float(K[0, 0]):.3f}\ncomment width {W}\nelement vertex {len(pts)}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nproperty float up\nproperty ushort kf\nproperty uchar blind\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n")
+        vert = np.zeros(len(pts), dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1"), ("up", "<f4"), ("kf", "<u2"), ("blind", "u1")])
+        vert["x"] = -pts[:, 0]; vert["y"] = pts[:, 1]; vert["z"] = pts[:, 2]; shade = np.clip(((pts[:, 1] - pts[:, 1].min()) / max(1e-6, np.ptp(pts[:, 1]))) * 255, 0, 255).astype(np.uint8); vert["r"] = shade; vert["g"] = 160; vert["b"] = 255 - shade; vert["kf"] = kf
+        with open(out, "wb") as fh:
+            fh.write(hdr.encode()); fh.write(vert.tobytes())
+        cw = np.array(cams_world); json.dump(dict(mirrored_x=True, first=0, pos=[[round(float(-c[0]), 3), round(float(c[1]), 3), round(float(c[2]), 3)] for c in cw], fwd=[[0, 0, 1]] * len(cw)), open(str(out).replace(".ply", ".cams.json"), "w"), separators=(",", ":"))
+        print(f"-> {out} ({len(pts):,} points)", flush=True)
+    if a.test:
+        t3 = time.time(); pts, dh, kf = store.owned_points(range(len(store.depth))); full = GroundWorld(pts, dh, params, walked=np.array(cams_world)); print(f"whole map: {full.summary()}; built in {time.time() - t3:.1f}s", flush=True)
+        rng = np.random.default_rng(1); nd = full.nodes; low = np.flatnonzero(full.main & (nd["h"] < np.percentile(nd["h"][full.main], 60))); fails = 0; exc = []
+        for _ in range(40):
+            i0, i1 = rng.choice(low, 2); dist, pred = dijkstra(full.graph, directed=True, indices=int(i0), return_predecessors=True)
+            if not np.isfinite(dist[i1]):
+                fails += 1; continue
+            c = int(i1); hs = []
+            while c >= 0:
+                hs.append(nd["h"][c]); c = pred[c]
+            hs = np.array(hs); exc.append(hs.max() - max(hs[0], hs[-1]))
+        exc = np.array(exc); print(f"batch: 40 street-level pairs, {fails} unreachable; rise above both ends median {np.median(exc):.2f} m, p90 {np.percentile(exc, 90):.2f}, max {exc.max():.2f}; routes rising > 2 m: {(exc > 2).sum()}", flush=True)
+        for k_, r_ in enumerate(full.runs[:5]):
+            print(f"   frontier {k_ + 1}: {r_['n']} cells at east {r_['east']:.1f}, north {r_['north']:.1f}, height {r_['h']:.2f}, look towards {r_['bearing']:.0f} deg", flush=True)
+        if a.route:
+            s_, g_ = ([float(v) for v in p.split(",")] for p in a.route.split(":")); path, info = full.plan(s_, g_)
+            if path is None:
+                print(f"route: {info}", flush=True)
+            else:
+                dz = np.diff(path[:, 1]); print(f"route: {info:.1f} m over {len(path)} steps, climbs {dz[dz > 0].sum():.1f} m, ground {path[:, 1].min():.2f}..{path[:, 1].max():.2f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
