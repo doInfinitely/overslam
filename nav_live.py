@@ -128,10 +128,13 @@ def main():
     ap.add_argument("--test", action="store_true", help="at the end: a world from every keyframe, 40 random routes, the --route")
     ap.add_argument("--route", default=None, help="east,north,height:east,north,height to plan at the end")
     ap.add_argument("--dump-ply", default=None, help="write every owned point (with kf) as a .ply slice_view can open")
-    ap.add_argument("--state", default=None, help="write the window's ground, frontier and path here (.npz) after each rebuild")
+    ap.add_argument("--state", default=None, help="write the window's ground, frontier and path here (.npz) after each rebuild (default with --tail: maps/<map>/nav_state.npz, where map_server serves it as /api/nav)")
+    ap.add_argument("--goal", default=None, help="east,north[,height]: plan to this after each rebuild (otherwise maps/<map>/nav_goal.json, which the page sets)")
     ap.add_argument("--voxel", type=float, default=0.25)
     a = ap.parse_args()
     md = Path(a.maps_dir) / a.map; P = np.load(md / "burst_poses.npy").astype(np.float64); n = len(P) if a.max_kf is None else min(len(P), a.max_kf)
+    if a.tail and not a.state:
+        a.state = str(md / "nav_state.npz")
     cam_h = a.cam_h if a.cam_h is not None else G.camera_height(md); W = a.width; H = int(round(W * 9 / 16)); K = G.intrinsics(G.focal_from_fov(a.fov, W), W, H)
     masks = G.load_screen_masks(md / "masks.npz", (H, W)); mask = masks["any"] if masks is not None else np.zeros((H, W), bool)
     print(f"{a.map}: {n} keyframes, {W}x{H}, cam_h {cam_h:.2f}, device {a.device}, HUD mask covers {100 * mask.mean():.0f}%", flush=True)
@@ -148,13 +151,42 @@ def main():
         t3 = time.time(); cw = np.array(cams_world); near = [j for j in range(len(cw)) if np.linalg.norm(cw[j] - C) < a.window + min(a.d_max, 10.0)]     # cameras that can land points in the window
         pts, dh, kf = store.owned_points(near); box = (np.abs(pts[:, 0] - C[0]) <= a.window) & (np.abs(pts[:, 2] - C[2]) <= a.window)
         world = GroundWorld(pts[box], dh[box], params, walked=cw); t_build.append(time.time() - t3); state.update(world=world, last_build=time.time(), since_build=0)
+        path = np.zeros((0, 3), np.float32); note = ""; goal = read_goal()
+        if goal is not None and world.nodes is not None:
+            s_ = world.ground_under(C[0], C[2], C[1]); g_ = world.nodes_at(goal[0], goal[1], goal[2] if len(goal) > 2 else goal_height(world, goal), tol=1.0 if len(goal) < 3 else 0.6)
+            if s_ is None:
+                note = "no ground under the player"
+            elif not g_:
+                note = "the goal is not on known ground"
+            else:
+                res, info = world.plan((C[0], C[2]), (goal[0], goal[1]), start_h=float(world.nodes["h"][s_]), goal_h=float(world.nodes["h"][g_[0]]))
+                if res is None:
+                    note = info
+                else:
+                    path = res.astype(np.float32); dz = np.diff(path[:, 1]); note = f"path {info:.1f} m, climbs {dz[dz > 0].sum():.1f} m"
+            print(f"     goal ({goal[0]:.1f}, {goal[1]:.1f}): {note}", flush=True)
+        state["path"] = path; state["note"] = note
         print(f"  kf {k:4d}: ingest {1000 * np.mean(t_ingest[-a.rebuild_every:]):.0f} ms, ownership {1000 * np.mean(t_own[-a.rebuild_every:]):.0f} ms ({nn} neighbours); window of {len(near)} keyframes: {world.summary()}; built in {t_build[-1]:.1f}s", flush=True)
-        if a.state:
+        if a.state and world.nodes is not None:
             nd = world.nodes; xyz = world.xyz(np.arange(nd["n"])); tmp = a.state + ".tmp.npz"
-            np.savez(tmp, cells=xyz.astype(np.float32), main=world.main, front=world.front, cam=C.astype(np.float32), n_kf=len(cams_world),
-                     runs=np.array([[r["east"], r["north"], r["h"], r["bearing"], r["n"]] for r in world.runs[:20]], np.float32).reshape(-1, 5))
+            np.savez(tmp, cells=xyz.astype(np.float32), main=world.main, front=world.front, cam=C.astype(np.float32), n_kf=len(cams_world), path=path, note=np.array(note),
+                     goal=np.array(goal if goal is not None else [], np.float32), runs=np.array([[r["east"], r["north"], r["h"], r["bearing"], r["n"]] for r in world.runs[:20]], np.float32).reshape(-1, 5))
             Path(tmp).replace(a.state)
         return world
+    def read_goal():
+        """maps/<map>/nav_goal.json: {"east":..,"north":..[,"height":..]} written by the map server for the page, or --goal."""
+        if a.goal:
+            return [float(v) for v in a.goal.split(",")]
+        gp = md / "nav_goal.json"
+        if not gp.exists():
+            return None
+        try:
+            g = json.loads(gp.read_text()); return [float(g["east"]), float(g["north"])] + ([float(g["height"])] if g.get("height") is not None else [])
+        except Exception:
+            return None
+    def goal_height(world, goal):
+        """A goal given without a height: the highest ground layer at that spot (or the player's own height when none)."""
+        c = world.nodes_at(goal[0], goal[1], 1e9, tol=1e9); return float(world.nodes["h"][c[0]]) if c else 0.0
     if a.tail:
         # beside the live mapper: whatever keyframes exist are taken in order as they appear; the world is rebuilt when
         # enough arrived or enough time passed since the last one

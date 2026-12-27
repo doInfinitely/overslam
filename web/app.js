@@ -110,7 +110,7 @@ async function loadModel(version) {
     buildTiles(buf);
     S.modelVersion = +r.headers.get('X-Model-Version') || version;
     toast(`map updated: ${tiles.n.toLocaleString()} tiles`);
-    if (STILL) { clearInterval(pollTimer); frame(performance.now()); document.title = 'ready'; }
+    if (STILL) { clearInterval(pollTimer); await loadNav(); frame(performance.now()); document.title = 'ready'; }
   } catch (e) { console.warn('model', e); }
   finally { S.loadingModel = false; }
 }
@@ -249,6 +249,75 @@ function updateWaypoints(wps) {
   }
 }
 
+// ---------------------------------------------------------------- navigation (nav_live.py through /api/nav)
+const navGroup = new THREE.Group(); root.add(navGroup);
+const NAV = { version: null, cells: null, flags: null, header: null, points: null, front: null, runsGroup: new THREE.Group(), pathLine: null, goalMark: null, show: true, loading: false };
+navGroup.add(NAV.runsGroup);
+function navDispose(o) { if (!o) return; navGroup.remove(o); o.traverse && o.traverse(c => { c.geometry && c.geometry.dispose(); c.material && c.material.dispose && c.material.dispose(); }); }
+function buildNav(buf) {
+  const dv = new DataView(buf); const hl = dv.getUint32(0, true); const hdr = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl))); let off = 4 + hl;
+  const cells = new Float32Array(buf.slice(off, off + hdr.n_cells * 12)); off += hdr.n_cells * 12;
+  const flags = new Uint8Array(buf.slice(off, off + hdr.n_cells)); off += hdr.n_cells;
+  const runs = new Float32Array(buf.slice(off, off + hdr.n_runs * 20)); off += hdr.n_runs * 20;
+  const path = new Float32Array(buf.slice(off, off + hdr.n_path * 12));
+  NAV.header = hdr; NAV.cells = cells; NAV.flags = flags;
+  navDispose(NAV.points); navDispose(NAV.front); navDispose(NAV.pathLine); navDispose(NAV.goalMark);
+  while (NAV.runsGroup.children.length) { const c = NAV.runsGroup.children.pop(); c.traverse(o => { o.geometry && o.geometry.dispose(); }); }
+  // ground cells: the main piece green, the rest grey; drawn a hand above the ground so the tiles do not swallow them
+  const pos = new Float32Array(hdr.n_cells * 3), col = new Float32Array(hdr.n_cells * 3); let nf = 0;
+  for (let i = 0; i < hdr.n_cells; i++) {
+    pos[3 * i] = cells[3 * i]; pos[3 * i + 1] = cells[3 * i + 1] + 0.06; pos[3 * i + 2] = cells[3 * i + 2];
+    const main = flags[i] & 1; col[3 * i] = main ? 0.25 : 0.5; col[3 * i + 1] = main ? 0.85 : 0.5; col[3 * i + 2] = main ? 0.35 : 0.55;
+    if (flags[i] & 2) nf++;
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  NAV.points = new THREE.Points(g, new THREE.PointsMaterial({ size: 0.22, vertexColors: true, sizeAttenuation: true, transparent: true, opacity: 0.8, fog: false, depthWrite: false })); navGroup.add(NAV.points);
+  const fp = new Float32Array(nf * 3); let j = 0;
+  for (let i = 0; i < hdr.n_cells; i++) if (flags[i] & 2) { fp[3 * j] = cells[3 * i]; fp[3 * j + 1] = cells[3 * i + 1] + 0.12; fp[3 * j + 2] = cells[3 * i + 2]; j++; }
+  const gf = new THREE.BufferGeometry(); gf.setAttribute('position', new THREE.BufferAttribute(fp, 3));
+  NAV.front = new THREE.Points(gf, new THREE.PointsMaterial({ color: 0xff40e8, size: 0.3, sizeAttenuation: true, fog: false, depthWrite: false })); navGroup.add(NAV.front);
+  // the biggest frontier runs: a numbered label and a line the way to look
+  for (let r = 0; r < Math.min(hdr.n_runs, 10); r++) {
+    const e = runs[5 * r], n = runs[5 * r + 1], h = runs[5 * r + 2], b = runs[5 * r + 3] * Math.PI / 180;
+    const lab = labelSprite(`${r + 1}`); lab.position.set(e, h + 1.6, n); lab.scale.set(1.2, 0.6, 1); NAV.runsGroup.add(lab);
+    const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(e, h + 0.3, n), new THREE.Vector3(e + 3 * Math.sin(b), h + 0.3, n + 3 * Math.cos(b))]), new THREE.LineBasicMaterial({ color: 0x40f0ff, fog: false }));
+    NAV.runsGroup.add(l);
+  }
+  if (hdr.n_path > 1) {
+    const pts = []; for (let i = 0; i < hdr.n_path; i++) pts.push(new THREE.Vector3(path[3 * i], path[3 * i + 1] + 0.15, path[3 * i + 2]));
+    NAV.pathLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0xffe040, linewidth: 2, fog: false })); navGroup.add(NAV.pathLine);
+  }
+  if (hdr.goal && hdr.goal.length >= 2) {
+    const gy = hdr.goal.length > 2 ? hdr.goal[2] : (hdr.n_path ? path[3 * (hdr.n_path - 1) + 1] : S.mei.y - 1.3);
+    NAV.goalMark = new THREE.Mesh(new THREE.RingGeometry(0.35, 0.5, 32), new THREE.MeshBasicMaterial({ color: 0xffe040, side: THREE.DoubleSide, fog: false }));
+    NAV.goalMark.rotation.x = -Math.PI / 2; NAV.goalMark.position.set(hdr.goal[0], gy + 0.05, hdr.goal[1]); navGroup.add(NAV.goalMark);
+  }
+  navGroup.visible = NAV.show;
+  const list = $('navruns'); if (list) { list.innerHTML = ''; for (let r = 0; r < Math.min(hdr.n_runs, 5); r++) { const li = document.createElement('li'); li.textContent = `${runs[5 * r + 4]} cells at (${runs[5 * r].toFixed(1)}, ${runs[5 * r + 1].toFixed(1)}) look ${runs[5 * r + 3].toFixed(0)}°`; list.appendChild(li); } }
+  if ($('navsec')) { $('navsec').style.display = ''; $('navn').textContent = `${hdr.n_cells.toLocaleString()} cells, ${nf.toLocaleString()} frontier, ${hdr.n_kf} kf`; $('navnote').textContent = hdr.note || (hdr.goal && hdr.goal.length ? 'planning' : 'no goal (N sets one where you look, X clears)'); }
+}
+async function loadNav() {
+  if (NAV.loading) return; NAV.loading = true;
+  try {
+    const r = await fetch('/api/nav' + (NAV.version !== null ? '?v=' + NAV.version : ''), { cache: 'no-store' });
+    if (r.status === 200) { const buf = await r.arrayBuffer(); buildNav(buf); NAV.version = +r.headers.get('X-Nav-Version') || NAV.version; }
+  } catch (e) { console.warn('nav', e); }
+  finally { NAV.loading = false; }
+}
+function toggleNav() { NAV.show = !NAV.show; navGroup.visible = NAV.show; toast(NAV.show ? 'navigation layer on' : 'navigation layer off'); }
+async function setGoal(clear) {
+  if (clear) { await fetch('/api/nav/goal', { method: 'POST', body: '{}' }); toast('goal cleared'); return; }
+  // the goal: where the view's centre meets the model (or the ground cells); the planner answers at its next rebuild
+  const ray = new THREE.Raycaster(); ray.setFromCamera(new THREE.Vector2(0, 0), camera); ray.params.Points.threshold = 0.3;
+  const targets = []; if (tiles && tiles.mesh) targets.push(tiles.mesh); if (NAV.points) targets.push(NAV.points);
+  const hits = ray.intersectObjects(targets, false);
+  if (!hits.length) return toast('nothing under the crosshair');
+  const p = root.worldToLocal(hits[0].point.clone());                     // back to the map frame (east, up, north)
+  await fetch('/api/nav/goal', { method: 'POST', body: JSON.stringify({ east: p.x, north: p.z, height: p.y }) });
+  toast(`goal (${p.x.toFixed(1)}, ${p.z.toFixed(1)})`);
+}
+if (!STILL) setInterval(loadNav, 1500); loadNav();
+
 // ---------------------------------------------------------------- polling
 async function poll() {
   try {
@@ -336,6 +405,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'm') { S.mode = (S.mode + 1) % 4; recolour(); } else if (k === 'f') toggleFog(); else if (k === 'p') togglePath();
   else if (k === 'v') toggleFrame(); else if (k === 'r') toSpawn(); else if (k === 'h') copyPose(); else if (k === '?') $('help').classList.toggle('show');
   else if (k === 'b') { S.cull = !S.cull; material.side = S.cull ? THREE.FrontSide : THREE.DoubleSide; material.needsUpdate = true; toast(S.cull ? 'back faces culled' : 'both faces'); }
+  else if (k === 'n') setGoal(false); else if (k === 'x') setGoal(true); else if (k === 'l') toggleNav();
   else if (/^[0-9]$/.test(k)) jumpKeyframe((parseInt(k) + 9) % 10);
   if (k === ' ') e.preventDefault();
 });
