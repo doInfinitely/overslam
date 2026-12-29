@@ -11,9 +11,9 @@ must be the foreground window.
             not tried in the last --retry-after s);
             a goal is reached within --reach m, abandoned when the planner finds no path for --no-path-after s or
             Mei is stuck (--stuck-after s without moving --stuck-m);
-  following pure pursuit on the planner's path: the point --lookahead m ahead gives the heading, the mouse turns
-            towards it (closed loop on the odometer's yaw), W is held while the heading error is under --go-deg and
-            released over --stop-deg;
+  following pure pursuit on the planner's path: the point --lookahead m ahead gives the heading; the whole heading
+            error is turned in one go (closed loop on the mapper's yaw, judged again after --turn-settle s), W is held
+            while the heading error is under --go-deg and released over --stop-deg;
   stop      F8 (or Ctrl-C) releases every key and exits; --dry only prints the decisions.
 """
 from __future__ import annotations
@@ -114,7 +114,8 @@ def main():
     ap.add_argument("--min-goal", type=float, default=4.0); ap.add_argument("--min-run", type=int, default=10, help="frontier runs smaller than this are not goals"); ap.add_argument("--wander-min", type=float, default=6.0); ap.add_argument("--wander-max", type=float, default=15.0); ap.add_argument("--reach", type=float, default=1.2); ap.add_argument("--retry-after", type=float, default=120.0)
     ap.add_argument("--no-path-after", type=float, default=20.0); ap.add_argument("--stuck-after", type=float, default=3.0); ap.add_argument("--stuck-m", type=float, default=0.3)
     ap.add_argument("--lookahead", type=float, default=1.5); ap.add_argument("--go-deg", type=float, default=35.0); ap.add_argument("--stop-deg", type=float, default=60.0)
-    ap.add_argument("--max-turn-px", type=float, default=250.0, help="mouse pixels per tick at most (10 ticks a second)")
+    ap.add_argument("--deadband-deg", type=float, default=4.0, help="heading errors under this are left alone"); ap.add_argument("--turn-settle", type=float, default=0.7, help="seconds after a turn before the heading is judged again (the mapper's yaw lags the mouse)")
+    ap.add_argument("--chunk-px", type=float, default=800.0, help="a turn is sent in mouse moves of at most this many pixels, back to back")
     ap.add_argument("--turn-sign", type=int, default=0, help="+1 or -1: the sense of the mapper's yaw against the mouse; 0 measures it during the wiggle")
     ap.add_argument("--dry", action="store_true", help="decide and print, send nothing"); ap.add_argument("--max-secs", type=float, default=0.0, help="stop after this long (0: never)")
     a = ap.parse_args()
@@ -126,7 +127,7 @@ def main():
             print(f"calibration not read ({e}); using the default", flush=True)
     k_yaw = k_yaw or 0.00023271
     http = Http(a.server); inp = Inputs(a.dry); nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
-    last_move = (None, 0.0); stuck_until = 0.0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
+    last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
     turn_sign = float(a.turn_sign) if a.turn_sign else 1.0
     print(f"nav_drive: {a.server}, {k_yaw * 1e3:.4f} mrad per mouse px, {'DRY RUN' if a.dry else 'live inputs'}; F8 stops", flush=True)
     try:
@@ -234,12 +235,20 @@ def main():
             P = nav["path"]; d2 = (P[:, 0] - x) ** 2 + (P[:, 2] - z) ** 2; i0 = int(np.argmin(d2)); j = i0
             while j + 1 < len(P) and math.hypot(P[j, 0] - x, P[j, 2] - z) < a.lookahead:
                 j += 1
-            te, tn = float(P[j, 0]), float(P[j, 2]); want = math.atan2(te - x, tn - z); err = wrap(want - yaw)
-            px = turn_sign * max(-a.max_turn_px, min(a.max_turn_px, err / k_yaw)); inp.look(px, 0)
+            te, tn = float(P[j, 0]), float(P[j, 2]); want = math.atan2(te - x, tn - z); err = wrap(want - yaw); px = 0.0
+            # the turn in one go: the whole heading error as mouse pixels (sent in chunks, no pause), then no more turning
+            # until the mapper's yaw has had --turn-settle s to catch up; under --deadband-deg nothing is sent
+            if abs(err) > math.radians(a.deadband_deg) and tick >= turn_until:
+                px = turn_sign * err / k_yaw; left = px
+                while abs(left) > 0.5:
+                    step = max(-a.chunk_px, min(a.chunk_px, left)); inp.look(step, 0); left -= step
+                turn_until = tick + a.turn_settle
+                if abs(err) > math.radians(a.go_deg):
+                    inp.hold("w", False)
             going = "w" in inp.held
             if abs(err) < math.radians(a.go_deg):
                 going = True
-            elif abs(err) > math.radians(a.stop_deg):
+            elif abs(err) > math.radians(a.stop_deg) and tick >= turn_until:
                 going = False
             if tick < stuck_until:
                 going = False
@@ -252,7 +261,7 @@ def main():
                     print(f"stuck at ({x:.1f}, {z:.1f}); backing off and giving up ({goal[0]:.1f}, {goal[1]:.1f})", flush=True)
                     inp.hold("w", False)
                     if not a.dry:
-                        inp.hold("s", True); time.sleep(0.6); inp.hold("s", False); inp.look(60 / math.degrees(k_yaw) if False else math.radians(60) / k_yaw, 0)
+                        inp.hold("s", True); time.sleep(0.6); inp.hold("s", False); inp.look(turn_sign * math.radians(60) / k_yaw, 0); turn_until = time.time() + a.turn_settle
                     tried[tuple(goal)] = tick; goal = None; last_move = (None, 0.0); stuck_until = tick + 1.0; continue
             else:
                 last_move = (None, 0.0)
