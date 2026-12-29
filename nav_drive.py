@@ -18,6 +18,8 @@ must be the foreground window.
             closing speed: W is released the instant the clearance now, or --horizon s ahead, falls under --bumper-m or
             the time to collision under --ttc; W is pulsed at half duty within --slow-m; after a stop the goal is kept
             through one rebuild (the new keyframes put the wall into the ground model) and given up at a second wall;
+  off map   when the planner has no ground under the player, or the pose is --off-map-m from any known cell (a wall
+            took the odometry), she heads straight for the nearest known cell, bumper on, and the goal is asked again;
   stop      F8 (or Ctrl-C) releases every key and exits; --dry only prints the decisions.
 """
 from __future__ import annotations
@@ -196,6 +198,7 @@ def main():
     ap.add_argument("--bumper-m", type=float, default=1.2, help="the bumper trips when the clearance straight ahead at body height, now or --horizon s ahead, is under this (0: no bumper)")
     ap.add_argument("--bumper-deg", type=float, default=18.0, help="half-width of the bumper's box about the view's centre"); ap.add_argument("--bumper-width", type=int, default=320, help="DepthAnything width for the bumper (speed)")
     ap.add_argument("--horizon", type=float, default=0.3, help="the bumper predicts the clearance this far ahead from the closing speed"); ap.add_argument("--ttc", type=float, default=0.5, help="the bumper trips under this time to collision (s)")
+    ap.add_argument("--off-map-m", type=float, default=1.5, help="the pose farther than this from any known cell of the main piece counts as off the map: head back to it")
     ap.add_argument("--slow-m", type=float, default=3.5, help="W is pulsed at half duty while anything is nearer than this ahead"); ap.add_argument("--rebuild-wait", type=float, default=4.0, help="after a bumper stop, wait this long for the planner to route around the wall")
     ap.add_argument("--deadband-deg", type=float, default=4.0, help="heading errors under this are left alone"); ap.add_argument("--turn-settle", type=float, default=0.7, help="seconds after a turn before the heading is judged again (the mapper's yaw lags the mouse)")
     ap.add_argument("--chunk-px", type=float, default=800.0, help="a turn is sent in mouse moves of at most this many pixels, back to back")
@@ -283,6 +286,37 @@ def main():
                     print(f"waiting for the planner's first world ({n_kf} keyframes)", flush=True); last_log = tick
                 time.sleep(0.5); continue
             hdr = nav["hdr"]; note = hdr.get("note", ""); have_path = note.startswith("path") and len(nav["path"]) >= 2
+            # ---- off the map: the pose has drifted off the known ground (a wall took the odometry), the planner has no start.
+            # Head straight for the nearest known cell of the main piece, bumper on, then ask for the plan again
+            cells = nav["cells"]; main = (nav["flags"] & 1) > 0
+            if main.any():
+                dmain = np.hypot(cells[:, 0] - x, cells[:, 2] - z); dmain[~main] = 1e9; jn = int(np.argmin(dmain)); d_known = float(dmain[jn])
+            else:
+                d_known = 1e9; jn = None
+            off_map = note.startswith("no ground under the player") or (d_known > a.off_map_m and d_known < 1e8)
+            if off_map and jn is not None and d_known < 20.0:
+                te, tn = float(cells[jn, 0]), float(cells[jn, 2]); want = math.atan2(te - x, tn - z); err = wrap(want - yaw); px = 0.0
+                if abs(err) > math.radians(a.deadband_deg) and tick >= turn_until:
+                    px = turn_sign * err / k_yaw; left = px
+                    while abs(left) > 0.5:
+                        step = max(-a.chunk_px, min(a.chunk_px, left)); inp.look(step, 0); left -= step
+                    turn_until = tick + a.turn_settle
+                going = abs(err) < math.radians(a.go_deg) and tick >= turn_until and tick >= stuck_until
+                if bumper is not None:
+                    bumper.armed = going
+                    if bumper.tripped:
+                        bumper.tripped = False; bumper.armed = False; inp.hold("w", False)
+                        if not a.dry:
+                            inp.hold("s", True); time.sleep(0.3); inp.hold("s", False)
+                        stuck_until = tick + 1.0; going = False
+                    elif ahead is not None and ahead < a.slow_m and going:
+                        going = (ticks % 2 == 0)
+                inp.hold("w", going)
+                if d_known < 0.7 and goal is not None:
+                    http.post_goal(dict(east=goal[0], north=goal[1])); goal_set_t = tick                # back on the map: the plan again
+                if tick - last_log > 1.0:
+                    print(f"off the map at ({x:.1f}, {z:.1f}): nearest known ground {d_known:.1f} m away, heading off {math.degrees(err):+.0f} deg, {'W' if going else '-'}, ahead {('%.1f m' % ahead) if ahead is not None else '?'}", flush=True); last_log = tick
+                ticks += 1; time.sleep(max(0.0, 0.1 - (time.time() - tick))); continue
             # ---- goals
             d_goal = math.hypot(goal[0] - x, goal[1] - z) if goal else None
             if goal is not None and d_goal is not None and d_goal < a.reach:
