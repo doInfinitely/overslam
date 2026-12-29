@@ -89,6 +89,7 @@ function buildTiles(buf) {
   mesh.frustumCulled = false;
   if (tiles) { root.remove(tiles.mesh); tiles.geo.dispose(); }
   t.mesh = mesh; tiles = t; root.add(mesh);
+  if (typeof PTS !== 'undefined' && PTS.obj && PTS.preferred) mesh.visible = false;      // a reloaded plane world stays hidden behind the points
   S.meta = meta;
   updateCameras(meta);
   $('model').textContent = `${n.toLocaleString()} tiles · ${meta.n_surfaces} surfaces · ${meta.n_keyframes} keyframes`;
@@ -110,7 +111,7 @@ async function loadModel(version) {
     buildTiles(buf);
     S.modelVersion = +r.headers.get('X-Model-Version') || version;
     toast(`map updated: ${tiles.n.toLocaleString()} tiles`);
-    if (STILL) { clearInterval(pollTimer); await loadNav(); frame(performance.now()); document.title = 'ready'; }
+    if (STILL) { clearInterval(pollTimer); await loadNav(); await loadPoints(); frame(performance.now()); document.title = 'ready'; }
   } catch (e) { console.warn('model', e); }
   finally { S.loadingModel = false; }
 }
@@ -296,6 +297,37 @@ function buildNav(buf) {
   const list = $('navruns'); if (list) { list.innerHTML = ''; for (let r = 0; r < Math.min(hdr.n_runs, 5); r++) { const li = document.createElement('li'); li.textContent = `${runs[5 * r + 4]} cells at (${runs[5 * r].toFixed(1)}, ${runs[5 * r + 1].toFixed(1)}) look ${runs[5 * r + 3].toFixed(0)}°`; list.appendChild(li); } }
   if ($('navsec')) { $('navsec').style.display = ''; $('navn').textContent = `${hdr.n_cells.toLocaleString()} cells, ${nf.toLocaleString()} frontier, ${hdr.n_kf} kf`; $('navnote').textContent = hdr.note || (hdr.goal && hdr.goal.length ? 'planning' : 'no goal (N sets one where you look, X clears)'); }
 }
+// ---------------------------------------------------------------- the owned-points world (nav_live through /api/points)
+const PTS = { version: null, obj: null, n: 0, show: true, loading: false, preferred: true };
+function buildPoints(buf) {
+  const dv = new DataView(buf); const hl = dv.getUint32(0, true); const hdr = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl))); let off = 4 + hl;
+  const q = new Int16Array(buf.slice(off, off + hdr.n * 6)); off += hdr.n * 6; const col = new Uint8Array(buf.slice(off, off + hdr.n * 3));
+  const pos = new Float32Array(hdr.n * 3), c = new Float32Array(hdr.n * 3);
+  for (let i = 0; i < hdr.n * 3; i++) { pos[i] = q[i] / 100 + hdr.origin[i % 3]; c[i] = col[i] / 255; }
+  if (PTS.obj) { root.remove(PTS.obj); PTS.obj.geometry.dispose(); PTS.obj.material.dispose(); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(c, 3));
+  PTS.obj = new THREE.Points(g, new THREE.PointsMaterial({ size: 0.16, vertexColors: true, sizeAttenuation: true })); PTS.obj.visible = PTS.show; root.add(PTS.obj); PTS.n = hdr.n;
+  if (tiles && tiles.mesh && PTS.preferred) tiles.mesh.visible = false;                 // the owned points are the world; the planes stay a key away
+  const el = $('points'); if (el) el.textContent = `${hdr.n.toLocaleString()} cells from ${hdr.n_kf} kf`;
+}
+async function loadPoints() {
+  if (PTS.loading) return; PTS.loading = true;
+  try {
+    const r = await fetch('/api/points' + (PTS.version !== null ? '?v=' + PTS.version : ''), { cache: 'no-store' });
+    if (r.status === 200) { const buf = await r.arrayBuffer(); buildPoints(buf); PTS.version = +r.headers.get('X-Points-Version') || PTS.version; }
+  } catch (e) { console.warn('points', e); }
+  finally { PTS.loading = false; }
+}
+function togglePoints() {
+  // K cycles: points only -> planes only -> both
+  const havePts = !!PTS.obj, haveTiles = !!(tiles && tiles.mesh);
+  if (!havePts) { toast('no owned points yet (nav_live writes them)'); return; }
+  const state = (PTS.show ? 1 : 0) + ((haveTiles && tiles.mesh.visible) ? 2 : 0); const next = state === 1 ? 2 : state === 2 ? 3 : 1;
+  PTS.show = !!(next & 1); PTS.preferred = PTS.show && !(next & 2); PTS.obj.visible = PTS.show; if (haveTiles) tiles.mesh.visible = !!(next & 2);
+  toast(next === 1 ? 'owned points' : next === 2 ? 'plane world' : 'points over planes');
+}
+if (!STILL) setInterval(loadPoints, 2000); loadPoints();
+
 async function loadNav() {
   if (NAV.loading) return; NAV.loading = true;
   try {
@@ -405,7 +437,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'm') { S.mode = (S.mode + 1) % 4; recolour(); } else if (k === 'f') toggleFog(); else if (k === 'p') togglePath();
   else if (k === 'v') toggleFrame(); else if (k === 'r') toSpawn(); else if (k === 'h') copyPose(); else if (k === '?') $('help').classList.toggle('show');
   else if (k === 'b') { S.cull = !S.cull; material.side = S.cull ? THREE.FrontSide : THREE.DoubleSide; material.needsUpdate = true; toast(S.cull ? 'back faces culled' : 'both faces'); }
-  else if (k === 'n') setGoal(false); else if (k === 'x') setGoal(true); else if (k === 'l') toggleNav();
+  else if (k === 'n') setGoal(false); else if (k === 'x') setGoal(true); else if (k === 'l') toggleNav(); else if (k === 'k') togglePoints();
   else if (/^[0-9]$/.test(k)) jumpKeyframe((parseInt(k) + 9) % 10);
   if (k === ' ') e.preventDefault();
 });

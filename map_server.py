@@ -22,6 +22,7 @@ rewrites it, and the page picks the new version up on its next poll.
   GET /api/waypoints    maps/<map>/waypoints.json when present (the planner's queue, later)
   GET /api/nav          nav_live's ground, frontier, runs and path (maps/<map>/nav_state.npz): gzip'd binary, 304 on ?v=<version>
   GET/POST /api/nav/goal  the planner's goal (maps/<map>/nav_goal.json): POST {"east","north"[,"height"]} sets it, {} clears it
+  GET /api/points       the owned-points world around the player (maps/<map>/nav_points.npz from nav_live): gzip'd binary, 304 on ?v=
   live_map.py only (planes_remote.py's protocol):
   GET /api/work/claim?worker=NAME      the next keyframe needing planes (204 when none)
   GET /api/work/file?path=frames/burst_0012/depth.npz   a map file the worker needs
@@ -242,6 +243,29 @@ class NavFile:
             print(f"nav state: {e!r}", flush=True)
 
 
+class PointsFile:
+    """maps/<map>/nav_points.npz -> gzip'd blob: u32 header length, header json (n, origin, version, cam, n_kf), then
+    int16 positions in cm relative to the origin (N x east, up, north) and u8 colours (N x 3)."""
+
+    def __init__(self, md: Path):
+        self.path = Path(md) / "nav_points.npz"; self._mtime = None; self._size = None; self.blob = None; self.version = 0
+
+    def refresh(self):
+        if not self.path.exists():
+            return
+        st = self.path.stat()
+        if self._mtime is not None and st.st_mtime == self._mtime and st.st_size == self._size:
+            return
+        try:
+            z = np.load(self.path); pos = z["pos"].astype(np.float32); col = z["col"].astype(np.uint8)
+            origin = pos.mean(0) if len(pos) else np.zeros(3, np.float32); q = np.clip(np.round((pos - origin) * 100), -32000, 32000).astype(np.int16)
+            hdr = dict(n=int(len(pos)), origin=[float(v) for v in origin], cam=z["cam"].tolist(), n_kf=int(z["n_kf"]), version=int(st.st_mtime * 10) % 2_000_000_000)
+            hj = json.dumps(hdr).encode(); raw = struct.pack("<I", len(hj)) + hj + q.tobytes() + col.tobytes()
+            self.blob = gzip.compress(raw, compresslevel=3); self.version = hdr["version"]; self._mtime, self._size = st.st_mtime, st.st_size
+        except Exception as e:
+            print(f"points file: {e!r}", flush=True)
+
+
 def waypoints_of(md: Path):
     p = Path(md) / "waypoints.json"
     if p.exists():
@@ -258,7 +282,7 @@ class MapHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, addr, world: WorldFile, state, map_name: str):
         super().__init__(addr, Handler)
-        self.world = world; self.state = state; self.map_name = map_name; self.started = time.time(); self.nav = NavFile(world.md)
+        self.world = world; self.state = state; self.map_name = map_name; self.started = time.time(); self.nav = NavFile(world.md); self.points = PointsFile(world.md)
 
 
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -340,6 +364,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/nav/goal":
             gp = Path(srv.world.md) / "nav_goal.json"
             return self._json(json.loads(gp.read_text()) if gp.exists() else {})
+        if path == "/api/points":
+            pf = srv.points; pf.refresh()
+            if pf.blob is None:
+                return self._send(204, b"", "application/octet-stream")
+            if q.get("v", [""])[0] == str(pf.version):
+                return self._send(304, b"", "application/octet-stream")
+            return self._send(200, pf.blob, "application/octet-stream", {"Content-Encoding": "gzip", "X-Points-Version": str(pf.version)})
         if path.startswith("/api/work/") and hasattr(srv.state, "work_claim"):
             if path == "/api/work/claim":
                 job = srv.state.work_claim(q.get("worker", ["?"])[0])

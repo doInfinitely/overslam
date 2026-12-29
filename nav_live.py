@@ -37,7 +37,7 @@ class KeyframeStore:
     def __init__(self, K, W, H, device, reach=20.0, margin=0.01, tol=0.03, abs_tol=0.04, max_neighbours=48):
         self.K = K; self.W = W; self.H = H; self.dev = device; self.reach = reach; self.margin = margin; self.tol = tol; self.abs_tol = abs_tol; self.max_neighbours = max_neighbours
         Ki = np.linalg.inv(K); vv, uu = np.mgrid[0:H, 0:W]; self.rays = torch.tensor((np.stack([uu, vv, np.ones_like(uu)], -1) @ Ki.T).astype(np.float32), device=device)
-        self.depth = []; self.best = []; self.cams = []; self.R = []; self.n_px = []
+        self.depth = []; self.best = []; self.cams = []; self.R = []; self.n_px = []; self.colour = []
 
     def _points(self, k):
         d = self.depth[k].float(); Xc = self.rays * d[..., None]; return Xc @ self.R[k] + self.cams[k], Xc.norm(dim=-1), torch.isfinite(d)
@@ -60,9 +60,10 @@ class KeyframeStore:
         dev = torch.where(has, ((Xw - Xs) * n_).sum(-1).abs(), (dj - z).abs())
         return inside & torch.isfinite(dj) & (dev < self.tol * z + self.abs_tol), (Xw - self.cams[j]).norm(dim=-1)
 
-    def add(self, depth_np, C, R_w2c):
+    def add(self, depth_np, C, R_w2c, colour_np=None):
         """A new keyframe: its own best from the neighbours, and the neighbours' best from it."""
         k = len(self.depth); self.depth.append(torch.tensor(depth_np, dtype=torch.float16, device=self.dev)); self.cams.append(torch.tensor(C, dtype=torch.float32, device=self.dev))
+        self.colour.append(torch.tensor(colour_np, dtype=torch.uint8, device=self.dev) if colour_np is not None else None)
         self.R.append(torch.tensor(R_w2c, dtype=torch.float32, device=self.dev)); Xw, dist, fin = self._points(k); self.n_px.append(int(fin.sum()))
         best = dist.clone(); nk = self._normals(k)
         if k:
@@ -81,6 +82,26 @@ class KeyframeStore:
 
     def owned(self, k):
         Xw, dist, fin = self._points(k); return fin & (self.best[k].float() >= (1.0 - self.margin) * dist), Xw
+
+    def pooled_points(self, ks, res=0.12, box=None):
+        """The owned points of these keyframes pooled on a res grid: mean position and colour per cell, as numpy."""
+        sums = None
+        for k in ks:
+            own, Xw = self.owned(k); pts = Xw[own]
+            if box is not None:
+                inb = (pts[:, 0] - box[0]).abs() <= box[2]; inb &= (pts[:, 2] - box[1]).abs() <= box[2]; pts = pts[inb]
+            else:
+                inb = None
+            col = self.colour[k][own][inb] if (self.colour[k] is not None and inb is not None) else (self.colour[k][own] if self.colour[k] is not None else torch.full((len(pts), 3), 160, dtype=torch.uint8, device=self.dev))
+            key = (torch.floor(pts / res).long() + (1 << 19)); key = (key[:, 0] << 40) | (key[:, 1] << 20) | key[:, 2]
+            cur = torch.cat([pts, col.float(), torch.ones((len(pts), 1), device=self.dev)], 1)
+            sums = cur if sums is None else torch.cat([sums, cur]); keys = key if sums is cur else torch.cat([keys, key])
+            if len(sums) > 6_000_000:                                                            # pool as we go to bound memory
+                uk, inv = torch.unique(keys, return_inverse=True); acc = torch.zeros((len(uk), 7), device=self.dev).index_add_(0, inv, sums); sums, keys = acc, uk
+        if sums is None or not len(sums):
+            return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8)
+        uk, inv = torch.unique(keys, return_inverse=True); acc = torch.zeros((len(uk), 7), device=self.dev).index_add_(0, inv, sums)
+        n_ = acc[:, 6:7]; pos = (acc[:, :3] / n_).cpu().numpy().astype(np.float32); col = (acc[:, 3:6] / n_).clamp(0, 255).cpu().numpy().astype(np.uint8); return pos, col
 
     def owned_points(self, ks):
         """Owned points of these keyframes as numpy (N,3) east/up/north, with the owner's height above each, and the keyframe index."""
@@ -129,6 +150,7 @@ def main():
     ap.add_argument("--route", default=None, help="east,north,height:east,north,height to plan at the end")
     ap.add_argument("--dump-ply", default=None, help="write every owned point (with kf) as a .ply slice_view can open")
     ap.add_argument("--state", default=None, help="write the window's ground, frontier and path here (.npz) after each rebuild (default with --tail: maps/<map>/nav_state.npz, where map_server serves it as /api/nav)")
+    ap.add_argument("--points-res", type=float, default=0.12, help="with --state: also write the window's owned points pooled at this resolution (m) for the viewer (maps/<map>/nav_points.npz; 0: off)")
     ap.add_argument("--goal", default=None, help="east,north[,height]: plan to this after each rebuild (otherwise maps/<map>/nav_goal.json, which the page sets)")
     ap.add_argument("--voxel", type=float, default=0.25)
     a = ap.parse_args()
@@ -145,8 +167,9 @@ def main():
     cams_world = []; t_ingest = []; t_own = []; t_build = []; srcs = {}; state = dict(world=None, last_build=0.0, since_build=0, done=set())
     def ingest(b, pose):
         t0 = time.time(); C = np.array([pose[0], cam_h + pose[1], pose[2]]); R = rot_world_to_cam(float(pose[3]), float(pose[4]))
-        dep, src = metric_depth(md, b, K, W, H, cam_h, pose, mask, a.d_max, fit_cache); srcs[src] = srcs.get(src, 0) + 1; t1 = time.time()
-        k, nn = store.add(dep, C, R); cams_world.append(C); t_ingest.append(t1 - t0); t_own.append(time.time() - t1); state["since_build"] += 1; state["done"].add(b); return k, nn, C
+        dep, src = metric_depth(md, b, K, W, H, cam_h, pose, mask, a.d_max, fit_cache); srcs[src] = srcs.get(src, 0) + 1
+        img = cv2.imread(str(md / "frames" / f"burst_{b:04d}" / "f00.jpg")); colour = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)[..., ::-1].copy() if img is not None else None; t1 = time.time()
+        k, nn = store.add(dep, C, R, colour); cams_world.append(C); t_ingest.append(t1 - t0); t_own.append(time.time() - t1); state["since_build"] += 1; state["done"].add(b); return k, nn, C
     def rebuild(k, nn, C):
         t3 = time.time(); cw = np.array(cams_world); near = [j for j in range(len(cw)) if np.linalg.norm(cw[j] - C) < a.window + min(a.d_max, 10.0)]     # cameras that can land points in the window
         pts, dh, kf = store.owned_points(near); box = (np.abs(pts[:, 0] - C[0]) <= a.window) & (np.abs(pts[:, 2] - C[2]) <= a.window)
@@ -167,6 +190,9 @@ def main():
             print(f"     goal ({goal[0]:.1f}, {goal[1]:.1f}): {note}", flush=True)
         state["path"] = path; state["note"] = note
         print(f"  kf {k:4d}: ingest {1000 * np.mean(t_ingest[-a.rebuild_every:]):.0f} ms, ownership {1000 * np.mean(t_own[-a.rebuild_every:]):.0f} ms ({nn} neighbours); window of {len(near)} keyframes: {world.summary()}; built in {t_build[-1]:.1f}s", flush=True)
+        if a.state and a.points_res > 0:
+            t4 = time.time(); pos, col = store.pooled_points(near, res=a.points_res, box=(float(C[0]), float(C[2]), a.window)); ptmp = str(Path(a.state).with_name("nav_points.tmp.npz")); pfin = str(Path(a.state).with_name("nav_points.npz"))
+            np.savez(ptmp, pos=pos, col=col, cam=C.astype(np.float32), n_kf=len(cams_world)); Path(ptmp).replace(pfin); print(f"     points: {len(pos):,} cells of {a.points_res:.2f} m for the viewer in {time.time() - t4:.1f}s", flush=True)
         if a.state and world.nodes is not None:
             nd = world.nodes; xyz = world.xyz(np.arange(nd["n"])); tmp = a.state + ".tmp.npz"
             np.savez(tmp, cells=xyz.astype(np.float32), main=world.main, front=world.front, cam=C.astype(np.float32), n_kf=len(cams_world), path=path, note=np.array(note),
