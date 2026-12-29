@@ -2,7 +2,7 @@
 
 Runs on the game box beside live_map.py (its map server at --server) and nav_live.py --tail (the planner).  Reads
 Mei's pose from /api/state, the planner's ground, frontier runs and path from /api/nav, and sets goals through
-/api/nav/goal.  Sends only W, A, S, D and relative mouse moves (pydirectinput, as mei_cartographer does); the game
+/api/nav/goal.  Sends only W, A, D and relative mouse moves (never S: she turns and goes forward) (pydirectinput, as mei_cartographer does); the game
 must be the foreground window.
 
   wiggle    once at the start: rapid A-D taps on the spot with a --wiggle-deg look left and right, so the mapper
@@ -79,7 +79,7 @@ class Http:
 
 class Inputs:
     """W A S D and the mouse, nothing else."""
-    ALLOWED = ("w", "a", "s", "d")
+    ALLOWED = ("w", "a", "d")
 
     def __init__(self, dry):
         self.dry = dry; self.held = set()
@@ -119,7 +119,7 @@ class Bumper:
         masks = G.load_screen_masks(f"{md}/masks.npz" if md else None, (self.H, self.W)); self.mask = masks["any"] if masks is not None else np.zeros((self.H, self.W), bool)
         half = int(round(math.tan(math.radians(box_deg)) * self.K[0, 0])); self.cols = (self.W // 2 - half, self.W // 2 + half); self.d_ref = d_ref
         self.stop_m = stop_m; self.horizon = horizon; self.ttc_s = ttc_s
-        self.clear = None; self.speed = 0.0; self.ttc = None; self.t = 0.0; self.pitch = 0.0; self.fit = None; self.n = 0; self.err = ""; self.hist = []; self.tripped = False; self.armed = False; self.ms = 0.0
+        self.clear = None; self.speed = 0.0; self.ttc = None; self.t = 0.0; self.pitch = 0.0; self.fit = None; self.fit_pending = 0; self.n = 0; self.err = ""; self.hist = []; self.tripped = False; self.armed = False; self.ms = 0.0; self.hits = 0
         self.sct = None
         try:
             import mss
@@ -140,7 +140,16 @@ class Bumper:
         G = self.G; frame = cv2.resize(bgr, (self.W, self.H), interpolation=cv2.INTER_AREA); raw = self.da.raw(frame)
         fit = G.fit_floor_disparity(raw, self.K, cam_h=self.cam_h, step=1, pitch=pitch, min_pts=60)
         if fit is not None and fit["frac"] >= 0.3:
-            self.fit = (fit["a"], fit["b"])
+            # the floor line jitters frame to frame and the metres with it: a slow average, and a jump of more than 30% in
+            # the scale is taken only when it persists
+            if self.fit is None:
+                self.fit = (fit["a"], fit["b"]); self.fit_pending = 0
+            elif abs(fit["a"] - self.fit[0]) > 0.3 * self.fit[0]:
+                self.fit_pending += 1
+                if self.fit_pending >= 4:
+                    self.fit = (fit["a"], fit["b"]); self.fit_pending = 0
+            else:
+                self.fit = (0.8 * self.fit[0] + 0.2 * fit["a"], 0.8 * self.fit[1] + 0.2 * fit["b"]); self.fit_pending = 0
         if self.fit is None:
             return None
         z = G.da_to_metric(raw, self.fit[0], self.fit[1], d_min=0.2, d_max=30.0)
@@ -162,16 +171,22 @@ class Bumper:
                 c = self.clearance(bgr, self.pitch); t1 = time.time(); self.n += 1; self.ms = 0.8 * self.ms + 0.2 * (t1 - t0) * 1000 if self.ms else (t1 - t0) * 1000
                 if c is None:
                     continue
-                self.hist.append((t1, c)); self.hist = [h for h in self.hist if t1 - h[0] <= 0.5]; self.clear = c; self.t = t1
+                # a reading that implies closing faster than Mei can walk is noise: kept out of the history
+                if self.hist and (self.hist[-1][1] - c) / max(1e-3, t1 - self.hist[-1][0]) > 8.0:
+                    self.n_out = getattr(self, "n_out", 0) + 1; continue
+                self.hist.append((t1, c)); self.hist = [h for h in self.hist if t1 - h[0] <= 0.5]; self.t = t1
+                c_med = float(np.median([h[1] for h in self.hist[-3:]])); self.clear = c_med
                 # closing speed from the last half second (a line through the history), the clearance predicted --horizon
-                # ahead, the time to collision; trip on any of them while the driver is walking
+                # ahead, the time to collision; two consecutive readings in the red trip it while the driver is walking
                 if len(self.hist) >= 3:
-                    ts = np.array([h[0] for h in self.hist]); cs = np.array([h[1] for h in self.hist]); slope = np.polyfit(ts - ts[0], cs, 1)[0]; self.speed = -slope
+                    ts = np.array([h[0] for h in self.hist]); cs = np.array([h[1] for h in self.hist]); slope = np.polyfit(ts - ts[0], cs, 1)[0]; self.speed = max(0.0, min(8.0, -slope))
                 else:
                     self.speed = 0.0
-                self.ttc = (c / self.speed) if self.speed > 0.5 else None
-                pred = c - max(self.speed, 0.0) * self.horizon
-                if self.armed and (c < self.stop_m or pred < self.stop_m or (self.ttc is not None and self.ttc < self.ttc_s)):
+                self.ttc = (c_med / self.speed) if self.speed > 0.5 else None
+                pred = c_med - self.speed * self.horizon
+                red = c_med < self.stop_m or pred < self.stop_m or (self.ttc is not None and self.ttc < self.ttc_s)
+                self.hits = self.hits + 1 if red else 0
+                if self.armed and self.hits >= 2:
                     if not self.tripped:
                         self.inp.hold("w", False)                                        # now, not at the next tick
                     self.tripped = True
@@ -213,7 +228,7 @@ def main():
             print(f"calibration not read ({e}); using the default", flush=True)
     k_yaw = k_yaw or 0.00023271
     http = Http(a.server); inp = Inputs(a.dry); bumper = Bumper(http, inp, (a.maps_dir.rstrip("\\/") + ("\\" if "\\" in a.maps_dir or ":" in a.maps_dir else "/") + a.map) if a.map else None, width=a.bumper_width, box_deg=a.bumper_deg, d_ref=a.bumper_m + 0.4, stop_m=a.bumper_m, horizon=a.horizon, ttc_s=a.ttc) if a.bumper_m > 0 else None; nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
-    last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; bumped = 0; trips = {}; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
+    last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; bumped = 0; trips = {}; n_ticks = 0; t_state = 0.0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
     turn_sign = float(a.turn_sign) if a.turn_sign else 1.0
     print(f"nav_drive: {a.server}, {k_yaw * 1e3:.4f} mrad per mouse px, {'DRY RUN' if a.dry else 'live inputs'}; F8 stops", flush=True)
     try:
@@ -222,7 +237,7 @@ def main():
                 print("stop", flush=True); break
             tick = time.time()
             try:
-                st = http.get_json("/api/state")
+                st = http.get_json("/api/state"); t_state = max(t_state, time.time() - tick); n_ticks += 1
             except Exception as e:
                 inp.release_all(); print(f"no state ({e})", flush=True); time.sleep(1.0); continue
             pose = st.get("pose", {}); status = st.get("status", {}); n_kf = int(status.get("keyframes", 0) or 0)
@@ -307,7 +322,7 @@ def main():
                     if bumper.tripped:
                         bumper.tripped = False; bumper.armed = False; inp.hold("w", False)
                         if not a.dry:
-                            inp.hold("s", True); time.sleep(0.3); inp.hold("s", False)
+                            inp.look(turn_sign * math.radians(45) / k_yaw, 0); turn_until = tick + a.turn_settle
                         stuck_until = tick + 1.0; going = False
                     elif ahead is not None and ahead < a.slow_m and going:
                         going = (ticks % 2 == 0)
@@ -377,9 +392,7 @@ def main():
                 if bumper.tripped:
                     # the bumper stopped her: a step back so the wall sits at a distance DepthAnything handles, then the goal is
                     # kept through one rebuild (the keyframes just taken put that wall into the ground model); a second trip gives it up
-                    print(f"wall ahead: {bumper.clear:.1f} m closing at {bumper.speed:.1f} m/s; stopped", flush=True); bumper.tripped = False; bumper.armed = False
-                    if not a.dry:
-                        inp.hold("w", False); inp.hold("s", True); time.sleep(0.35); inp.hold("s", False)
+                    print(f"wall ahead: {bumper.clear:.1f} m closing at {bumper.speed:.1f} m/s; stopped", flush=True); bumper.tripped = False; bumper.armed = False; inp.hold("w", False)
                     trips[tuple(goal)] = trips.get(tuple(goal), 0) + 1
                     if trips[tuple(goal)] >= 2:
                         print(f"second wall on the way to ({goal[0]:.1f}, {goal[1]:.1f}); giving it up", flush=True)
@@ -395,15 +408,15 @@ def main():
                 if last_move[0] is None or math.hypot(x - last_move[0][0], z - last_move[0][1]) > a.stuck_m:
                     last_move = ((x, z), tick)
                 elif tick - last_move[1] > a.stuck_after:
-                    print(f"blocked at ({x:.1f}, {z:.1f}); backing off and giving up ({goal[0]:.1f}, {goal[1]:.1f})", flush=True)
+                    print(f"blocked at ({x:.1f}, {z:.1f}); turning away and giving up ({goal[0]:.1f}, {goal[1]:.1f})", flush=True)
                     inp.hold("w", False)
                     if not a.dry:
-                        inp.hold("s", True); time.sleep(0.6); inp.hold("s", False); inp.look(turn_sign * math.radians(60) / k_yaw, 0); turn_until = time.time() + a.turn_settle
+                        inp.look(turn_sign * math.radians(60) / k_yaw, 0); turn_until = time.time() + a.turn_settle
                     tried[tuple(goal)] = tick; goal = None; last_move = (None, 0.0); stuck_until = tick + 1.0; continue
             elif not going:
                 last_move = (None, 0.0)
             if tick - last_log > 1.0:
-                print(f"at ({x:.1f}, {z:.1f}) yaw {math.degrees(yaw):.0f}, goal {d_goal:.1f} m, path {len(P)} pts, heading off {math.degrees(err):+.0f} deg, {'W' if going else '-'}{' turn %+d px' % px if abs(px) > 5 else ''}, ahead {('%.1f m' % ahead) if ahead is not None else '?'}{(' closing %.1f m/s' % bumper.speed) if bumper is not None and bumper.speed > 0.5 else ''}{(' bumper %.0f ms' % bumper.ms) if bumper is not None else ''}{(' (' + bumper.err[:50] + ')') if bumper is not None and bumper.err and bumper.n == 0 else ''}; {ticks / max(1e-6, tick - t_ticks):.0f} ticks/s", flush=True); last_log = tick; ticks = 0; t_ticks = tick
+                print(f"at ({x:.1f}, {z:.1f}) yaw {math.degrees(yaw):.0f}, goal {d_goal:.1f} m, path {len(P)} pts, heading off {math.degrees(err):+.0f} deg, {'W' if going else '-'}{' turn %+d px' % px if abs(px) > 5 else ''}, ahead {('%.1f m' % ahead) if ahead is not None else '?'}{(' closing %.1f m/s' % bumper.speed) if bumper is not None and bumper.speed > 0.5 else ''}{(' bumper %.0f ms' % bumper.ms) if bumper is not None else ''}{(' (' + bumper.err[:50] + ')') if bumper is not None and bumper.err and bumper.n == 0 else ''}; {n_ticks / max(1e-6, tick - t_ticks):.0f} ticks/s, state {1000 * t_state:.0f} ms", flush=True); last_log = tick; n_ticks = 0; t_ticks = tick; t_state = 0.0
             ticks += 1; time.sleep(max(0.0, 0.1 - (time.time() - tick)))
     except KeyboardInterrupt:
         pass

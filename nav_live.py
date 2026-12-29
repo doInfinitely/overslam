@@ -250,6 +250,12 @@ def main():
                         j = cand[np.argmin(d2[cand])]
                         if d2[j] <= a.goal_snap ** 2:
                             g_ = [int(j)]; goal = [float(xyz[j, 0]), float(xyz[j, 2]), float(xyz[j, 1])]; break
+            if s_ is not None and not world.main[s_] and world.main.any():
+                # the cell under the player is cut off (an island the wall inflation left): the nearest cell of the main piece
+                # within 2 m is the start instead
+                xyz = world.xyz(np.arange(world.nodes["n"])); d2 = (xyz[:, 0] - C[0]) ** 2 + (xyz[:, 2] - C[2]) ** 2; d2[~world.main] = 1e9; j = int(np.argmin(d2))
+                if d2[j] <= 4.0:
+                    s_ = j
             if s_ is None:
                 note = "no ground under the player"
             elif not g_:
