@@ -111,7 +111,7 @@ def main():
     ap.add_argument("--rad-per-px", type=float, default=None, help="mouse calibration (default: the map's calibration.json mouse_rad_per_px)")
     ap.add_argument("--seed-burst", type=float, default=0.08, help="seconds of each A or D tap in the wiggle"); ap.add_argument("--wiggle-taps", type=int, default=16, help="taps in the wiggle (A D A D ...)")
     ap.add_argument("--wiggle-deg", type=float, default=16.0, help="the look each way during the wiggle (the mapper keyframes every 15 deg)")
-    ap.add_argument("--min-goal", type=float, default=4.0); ap.add_argument("--min-run", type=int, default=20, help="frontier runs smaller than this are not goals"); ap.add_argument("--reach", type=float, default=1.2); ap.add_argument("--retry-after", type=float, default=120.0)
+    ap.add_argument("--min-goal", type=float, default=4.0); ap.add_argument("--min-run", type=int, default=10, help="frontier runs smaller than this are not goals"); ap.add_argument("--wander-min", type=float, default=6.0); ap.add_argument("--wander-max", type=float, default=15.0); ap.add_argument("--reach", type=float, default=1.2); ap.add_argument("--retry-after", type=float, default=120.0)
     ap.add_argument("--no-path-after", type=float, default=20.0); ap.add_argument("--stuck-after", type=float, default=3.0); ap.add_argument("--stuck-m", type=float, default=0.3)
     ap.add_argument("--lookahead", type=float, default=1.5); ap.add_argument("--go-deg", type=float, default=35.0); ap.add_argument("--stop-deg", type=float, default=60.0)
     ap.add_argument("--max-turn-px", type=float, default=250.0, help="mouse pixels per tick at most (10 ticks a second)")
@@ -212,12 +212,19 @@ def main():
                     if score > best_score:
                         best = (ge, gn, n_, d); best_score = score
                 if best is None:
-                    inp.release_all()
-                    if tick - last_log > 5:
-                        print(f"no frontier run to go to ({len(nav['runs'])} runs, {len(tried)} tried)", flush=True); last_log = tick
-                    time.sleep(0.5); continue
+                    # nothing on the frontier list: wander to a random known cell of the main piece 6-15 m away, so the map keeps growing
+                    cells = nav["cells"]; main = (nav["flags"] & 1) > 0; d = np.hypot(cells[:, 0] - x, cells[:, 2] - z); cand = np.flatnonzero(main & (d > a.wander_min) & (d < a.wander_max))
+                    cand = [i for i in cand if not any(math.hypot(cells[i, 0] - te, cells[i, 2] - tn) < 3.0 and tick - t < a.retry_after for (te, tn), t in tried.items())]
+                    if not cand:
+                        inp.release_all()
+                        if tick - last_log > 5:
+                            print(f"nowhere to go ({len(nav['runs'])} runs, {len(tried)} tried, {int(main.sum())} known cells)", flush=True); last_log = tick
+                        time.sleep(0.5); continue
+                    i = int(np.random.default_rng().choice(cand)); best = (float(cells[i, 0]), float(cells[i, 2]), 0, float(d[i])); kind = "wander to"
+                else:
+                    kind = f"frontier of {best[2]} cells at"
                 goal = (best[0], best[1]); goal_set_t = tick; http.post_goal(dict(east=goal[0], north=goal[1]))
-                print(f"goal: frontier of {best[2]} cells at ({goal[0]:.1f}, {goal[1]:.1f}), {best[3]:.1f} m away", flush=True); inp.release_all(); time.sleep(0.2); continue
+                print(f"goal: {kind} ({goal[0]:.1f}, {goal[1]:.1f}), {best[3]:.1f} m away", flush=True); inp.release_all(); time.sleep(0.2); continue
             if not have_path:
                 inp.release_all()
                 if tick - last_log > 3:
