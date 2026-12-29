@@ -182,11 +182,11 @@ class Bumper:
                     ts = np.array([h[0] for h in self.hist]); cs = np.array([h[1] for h in self.hist]); slope = np.polyfit(ts - ts[0], cs, 1)[0]; self.speed = max(0.0, min(8.0, -slope))
                 else:
                     self.speed = 0.0
-                self.ttc = (c_med / self.speed) if self.speed > 0.5 else None
+                self.ttc = (c_med / self.speed) if self.speed > 0.5 else None; self.armed = "w" in self.inp.held
                 pred = c_med - self.speed * self.horizon
                 red = c_med < self.stop_m or pred < self.stop_m or (self.ttc is not None and self.ttc < self.ttc_s)
                 self.hits = self.hits + 1 if red else 0
-                if self.armed and self.hits >= 2:
+                if ("w" in self.inp.held) and self.hits >= 2:
                     if not self.tripped:
                         self.inp.hold("w", False)                                        # now, not at the next tick
                     self.tripped = True
@@ -203,7 +203,7 @@ def f8_pressed():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--server", default="http://localhost:8765"); ap.add_argument("--map", default=None); ap.add_argument("--maps-dir", default="D:\\maps")
+    ap.add_argument("--server", default="http://127.0.0.1:8765", help="the mapper's map server (127.0.0.1, not localhost: on Windows localhost tries IPv6 first and each call waited 2 s)"); ap.add_argument("--map", default=None); ap.add_argument("--maps-dir", default="D:\\maps")
     ap.add_argument("--rad-per-px", type=float, default=None, help="mouse calibration (default: the map's calibration.json mouse_rad_per_px)")
     ap.add_argument("--seed-burst", type=float, default=0.08, help="seconds of each A or D tap in the wiggle"); ap.add_argument("--wiggle-taps", type=int, default=16, help="taps in the wiggle (A D A D ...)")
     ap.add_argument("--wiggle-deg", type=float, default=16.0, help="the look each way during the wiggle (the mapper keyframes every 15 deg)")
