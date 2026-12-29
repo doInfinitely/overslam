@@ -184,7 +184,20 @@ def main():
     ap.add_argument("--goal", default=None, help="east,north[,height]: plan to this after each rebuild (otherwise maps/<map>/nav_goal.json, which the page sets)")
     ap.add_argument("--voxel", type=float, default=0.25)
     a = ap.parse_args()
-    md = Path(a.maps_dir) / a.map; P = np.load(md / "burst_poses.npy").astype(np.float64); n = len(P) if a.max_kf is None else min(len(P), a.max_kf)
+    md = Path(a.maps_dir) / a.map; waited = False
+    while a.tail and not all((md / f).exists() for f in ("burst_poses.npy", "calibration.json")):        # a fresh map: the mapper writes these with its first keyframe
+        if not waited:
+            print(f"waiting for the first keyframe of {md}", flush=True); waited = True
+        time.sleep(1.0)
+    P = None
+    while P is None:
+        try:
+            P = np.load(md / "burst_poses.npy").astype(np.float64)
+        except Exception as e:                                                                 # being written: again in a moment
+            if not a.tail:
+                raise
+            time.sleep(0.5)
+    n = len(P) if a.max_kf is None else min(len(P), a.max_kf)
     if a.tail and not a.state:
         a.state = str(md / "nav_state.npz")
     cam_h = a.cam_h if a.cam_h is not None else G.camera_height(md); W = a.width; H = int(round(W * 9 / 16)); K = G.intrinsics(G.focal_from_fov(a.fov, W), W, H)
