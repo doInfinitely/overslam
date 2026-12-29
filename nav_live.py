@@ -225,6 +225,17 @@ def main():
         t3 = time.time(); cw = np.array(cams_world); dirty = set(state["dirty"]); state["dirty"] = set()
         gw.rebuild_tiles(dirty, points_in_box); t_tiles = time.time() - t3; gw.finalize(walked=cw); world = gw; t_build.append(time.time() - t3); state.update(world=world, last_build=time.time(), since_build=0)
         near = range(len(cw)); state["build_note"] = f"{len(dirty)} tiles in {t_tiles:.1f}s, graph {time.time() - t3 - t_tiles:.1f}s"
+        print(f"  kf {k:4d}: ingest {1000 * np.mean(t_ingest[-a.rebuild_every:]):.0f} ms, ownership {1000 * np.mean(t_own[-a.rebuild_every:]):.0f} ms ({nn} neighbours); world of {len(gw.tiles)} tiles: {world.summary()}; rebuilt in {t_build[-1]:.1f}s ({state['build_note']})", flush=True)
+        if a.state and a.points_res > 0 and (len(t_build) % a.points_every == 0):
+            t4 = time.time(); pos, col = store.pooled_points(near, res=a.points_res); ptmp = str(Path(a.state).with_name("nav_points.tmp.npz")); pfin = str(Path(a.state).with_name("nav_points.npz"))
+            np.savez(ptmp, pos=pos, col=col, cam=C.astype(np.float32), n_kf=len(cams_world)); Path(ptmp).replace(pfin); print(f"     points: {len(pos):,} cells of {a.points_res:.2f} m for the viewer in {time.time() - t4:.1f}s", flush=True)
+        plan_and_write(C); return world
+    def plan_and_write(C):
+        """The path from the player's ground to the goal on the current world, and the state file for the viewer."""
+        world = state["world"]
+        if world is None:
+            return
+        gp = md / "nav_goal.json"; state["goal_mtime"] = gp.stat().st_mtime if gp.exists() else None
         path = np.zeros((0, 3), np.float32); note = ""; goal = read_goal()
         if goal is not None and world.nodes is not None:
             s_ = world.ground_under(C[0], C[2], C[1]); g_ = world.nodes_at(goal[0], goal[1], goal[2] if len(goal) > 2 else goal_height(world, goal), tol=1.0 if len(goal) < 3 else 0.6)
@@ -240,16 +251,11 @@ def main():
                     path = res.astype(np.float32); dz = np.diff(path[:, 1]); note = f"path {info:.1f} m, climbs {dz[dz > 0].sum():.1f} m"
             print(f"     goal ({goal[0]:.1f}, {goal[1]:.1f}): {note}", flush=True)
         state["path"] = path; state["note"] = note
-        print(f"  kf {k:4d}: ingest {1000 * np.mean(t_ingest[-a.rebuild_every:]):.0f} ms, ownership {1000 * np.mean(t_own[-a.rebuild_every:]):.0f} ms ({nn} neighbours); world of {len(gw.tiles)} tiles: {world.summary()}; rebuilt in {t_build[-1]:.1f}s ({state['build_note']})", flush=True)
-        if a.state and a.points_res > 0 and (len(t_build) % a.points_every == 0):
-            t4 = time.time(); pos, col = store.pooled_points(near, res=a.points_res); ptmp = str(Path(a.state).with_name("nav_points.tmp.npz")); pfin = str(Path(a.state).with_name("nav_points.npz"))
-            np.savez(ptmp, pos=pos, col=col, cam=C.astype(np.float32), n_kf=len(cams_world)); Path(ptmp).replace(pfin); print(f"     points: {len(pos):,} cells of {a.points_res:.2f} m for the viewer in {time.time() - t4:.1f}s", flush=True)
         if a.state and world.nodes is not None:
             nd = world.nodes; xyz = world.xyz(np.arange(nd["n"])); tmp = a.state + ".tmp.npz"
             np.savez(tmp, cells=xyz.astype(np.float32), main=world.main, front=world.front, cam=C.astype(np.float32), n_kf=len(cams_world), path=path, note=np.array(note),
                      goal=np.array(goal if goal is not None else [], np.float32), runs=np.array([[r["east"], r["north"], r["h"], r["bearing"], r["n"]] for r in world.runs[:20]], np.float32).reshape(-1, 5))
             Path(tmp).replace(a.state)
-        return world
     def read_goal():
         """maps/<map>/nav_goal.json: {"east":..,"north":..[,"height":..]} written by the map server for the page, or --goal."""
         if a.goal:
@@ -302,6 +308,10 @@ def main():
             scan_refined()
             if state["since_build"] > 0 and last is not None and time.time() - state["last_build"] >= a.rebuild_secs:
                 rebuild(*last)
+            elif last is not None and state["world"] is not None:
+                gp = md / "nav_goal.json"; mt = gp.stat().st_mtime if gp.exists() else None
+                if mt != state.get("goal_mtime"):                                            # a new or cleared goal: plan now, no keyframe needed
+                    plan_and_write(last[2])
             if not new:
                 time.sleep(0.25)
     for b in range(n):
