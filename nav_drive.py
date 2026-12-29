@@ -71,6 +71,11 @@ class Http:
         path = np.frombuffer(raw[off:off + hdr["n_path"] * 12], np.float32).reshape(-1, 3)
         return dict(hdr=hdr, cells=cells, flags=flags, runs=runs, path=path, version=ver)
 
+    def post_json(self, path, obj):
+        req = urllib.request.Request(self.base + path, data=json.dumps(obj).encode(), method="POST")
+        with urllib.request.urlopen(req, timeout=1.0) as r:
+            return json.loads(r.read().decode())
+
     def post_goal(self, goal):
         data = json.dumps(goal if goal else {}).encode(); req = urllib.request.Request(self.base + "/api/nav/goal", data=data, method="POST")
         with urllib.request.urlopen(req, timeout=2.0) as r:
@@ -120,7 +125,7 @@ class Bumper:
         half = int(round(math.tan(math.radians(box_deg)) * self.K[0, 0])); self.cols = (self.W // 2 - half, self.W // 2 + half); self.d_ref = d_ref
         self.stop_m = stop_m; self.horizon = horizon; self.ttc_s = ttc_s
         self.clear = None; self.speed = 0.0; self.ttc = None; self.t = 0.0; self.pitch = 0.0; self.fit = None; self.fit_pending = 0; self.n = 0; self.err = ""; self.hist = []; self.tripped = False; self.armed = False; self.ms = 0.0; self.hits = 0
-        self.sct = None
+        self.sct = None; self.hints = True
         try:
             import mss
             self.sct = (getattr(mss, "MSS", None) or mss.mss)(); self.mon = self.sct.monitors[1]
@@ -183,6 +188,11 @@ class Bumper:
                 else:
                     self.speed = 0.0
                 self.ttc = (c_med / self.speed) if self.speed > 0.5 else None; self.armed = "w" in self.inp.held
+                if self.hints:
+                    try:
+                        self.http.post_json("/api/odo/hint", dict(t=t1, clear=c_med))         # the odometer: no phantom motion into what is this close
+                    except Exception:
+                        pass
                 pred = c_med - self.speed * self.horizon
                 red = c_med < self.stop_m or pred < self.stop_m or (self.ttc is not None and self.ttc < self.ttc_s)
                 self.hits = self.hits + 1 if red else 0
@@ -218,6 +228,7 @@ def main():
     ap.add_argument("--deadband-deg", type=float, default=4.0, help="heading errors under this are left alone"); ap.add_argument("--turn-settle", type=float, default=0.7, help="seconds after a turn before the heading is judged again (the mapper's yaw lags the mouse)")
     ap.add_argument("--chunk-px", type=float, default=800.0, help="a turn is sent in mouse moves of at most this many pixels, back to back")
     ap.add_argument("--turn-sign", type=int, default=0, help="+1 or -1: the sense of the mapper's yaw against the mouse; 0 measures it during the wiggle")
+    ap.add_argument("--no-hints", action="store_true", help="path A only: do not tell the odometer the clearance ahead or when she was blocked (path B)")
     ap.add_argument("--dry", action="store_true", help="decide and print, send nothing"); ap.add_argument("--max-secs", type=float, default=0.0, help="stop after this long (0: never)")
     a = ap.parse_args()
     k_yaw = a.rad_per_px
@@ -227,9 +238,11 @@ def main():
         except Exception as e:
             print(f"calibration not read ({e}); using the default", flush=True)
     k_yaw = k_yaw or 0.00023271
-    http = Http(a.server); inp = Inputs(a.dry); bumper = Bumper(http, inp, (a.maps_dir.rstrip("\\/") + ("\\" if "\\" in a.maps_dir or ":" in a.maps_dir else "/") + a.map) if a.map else None, width=a.bumper_width, box_deg=a.bumper_deg, d_ref=a.bumper_m + 0.4, stop_m=a.bumper_m, horizon=a.horizon, ttc_s=a.ttc) if a.bumper_m > 0 else None; nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
+    http = Http(a.server); inp = Inputs(a.dry); hints_on = not a.no_hints; bumper = Bumper(http, inp, (a.maps_dir.rstrip("\\/") + ("\\" if "\\" in a.maps_dir or ":" in a.maps_dir else "/") + a.map) if a.map else None, width=a.bumper_width, box_deg=a.bumper_deg, d_ref=a.bumper_m + 0.4, stop_m=a.bumper_m, horizon=a.horizon, ttc_s=a.ttc) if a.bumper_m > 0 else None; nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
     last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; bumped = 0; trips = {}; n_ticks = 0; t_state = 0.0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
     turn_sign = float(a.turn_sign) if a.turn_sign else 1.0
+    if bumper is not None:
+        bumper.hints = hints_on
     print(f"nav_drive: {a.server}, {k_yaw * 1e3:.4f} mrad per mouse px, {'DRY RUN' if a.dry else 'live inputs'}; F8 stops", flush=True)
     try:
         while True:
@@ -408,8 +421,13 @@ def main():
                 if last_move[0] is None or math.hypot(x - last_move[0][0], z - last_move[0][1]) > a.stuck_m:
                     last_move = ((x, z), tick)
                 elif tick - last_move[1] > a.stuck_after:
-                    print(f"blocked at ({x:.1f}, {z:.1f}); turning away and giving up ({goal[0]:.1f}, {goal[1]:.1f})", flush=True)
+                    print(f"blocked at ({x:.1f}, {z:.1f}); turning away and giving up ({goal[0]:.1f}, {goal[1]:.1f}); the odometer undoes the motion since {tick - last_move[1]:.1f} s", flush=True)
                     inp.hold("w", False)
+                    if not a.no_hints:
+                        try:
+                            http.post_json("/api/odo/hint", dict(blocked_since=last_move[1]))
+                        except Exception as e:
+                            print(f"hint failed: {e}", flush=True)
                     if not a.dry:
                         inp.look(turn_sign * math.radians(60) / k_yaw, 0); turn_until = time.time() + a.turn_settle
                     tried[tuple(goal)] = tick; goal = None; last_move = (None, 0.0); stuck_until = tick + 1.0; continue

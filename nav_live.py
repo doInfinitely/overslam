@@ -80,11 +80,18 @@ class KeyframeStore:
             self.best[j] = torch.where(seen_k & (dk < bj), dk, bj).half()                                       # k sees j's points, closer
         self.best.append(best.half()); return k, len(near)
 
+    def move(self, k, C, R_w2c):
+        """The mapper rewrote this keyframe's pose (a rewind after a wall): the same depth from the new place, re-owned."""
+        self.cams[k] = torch.tensor(C, dtype=torch.float32, device=self.dev); self.R[k] = torch.tensor(R_w2c, dtype=torch.float32, device=self.dev); return self._reown(k)
+
     def replace(self, k, depth_np):
         """A keyframe's depth re-derived later (the refiner, an offline splat pass): its record is rebuilt against the
         neighbours and the neighbours take its new points into theirs.  (Points its old depth had taken from a neighbour
         stay with that neighbour's record until the next full pass; a hole at worst, never a duplicate.)"""
-        self.depth[k] = torch.tensor(depth_np, dtype=torch.float16, device=self.dev); Xw, dist, fin = self._points(k); self.n_px[k] = int(fin.sum()); best = dist.clone(); nk = self._normals(k)
+        self.depth[k] = torch.tensor(depth_np, dtype=torch.float16, device=self.dev); return self._reown(k)
+
+    def _reown(self, k):
+        Xw, dist, fin = self._points(k); self.n_px[k] = int(fin.sum()); best = dist.clone(); nk = self._normals(k)
         dcam = torch.stack(self.cams).sub(self.cams[k]).norm(dim=1); dcam[k] = 1e9; near = torch.nonzero(dcam < self.reach).flatten()
         if len(near) > self.max_neighbours:
             near = near[torch.argsort(dcam[near])[:self.max_neighbours]]
@@ -209,13 +216,13 @@ def main():
     if cal.exists():
         fit_cache["global"] = (float(json.loads(cal.read_text()).get("da_scale", 1.0)), 0.0)
     cams_world = []; t_ingest = []; t_own = []; t_build = []; srcs = {}; state = dict(world=None, last_build=0.0, since_build=0, done=set(), dirty=set())
-    kf_burst = []; ingested_at = []; replaced_at = {}
+    kf_burst = []; ingested_at = []; replaced_at = {}; kf_pose = []
     gw = GlobalWorld(params, tile=a.tile)
     def ingest(b, pose):
         t0 = time.time(); C = np.array([pose[0], cam_h + pose[1], pose[2]]); R = rot_world_to_cam(float(pose[3]), float(pose[4]))
         dep, src = metric_depth(md, b, K, W, H, cam_h, pose, mask, a.d_max, fit_cache, prefer_splat=a.prefer_splat); srcs[src] = srcs.get(src, 0) + 1
         img = cv2.imread(str(md / "frames" / f"burst_{b:04d}" / "f00.jpg")); colour = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)[..., ::-1].copy() if img is not None else None; t1 = time.time()
-        k, nn = store.add(dep, C, R, colour); cams_world.append(C); t_ingest.append(t1 - t0); t_own.append(time.time() - t1); state["since_build"] += 1; state["done"].add(b); kf_burst.append(b); ingested_at.append(time.time())
+        k, nn = store.add(dep, C, R, colour); cams_world.append(C); t_ingest.append(t1 - t0); t_own.append(time.time() - t1); state["since_build"] += 1; state["done"].add(b); kf_burst.append(b); ingested_at.append(time.time()); kf_pose.append(np.array(pose[:5], np.float64))
         state["dirty"] |= gw.tiles_in_disc(float(C[0]), float(C[2]), a.d_max + 0.5)                 # its points, and the points it may have taken, lie within d_max of it
         return k, nn, C
     def points_in_box(e0, e1, n0, n1):
@@ -287,6 +294,23 @@ def main():
     def goal_height(world, goal):
         """A goal given without a height: the highest ground layer at that spot (or the player's own height when none)."""
         c = world.nodes_at(goal[0], goal[1], 1e9, tol=1e9); return float(world.nodes["h"][c[0]]) if c else 0.0
+    def scan_moved(P_now):
+        """Keyframes whose pose in burst_poses.npy no longer matches the one they were ingested with (the mapper's rewind
+        after a wall): moved in the store, re-owned, their tiles dirtied."""
+        n_moved = 0
+        for kk in range(min(len(kf_pose), len(P_now))):
+            b = kf_burst[kk]
+            if b >= len(P_now):
+                continue
+            q = P_now[b]; old = kf_pose[kk]
+            if abs(q[0] - old[0]) > 0.05 or abs(q[2] - old[2]) > 0.05 or abs(q[3] - old[3]) > 0.01:
+                C_old = np.array(cams_world[kk]); C = np.array([q[0], cam_h + q[1], q[2]]); R = rot_world_to_cam(float(q[3]), float(q[4]))
+                store.move(kk, C, R); cams_world[kk] = C; kf_pose[kk] = np.array(q[:5], np.float64); n_moved += 1
+                for Cc in (C_old, C):
+                    state["dirty"] |= gw.tiles_in_disc(float(Cc[0]), float(Cc[2]), a.d_max + 0.5)
+                state["since_build"] += 1
+        if n_moved:
+            print(f"     {n_moved} keyframes moved by the mapper: re-owned at their new places", flush=True)
     def scan_refined():
         """Re-derived depths arriving for keyframes already in: a few files checked per call, newest keyframes first."""
         if not (a.prefer_splat and len(store.depth)):
@@ -312,6 +336,7 @@ def main():
                 P = np.load(md / "burst_poses.npy").astype(np.float64)
             except Exception:
                 time.sleep(0.3); continue
+            scan_moved(P)
             new = [b for b in range(len(P)) if b not in state["done"] and (md / "frames" / f"burst_{b:04d}" / "depth.npz").exists()]
             for b in new:
                 try:

@@ -491,6 +491,8 @@ class OdoCore:
     def __init__(self, args, md, cam_h, k_yaw, k_pitch, out_q, cmd_q):
         self.args = args; self.md = Path(md); self.cam_h = float(cam_h); self.k_yaw = float(k_yaw); self.k_pitch = float(k_pitch)
         self.out = out_q; self.cmd = cmd_q
+        from collections import deque
+        self.clear_hist = deque(); self.steps = deque(); self.rewind_req = None
         self.speed = float(args.speed)
         self.replay = args.source != "screen"
         self.skip_old = (not self.replay) or args.realtime        # live: always take the newest frame
@@ -536,6 +538,14 @@ class OdoCore:
         return dict(counts=dict(self.counts), odometer=self.odometer_text(), last_dt=round(self.last_dt, 2), n_received=self.n_received,
                     n_processed=self.n_processed, tilt_deg=math.degrees(self.tilt_now), errors=self.errors, n_kf=self.n_kf, started=self.started, vo_n=self.vo_n)
 
+    def wall_ahead(self, t0_ns, t1_ns, slack_ns=400_000_000):
+        """The smallest clearance nav_drive reported between these frame times (plus slack), if under --block-clear."""
+        best = None
+        for t, c in self.clear_hist:
+            if t0_ns - slack_ns <= t <= t1_ns + slack_ns and (best is None or c < best):
+                best = c
+        return best if (best is not None and best < self.args.block_clear) else None
+
     def command_thread(self):
         while True:
             m = self.cmd.get()
@@ -558,6 +568,15 @@ class OdoCore:
                     self.source.pause_evt.clear()
             elif m[0] == "pitch0":
                 self.pitch0 = float(m[1]); self.pitch_locked = bool(m[2]); self.pitch_busy = False
+            elif m[0] == "hint":
+                # from nav_drive: {"t": wall s, "clear": m} the clearance straight ahead (its bumper), or {"blocked_since": wall s}
+                d = m[1]
+                if "clear" in d:
+                    self.clear_hist.append((int(float(d["t"]) * 1e9), float(d["clear"])))
+                    while len(self.clear_hist) > 200:
+                        self.clear_hist.popleft()
+                if "blocked_since" in d:
+                    self.rewind_req = int(float(d["blocked_since"]) * 1e9)
 
     def pump_thread(self):
         """Tails the input log between frames too (hotkeys while paused, the heading between frames)."""
@@ -721,6 +740,15 @@ class OdoCore:
                 self.send_pitch(g1280, t_ns); n_since_vote = 0
             n_since_vote += 1
             yaw1, pitch1 = self.orientation(t_ns)
+            if self.rewind_req is not None:
+                # nav_drive found her blocked since then (W held, no progress): the key-bridged steps since are phantom
+                # motion into a wall; they come off the pose, and the mapper moves its records and keyframes with them
+                t_r = self.rewind_req; self.rewind_req = None; d = np.zeros(2)
+                for j in range(len(self.steps)):
+                    if self.steps[j][0] >= t_r and self.steps[j][3] == "keys":
+                        d += self.steps[j][1:3]; self.steps[j] = (self.steps[j][0], 0.0, 0.0, "blocked")
+                if np.hypot(*d) > 0.01:
+                    pos = pos - d; self.out.put(("rewind", int(t_r), float(d[0]), float(d[1])))
             pos_prev = pos.copy(); hgt_prev = hgt; key_len = 0.0; kdir = np.zeros(2); tilt_dh = 0.0
             src = "start"; score = 1.0
             if prev is not None and self.resumed:
@@ -737,12 +765,17 @@ class OdoCore:
                 # keys made every circle-strafed step 41% too long
                 key_step = self.speed * (h["F"] * fwd_w + h["L"] * right_w)
                 key_len = self.speed * h["T"]; kdir = h["F"] * fwd_w + h["L"] * right_w
+                wall = self.wall_ahead(int(t0), int(t_ns)) if h["F"] > 0.02 else None          # the bumper saw something close ahead in this interval
                 if not moving:
                     src = "still"
                 elif dt > self.args.floor_max_dt or key_len > self.args.floor_max_step:
                     # the odometer fell behind (or a long pause): the floor cannot resolve a step this
-                    # long (it sees 1-7 m of it, and cobbles repeat), so the key log bridges the gap
-                    pos = pos + key_step; src = "keys"; score = 0.0
+                    # long (it sees 1-7 m of it, and cobbles repeat), so the key log bridges the gap,
+                    # unless the bumper had a wall within reach ahead: then the keys pushed against it
+                    if wall is not None:
+                        src = "blocked"; score = 0.0
+                    else:
+                        pos = pos + key_step; src = "keys"; score = 0.0
                 else:
                     # the key log predicts the step; the floor is searched in a window around that
                     # prediction (a full scan from zero takes 3x longer and, on a periodic floor,
@@ -783,7 +816,13 @@ class OdoCore:
                             pos = pos + self.odo_scale * (ct * r["fwd"] * fwd_w + r["lat"] * right_w); hgt += tilt_dh; src = "floor"
                     else:
                         score = r["score"] if r else 0.0
-                        pos = pos + key_step; src = "keys"
+                        if wall is not None:                                               # no floor to measure and a wall ahead: she stood against it
+                            src = "blocked"
+                        else:
+                            pos = pos + key_step; src = "keys"
+            self.steps.append((int(t_ns), float(pos[0] - pos_prev[0]), float(pos[1] - pos_prev[1]), src))
+            while len(self.steps) > 400:
+                self.steps.popleft()
             vo = None
             if self.odo is not None and self.args.motion_height:
                 try:
@@ -966,7 +1005,7 @@ class LiveMapper:
         self.lock = threading.Lock()
         self.rec = dict(t_ns=[], x=[], y=[], z=[], yaw=[], pitch=[], source=[], score=[], frame=[], tilt=[], proc=[], vo_n=[], vo_slope=[], vo_out=[], vo_dmed=[])
         self.counts = dict(floor=0, keys=0, still=0, blocked=0, resume=0)
-        self.kf_frames = []               # indices into rec of the keyframes
+        self.kf_frames = []; self.kf_t_ns = []; self.rewinds = 0               # indices into rec of the keyframes
         self.poses = []                   # keyframe poses written (x, 0, z, yaw, pitch)
         self.pitch0 = math.radians(args.pitch0) if args.pitch0 is not None else 0.0
         self.pitch_votes = []; self.pitch_locked = args.pitch0 is not None; self.pitch_recent = []
@@ -1018,8 +1057,25 @@ class LiveMapper:
             elif kind == "kf":
                 _, jpg, p5, t_ns = m
                 with self.lock:
-                    self.kf_frames.append(len(self.rec["x"]) - 1)
+                    self.kf_frames.append(len(self.rec["x"]) - 1); self.kf_t_ns.append(int(t_ns))
                 self.kf_q.put((jpg, np.array(p5, np.float32), int(t_ns))); self.n_kf += 1
+            elif kind == "rewind":
+                _, t_r, dx, dz = m; moved = 0
+                with self.lock:
+                    for j in range(len(self.rec["t_ns"]) - 1, -1, -1):
+                        if self.rec["t_ns"][j] < t_r:
+                            break
+                        self.rec["x"][j] -= dx; self.rec["z"][j] -= dz
+                    for k in range(len(self.poses)):
+                        if k < len(self.kf_t_ns) and self.kf_t_ns[k] >= t_r:
+                            self.poses[k] = np.array([self.poses[k][0] - dx, self.poses[k][1], self.poses[k][2] - dz, self.poses[k][3], self.poses[k][4]], np.float32); moved += 1
+                    P = np.array(self.poses, np.float32) if self.poses else None
+                if P is not None and moved:
+                    try:
+                        atomic_save(self.md / "burst_poses.npy", P); atomic_save(self.md / "trajectory.npy", P[:, [0, 2]])
+                    except Exception as e:
+                        self.errors += 1; print(f"rewind: saving the poses failed: {e!r}", flush=True)
+                self.rewinds += 1; print(f"rewind: {math.hypot(dx, dz):.2f} m of key-bridged motion into a wall undone since frame time {t_r}; {moved} keyframe poses moved", flush=True)
             elif kind == "frame":
                 _, i, t_ns, jpg, p5 = m
                 self.latest_jpg = (int(i), jpg)
@@ -1384,6 +1440,10 @@ class LiveMapper:
                 out["reloc"] = dict(ok=False, matches=rr["n_matches"], candidates=rr["n_candidates"], age_s=round(time.time() - t_r, 1), frame=rr["frame"])
         return out
 
+    def odo_hint(self, d):
+        """nav_drive's clearance ahead or a blocked-since request, to the odometry process."""
+        self.odo_cmd.put(("hint", d)); return dict(ok=True)
+
     def status(self):
         c = self.counts
         return dict(mode="replay" if self.replay else "live", keyframes_total=self.n_kf, keyframes_done=self.kf_done,
@@ -1552,6 +1612,7 @@ def main():
     ap.add_argument("--start-frame", type=int, default=0, help="replay from this stream frame")
     ap.add_argument("--replay-skip", type=int, default=1, help="replay every Nth frame (imitates the live odometer falling behind)")
     ap.add_argument("--realtime", action="store_true", help="replay at the recorded pace and drop frames the odometer cannot keep up with, exactly as the live capture does")
+    ap.add_argument("--block-clear", type=float, default=1.5, help="when nav_drive's bumper reported less than this (m) ahead during a step the floor could not measure, the keys pushed against a wall: no motion is credited")
     ap.add_argument("--floor-max-dt", type=float, default=0.8, help="longer gaps between processed frames are bridged with the key log, not the floor (s)")
     ap.add_argument("--floor-window", type=float, default=0.5, help="search the floor this far (m) either side of the step the keys predict, plus a zero-motion test; 0 scans the whole range like stream_map")
     ap.add_argument("--floor-max-step", type=float, default=3.0, help="the floor search never looks farther than this per step (m); a periodic floor matches the wrong repeat beyond it")

@@ -22,6 +22,7 @@ rewrites it, and the page picks the new version up on its next poll.
   GET /api/waypoints    maps/<map>/waypoints.json when present (the planner's queue, later)
   GET /api/nav          nav_live's ground, frontier, runs and path (maps/<map>/nav_state.npz): gzip'd binary, 304 on ?v=<version>
   GET/POST /api/nav/goal  the planner's goal (maps/<map>/nav_goal.json): POST {"east","north"[,"height"]} sets it, {} clears it
+  POST /api/odo/hint    nav_drive -> the live odometer: {"t","clear"} the clearance ahead, {"blocked_since"} undo key-bridged motion since
   GET /api/points       the owned-points world around the player (maps/<map>/nav_points.npz from nav_live): gzip'd binary, 304 on ?v=
   live_map.py only (planes_remote.py's protocol):
   GET /api/work/claim?worker=NAME      the next keyframe needing planes (204 when none)
@@ -390,6 +391,11 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path); q = parse_qs(u.query); srv = self.server
         n = int(self.headers.get("Content-Length", "0") or 0)
         body = self.rfile.read(n) if n else b""
+        if u.path == "/api/odo/hint" and hasattr(srv.state, "odo_hint"):
+            try:
+                return self._json(srv.state.odo_hint(json.loads(body.decode() or "{}")))
+            except Exception as e:
+                return self._json(dict(ok=False, error=repr(e)), 400)
         if u.path == "/api/nav/goal":
             gp = Path(srv.world.md) / "nav_goal.json"
             try:
