@@ -216,7 +216,7 @@ def main():
     if cal.exists():
         fit_cache["global"] = (float(json.loads(cal.read_text()).get("da_scale", 1.0)), 0.0)
     cams_world = []; t_ingest = []; t_own = []; t_build = []; srcs = {}; state = dict(world=None, last_build=0.0, since_build=0, done=set(), dirty=set())
-    kf_burst = []; ingested_at = []; replaced_at = {}; kf_pose = []
+    kf_burst = []; ingested_at = []; replaced_at = {}; kf_pose = []; fails = {}
     gw = GlobalWorld(params, tile=a.tile)
     def ingest(b, pose):
         t0 = time.time(); C = np.array([pose[0], cam_h + pose[1], pose[2]]); R = rot_world_to_cam(float(pose[3]), float(pose[4]))
@@ -337,12 +337,21 @@ def main():
             except Exception:
                 time.sleep(0.3); continue
             scan_moved(P)
-            new = [b for b in range(len(P)) if b not in state["done"] and (md / "frames" / f"burst_{b:04d}" / "depth.npz").exists()]
+            def settled(b):                                                                   # the keyframe writer saves depth.npz in place: take it once it has stopped changing
+                f = md / "frames" / f"burst_{b:04d}" / "depth.npz"
+                try:
+                    return f.exists() and time.time() - f.stat().st_mtime > 1.0
+                except OSError:
+                    return False
+            new = [b for b in range(len(P)) if b not in state["done"] and settled(b)]
             for b in new:
                 try:
                     last = ingest(b, P[b])
-                except Exception as e:                                                        # a half-written depth file: next round
-                    print(f"  burst {b}: {e}", flush=True); state["done"].discard(b); break
+                except Exception as e:                                                        # still being written: next round, said once in a while
+                    state["done"].discard(b); fails[b] = fails.get(b, 0) + 1
+                    if fails[b] in (20, 100):
+                        print(f"  burst {b}: {e} ({fails[b]} tries)", flush=True)
+                    break
                 if len(store.depth) % 10 == 0:
                     scan_refined()
                 if state["since_build"] >= a.rebuild_every or time.time() - state["last_build"] >= a.rebuild_secs:
