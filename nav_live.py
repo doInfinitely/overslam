@@ -113,8 +113,18 @@ class KeyframeStore:
         return np.concatenate(P), np.concatenate(dh), np.concatenate(kf)
 
 
-def metric_depth(md, burst, K, W, H, cam_h, pose, mask, d_max, fit_cache):
-    """DepthAnything of a keyframe in metres at W x H: the floor line fixes scale and shift (as splat_dataset does), the HUD/gun masked."""
+def metric_depth(md, burst, K, W, H, cam_h, pose, mask, d_max, fit_cache, prefer_splat=False):
+    """DepthAnything of a keyframe in metres at W x H: the floor line fixes scale and shift (as splat_dataset does), the HUD/gun masked.
+    With prefer_splat, a refined frames/burst_NNNN/splat_depth.npz from splat_refine.py is used instead when present."""
+    sp = md / "frames" / f"burst_{burst:04d}" / "splat_depth.npz"
+    if prefer_splat and sp.exists():
+        try:
+            zs = np.load(sp); dep = zs["depth"].astype(np.float32)
+            if dep.shape != (H, W):
+                dep = cv2.resize(dep, (W, H), interpolation=cv2.INTER_NEAREST)
+            dep[~np.isfinite(dep) | (dep > d_max) | mask] = np.nan; return dep, "splat"
+        except Exception:
+            pass
     z = np.load(md / "frames" / f"burst_{burst:04d}" / "depth.npz"); raw = z["da_raw"].astype(np.float32)
     if raw.shape != (H, W):
         raw = cv2.resize(raw, (W, H), interpolation=cv2.INTER_AREA)
@@ -150,6 +160,7 @@ def main():
     ap.add_argument("--route", default=None, help="east,north,height:east,north,height to plan at the end")
     ap.add_argument("--dump-ply", default=None, help="write every owned point (with kf) as a .ply slice_view can open")
     ap.add_argument("--state", default=None, help="write the window's ground, frontier and path here (.npz) after each rebuild (default with --tail: maps/<map>/nav_state.npz, where map_server serves it as /api/nav)")
+    ap.add_argument("--prefer-splat", action="store_true", help="use a keyframe's refined splat_depth.npz (from splat_refine.py) instead of DepthAnything when it exists")
     ap.add_argument("--points-res", type=float, default=0.12, help="with --state: also write the window's owned points pooled at this resolution (m) for the viewer (maps/<map>/nav_points.npz; 0: off)")
     ap.add_argument("--goal", default=None, help="east,north[,height]: plan to this after each rebuild (otherwise maps/<map>/nav_goal.json, which the page sets)")
     ap.add_argument("--voxel", type=float, default=0.25)
@@ -167,7 +178,7 @@ def main():
     cams_world = []; t_ingest = []; t_own = []; t_build = []; srcs = {}; state = dict(world=None, last_build=0.0, since_build=0, done=set())
     def ingest(b, pose):
         t0 = time.time(); C = np.array([pose[0], cam_h + pose[1], pose[2]]); R = rot_world_to_cam(float(pose[3]), float(pose[4]))
-        dep, src = metric_depth(md, b, K, W, H, cam_h, pose, mask, a.d_max, fit_cache); srcs[src] = srcs.get(src, 0) + 1
+        dep, src = metric_depth(md, b, K, W, H, cam_h, pose, mask, a.d_max, fit_cache, prefer_splat=a.prefer_splat); srcs[src] = srcs.get(src, 0) + 1
         img = cv2.imread(str(md / "frames" / f"burst_{b:04d}" / "f00.jpg")); colour = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)[..., ::-1].copy() if img is not None else None; t1 = time.time()
         k, nn = store.add(dep, C, R, colour); cams_world.append(C); t_ingest.append(t1 - t0); t_own.append(time.time() - t1); state["since_build"] += 1; state["done"].add(b); return k, nn, C
     def rebuild(k, nn, C):

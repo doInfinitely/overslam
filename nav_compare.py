@@ -17,3 +17,12 @@ def cover(src, dst, name):
     tp = cKDTree(dst[:, [0, 2]]); dp, jp = tp.query(src[:, [0, 2]], k=1); dz = np.abs(src[:, 1] - dst[jp, 1]); near = dp <= 0.3
     print(f"  {name}: {100 * np.mean(d <= 0.4):.0f}% of {len(src):,} cells have a counterpart within 0.4 m in plan and 0.2 m in height; {100 * near.mean():.0f}% have one in plan within 0.3 m, and of those the height differs by median {np.median(dz[near]):.2f} m (p90 {np.percentile(dz[near], 90):.2f}); {100 * np.mean(near & (dz <= 0.25)):.0f}% agree within 0.25 m", flush=True)
 cover(a, b, f"{sys.argv[1].split('/')[-1]} -> {sys.argv[2].split('/')[-1]}"); cover(b, a, f"{sys.argv[2].split('/')[-1]} -> {sys.argv[1].split('/')[-1]}")
+# the second world's heights against the first's by distance from the nearest camera, and both against the walked floor under the cameras
+def cams_of(ply):
+    c = np.array(json.load(open(ply[:-4] + ".cams.json"))["pos"], np.float32); c[:, 0] *= -1; return c
+camsA, camsB = cams_of(sys.argv[1]), cams_of(sys.argv[2])
+tp = cKDTree(a[:, [0, 2]]); dp, j = tp.query(b[:, [0, 2]], k=1); ok = dp <= 0.3; dz = b[ok, 1] - a[j[ok], 1]; dcam, _ = cKDTree(camsB[:, [0, 2]]).query(b[ok][:, [0, 2]], k=1)
+print("  second - first ground height by distance from the nearest camera:", "; ".join(f"{lo}-{hi} m: |dz| median {np.median(np.abs(dz[(dcam >= lo) & (dcam < hi)])):.2f}" for lo, hi in ((0, 2), (2, 4), (4, 6), (6, 8), (8, 20)) if ((dcam >= lo) & (dcam < hi)).sum() > 50), flush=True)
+for name, x, cams in (("first", a, camsA), ("second", b, camsB)):
+    t = cKDTree(x[:, [0, 2]]); d, k = t.query(cams[:, [0, 2]], k=1); m = d <= 0.4; dzc = x[k[m], 1] - (cams[m, 1] - 1.32)
+    print(f"  {name}: ground under {m.sum()} of {len(cams)} cameras, |ground - walked floor| median {np.median(np.abs(dzc)):.2f} m, p90 {np.percentile(np.abs(dzc), 90):.2f}", flush=True)
