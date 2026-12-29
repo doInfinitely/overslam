@@ -5,8 +5,8 @@ Mei's pose from /api/state, the planner's ground, frontier runs and path from /a
 /api/nav/goal.  Sends only W, A, S, D and relative mouse moves (pydirectinput, as mei_cartographer does); the game
 must be the foreground window.
 
-  seeding   while the map has fewer than --seed-kf keyframes, strafe left and right so the odometer and the
-            keyframe writer get moving views;
+  wiggle    once at the start: a small sidestep right, left and back with a --wiggle-deg look each way, so the
+            mapper gets a couple of keyframes; again only if the planner still has no world ten seconds later;
   goals     the frontier run with the best cells-per-metre-away (big and near, at least --min-goal m away, --min-run cells,
             not tried in the last --retry-after s);
             a goal is reached within --reach m, abandoned when the planner finds no path for --no-path-after s or
@@ -109,7 +109,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server", default="http://localhost:8765"); ap.add_argument("--map", default=None); ap.add_argument("--maps-dir", default="D:\\maps")
     ap.add_argument("--rad-per-px", type=float, default=None, help="mouse calibration (default: the map's calibration.json mouse_rad_per_px)")
-    ap.add_argument("--seed-kf", type=int, default=6); ap.add_argument("--seed-burst", type=float, default=0.6, help="seconds per strafe burst")
+    ap.add_argument("--seed-burst", type=float, default=0.2, help="seconds of each sidestep in the wiggle"); ap.add_argument("--wiggle-deg", type=float, default=16.0, help="the look each way during the wiggle (the mapper keyframes every 15 deg)")
     ap.add_argument("--min-goal", type=float, default=4.0); ap.add_argument("--min-run", type=int, default=20, help="frontier runs smaller than this are not goals"); ap.add_argument("--reach", type=float, default=1.2); ap.add_argument("--retry-after", type=float, default=120.0)
     ap.add_argument("--no-path-after", type=float, default=20.0); ap.add_argument("--stuck-after", type=float, default=3.0); ap.add_argument("--stuck-m", type=float, default=0.3)
     ap.add_argument("--lookahead", type=float, default=1.5); ap.add_argument("--go-deg", type=float, default=35.0); ap.add_argument("--stop-deg", type=float, default=60.0)
@@ -124,7 +124,7 @@ def main():
             print(f"calibration not read ({e}); using the default", flush=True)
     k_yaw = k_yaw or 0.00023271
     http = Http(a.server); inp = Inputs(a.dry); nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
-    last_move = (None, 0.0); stuck_until = 0.0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0
+    last_move = (None, 0.0); stuck_until = 0.0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0
     print(f"nav_drive: {a.server}, {k_yaw * 1e3:.4f} mrad per mouse px, {'DRY RUN' if a.dry else 'live inputs'}; F8 stops", flush=True)
     try:
         while True:
@@ -142,18 +142,17 @@ def main():
                     print(f"waiting for the capture ({status.get('state', pose.get('source'))})", flush=True); last_log = tick
                 time.sleep(0.5); continue
             x, z, yaw = float(pose["x"]), float(pose["z"]), float(pose["yaw"])
-            # ---- seeding: strafe until the map has keyframes
+            # ---- the wiggle: one small step right, left and back with a look of --wiggle-deg each way (the mapper takes a
+            # keyframe per 15 deg of turn), then navigation; again only if the planner still has nothing ten seconds later
             if not seeded:
-                if n_kf >= a.seed_kf:
-                    seeded = True; inp.release_all(); print(f"seeded: {n_kf} keyframes", flush=True)
-                else:
-                    if seed_t0 is None:
-                        seed_t0 = tick; print("seeding: strafing left and right", flush=True)
-                    phase = int((tick - seed_t0) / a.seed_burst) % 4                      # right, pause, left, pause
-                    inp.hold("d", phase == 0); inp.hold("a", phase == 2)
-                    if tick - seed_t0 > 60:
-                        print("seeding gave no keyframes in 60 s; is the capture running and the game in front?", flush=True); seed_t0 = tick
+                if seed_t0 is None:
+                    seed_t0 = tick; wig_i = 0; print("wiggle", flush=True)
+                n_t = max(1, int(round(a.seed_burst / 0.1))); total = 4 * n_t; px = math.radians(a.wiggle_deg) / k_yaw / n_t
+                if wig_i < total:
+                    phase = wig_i // n_t                                                     # 0: right+look left, 1-2: left+look right, 3: right+look left
+                    inp.hold("d", phase in (0, 3)); inp.hold("a", phase in (1, 2)); inp.look(-px if phase in (0, 3) else px, 0); wig_i += 1
                     time.sleep(0.1); continue
+                inp.release_all(); seeded = True; seeded_at = tick; print(f"wiggled; {n_kf} keyframes so far, now navigating", flush=True)
             # ---- the planner's state
             if tick - last_nav_poll > 1.0:
                 last_nav_poll = tick
@@ -165,6 +164,8 @@ def main():
                     print(f"nav: {e}", flush=True)
             if nav is None:
                 inp.release_all()
+                if tick - seeded_at > 10.0:
+                    seeded = False; seed_t0 = None; continue                                 # nothing yet: wiggle again for another keyframe
                 if tick - last_log > 5:
                     print(f"waiting for the planner's first world ({n_kf} keyframes)", flush=True); last_log = tick
                 time.sleep(0.5); continue
