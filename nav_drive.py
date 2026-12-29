@@ -1,0 +1,235 @@
+"""nav_drive: the planner drives Mei.
+
+Runs on the game box beside live_map.py (its map server at --server) and nav_live.py --tail (the planner).  Reads
+Mei's pose from /api/state, the planner's ground, frontier runs and path from /api/nav, and sets goals through
+/api/nav/goal.  Sends only W, A, S, D and relative mouse moves (pydirectinput, as mei_cartographer does); the game
+must be the foreground window.
+
+  seeding   while the map has fewer than --seed-kf keyframes, strafe left and right so the odometer and the
+            keyframe writer get moving views;
+  goals     the frontier run with the best cells-per-metre-away (big and near, at least --min-goal m away, --min-run cells,
+            not tried in the last --retry-after s);
+            a goal is reached within --reach m, abandoned when the planner finds no path for --no-path-after s or
+            Mei is stuck (--stuck-after s without moving --stuck-m);
+  following pure pursuit on the planner's path: the point --lookahead m ahead gives the heading, the mouse turns
+            towards it (closed loop on the odometer's yaw), W is held while the heading error is under --go-deg and
+            released over --stop-deg;
+  stop      F8 (or Ctrl-C) releases every key and exits; --dry only prints the decisions.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import gzip
+import json
+import math
+import struct
+import sys
+import time
+import urllib.request
+
+import numpy as np
+
+VK_F8 = 0x77
+
+
+def wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+class Http:
+    def __init__(self, base):
+        self.base = base.rstrip("/")
+
+    def get_json(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=2.0) as r:
+            return json.loads(r.read().decode())
+
+    def get_nav(self, version):
+        req = urllib.request.Request(self.base + "/api/nav" + (f"?v={version}" if version is not None else ""))
+        try:
+            with urllib.request.urlopen(req, timeout=4.0) as r:
+                if r.status != 200:
+                    return None
+                raw = r.read(); ver = r.headers.get("X-Nav-Version")
+        except urllib.error.HTTPError as e:
+            if e.code in (204, 304):
+                return None
+            raise
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        hl = struct.unpack("<I", raw[:4])[0]; hdr = json.loads(raw[4:4 + hl]); off = 4 + hl
+        cells = np.frombuffer(raw[off:off + hdr["n_cells"] * 12], np.float32).reshape(-1, 3); off += hdr["n_cells"] * 12
+        flags = np.frombuffer(raw[off:off + hdr["n_cells"]], np.uint8); off += hdr["n_cells"]
+        runs = np.frombuffer(raw[off:off + hdr["n_runs"] * 20], np.float32).reshape(-1, 5); off += hdr["n_runs"] * 20
+        path = np.frombuffer(raw[off:off + hdr["n_path"] * 12], np.float32).reshape(-1, 3)
+        return dict(hdr=hdr, cells=cells, flags=flags, runs=runs, path=path, version=ver)
+
+    def post_goal(self, goal):
+        data = json.dumps(goal if goal else {}).encode(); req = urllib.request.Request(self.base + "/api/nav/goal", data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=2.0) as r:
+            return json.loads(r.read().decode())
+
+
+class Inputs:
+    """W A S D and the mouse, nothing else."""
+    ALLOWED = ("w", "a", "s", "d")
+
+    def __init__(self, dry):
+        self.dry = dry; self.held = set()
+        if not dry:
+            import pydirectinput
+            pydirectinput.FAILSAFE = False; pydirectinput.PAUSE = 0; self.pdi = pydirectinput
+
+    def hold(self, key, down=True):
+        assert key in self.ALLOWED
+        if down and key in self.held or (not down and key not in self.held):
+            return
+        (self.held.add if down else self.held.discard)(key)
+        if not self.dry:
+            (self.pdi.keyDown if down else self.pdi.keyUp)(key)
+
+    def look(self, dx, dy=0):
+        if not self.dry and (dx or dy):
+            self.pdi.moveRel(int(round(dx)), int(round(dy)), relative=True)
+
+    def release_all(self):
+        for k in list(self.held):
+            self.hold(k, False)
+
+
+def f8_pressed():
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(VK_F8) & 0x8000)
+    except Exception:
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--server", default="http://localhost:8765"); ap.add_argument("--map", default=None); ap.add_argument("--maps-dir", default="D:\\maps")
+    ap.add_argument("--rad-per-px", type=float, default=None, help="mouse calibration (default: the map's calibration.json mouse_rad_per_px)")
+    ap.add_argument("--seed-kf", type=int, default=6); ap.add_argument("--seed-burst", type=float, default=0.6, help="seconds per strafe burst")
+    ap.add_argument("--min-goal", type=float, default=4.0); ap.add_argument("--min-run", type=int, default=20, help="frontier runs smaller than this are not goals"); ap.add_argument("--reach", type=float, default=1.2); ap.add_argument("--retry-after", type=float, default=120.0)
+    ap.add_argument("--no-path-after", type=float, default=20.0); ap.add_argument("--stuck-after", type=float, default=3.0); ap.add_argument("--stuck-m", type=float, default=0.3)
+    ap.add_argument("--lookahead", type=float, default=1.5); ap.add_argument("--go-deg", type=float, default=35.0); ap.add_argument("--stop-deg", type=float, default=60.0)
+    ap.add_argument("--max-turn-px", type=float, default=250.0, help="mouse pixels per tick at most (10 ticks a second)")
+    ap.add_argument("--dry", action="store_true", help="decide and print, send nothing"); ap.add_argument("--max-secs", type=float, default=0.0, help="stop after this long (0: never)")
+    a = ap.parse_args()
+    k_yaw = a.rad_per_px
+    if k_yaw is None and a.map:
+        try:
+            k_yaw = float(json.load(open(f"{a.maps_dir.rstrip(chr(92))}\\{a.map}\\calibration.json" if "\\" in a.maps_dir or ":" in a.maps_dir else f"{a.maps_dir}/{a.map}/calibration.json"))["mouse_rad_per_px"])
+        except Exception as e:
+            print(f"calibration not read ({e}); using the default", flush=True)
+    k_yaw = k_yaw or 0.00023271
+    http = Http(a.server); inp = Inputs(a.dry); nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
+    last_move = (None, 0.0); stuck_until = 0.0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0
+    print(f"nav_drive: {a.server}, {k_yaw * 1e3:.4f} mrad per mouse px, {'DRY RUN' if a.dry else 'live inputs'}; F8 stops", flush=True)
+    try:
+        while True:
+            if f8_pressed() or (a.max_secs and time.time() - t_start > a.max_secs):
+                print("stop", flush=True); break
+            tick = time.time()
+            try:
+                st = http.get_json("/api/state")
+            except Exception as e:
+                inp.release_all(); print(f"no state ({e})", flush=True); time.sleep(1.0); continue
+            pose = st.get("pose", {}); status = st.get("status", {}); n_kf = int(status.get("keyframes", 0) or 0)
+            if pose.get("source") in (None, "waiting", "error") or str(status.get("state", "")).startswith("waiting"):
+                inp.release_all()
+                if tick - last_log > 5:
+                    print(f"waiting for the capture ({status.get('state', pose.get('source'))})", flush=True); last_log = tick
+                time.sleep(0.5); continue
+            x, z, yaw = float(pose["x"]), float(pose["z"]), float(pose["yaw"])
+            # ---- seeding: strafe until the map has keyframes
+            if not seeded:
+                if n_kf >= a.seed_kf:
+                    seeded = True; inp.release_all(); print(f"seeded: {n_kf} keyframes", flush=True)
+                else:
+                    if seed_t0 is None:
+                        seed_t0 = tick; print("seeding: strafing left and right", flush=True)
+                    phase = int((tick - seed_t0) / a.seed_burst) % 4                      # right, pause, left, pause
+                    inp.hold("d", phase == 0); inp.hold("a", phase == 2)
+                    if tick - seed_t0 > 60:
+                        print("seeding gave no keyframes in 60 s; is the capture running and the game in front?", flush=True); seed_t0 = tick
+                    time.sleep(0.1); continue
+            # ---- the planner's state
+            if tick - last_nav_poll > 1.0:
+                last_nav_poll = tick
+                try:
+                    got = http.get_nav(nav_ver)
+                    if got is not None:
+                        nav = got; nav_ver = got["version"]
+                except Exception as e:
+                    print(f"nav: {e}", flush=True)
+            if nav is None:
+                inp.release_all()
+                if tick - last_log > 5:
+                    print(f"waiting for the planner's first world ({n_kf} keyframes)", flush=True); last_log = tick
+                time.sleep(0.5); continue
+            hdr = nav["hdr"]; note = hdr.get("note", ""); have_path = note.startswith("path") and len(nav["path"]) >= 2
+            # ---- goals
+            d_goal = math.hypot(goal[0] - x, goal[1] - z) if goal else None
+            if goal is not None and d_goal is not None and d_goal < a.reach:
+                print(f"reached the goal ({goal[0]:.1f}, {goal[1]:.1f})", flush=True); tried[tuple(goal)] = tick; goal = None; inp.release_all()
+            if goal is not None and not have_path and tick - goal_set_t > a.no_path_after:
+                print(f"no path to ({goal[0]:.1f}, {goal[1]:.1f}) for {a.no_path_after:.0f} s ({note}); giving it up", flush=True); tried[tuple(goal)] = tick; goal = None; inp.release_all()
+            if goal is None:
+                best = None; best_score = -1.0
+                for r in nav["runs"]:
+                    ge, gn, n_ = float(r[0]), float(r[1]), int(r[4]); d = math.hypot(ge - x, gn - z)
+                    if d < a.min_goal or n_ < a.min_run or any(math.hypot(ge - te, gn - tn) < 3.0 and tick - t < a.retry_after for (te, tn), t in tried.items()):
+                        continue
+                    score = n_ / max(d, 5.0)                                                 # big and near: the map grows outward from Mei
+                    if score > best_score:
+                        best = (ge, gn, n_, d); best_score = score
+                if best is None:
+                    inp.release_all()
+                    if tick - last_log > 5:
+                        print(f"no frontier run to go to ({len(nav['runs'])} runs, {len(tried)} tried)", flush=True); last_log = tick
+                    time.sleep(0.5); continue
+                goal = (best[0], best[1]); goal_set_t = tick; http.post_goal(dict(east=goal[0], north=goal[1]))
+                print(f"goal: frontier of {best[2]} cells at ({goal[0]:.1f}, {goal[1]:.1f}), {best[3]:.1f} m away", flush=True); inp.release_all(); time.sleep(0.2); continue
+            if not have_path:
+                inp.release_all()
+                if tick - last_log > 3:
+                    print(f"waiting for a path to ({goal[0]:.1f}, {goal[1]:.1f}): {note or 'planning'}", flush=True); last_log = tick
+                time.sleep(0.3); continue
+            # ---- following: the path point --lookahead ahead of the nearest one
+            P = nav["path"]; d2 = (P[:, 0] - x) ** 2 + (P[:, 2] - z) ** 2; i0 = int(np.argmin(d2)); j = i0
+            while j + 1 < len(P) and math.hypot(P[j, 0] - x, P[j, 2] - z) < a.lookahead:
+                j += 1
+            te, tn = float(P[j, 0]), float(P[j, 2]); want = math.atan2(te - x, tn - z); err = wrap(want - yaw)
+            px = max(-a.max_turn_px, min(a.max_turn_px, err / k_yaw)); inp.look(px, 0)
+            going = "w" in inp.held
+            if abs(err) < math.radians(a.go_deg):
+                going = True
+            elif abs(err) > math.radians(a.stop_deg):
+                going = False
+            if tick < stuck_until:
+                going = False
+            inp.hold("w", going)
+            # ---- stuck: W held, no progress
+            if going:
+                if last_move[0] is None or math.hypot(x - last_move[0][0], z - last_move[0][1]) > a.stuck_m:
+                    last_move = ((x, z), tick)
+                elif tick - last_move[1] > a.stuck_after:
+                    print(f"stuck at ({x:.1f}, {z:.1f}); backing off and giving up ({goal[0]:.1f}, {goal[1]:.1f})", flush=True)
+                    inp.hold("w", False)
+                    if not a.dry:
+                        inp.hold("s", True); time.sleep(0.6); inp.hold("s", False); inp.look(60 / math.degrees(k_yaw) if False else math.radians(60) / k_yaw, 0)
+                    tried[tuple(goal)] = tick; goal = None; last_move = (None, 0.0); stuck_until = tick + 1.0; continue
+            else:
+                last_move = (None, 0.0)
+            if tick - last_log > 1.0:
+                print(f"at ({x:.1f}, {z:.1f}) yaw {math.degrees(yaw):.0f}, goal {d_goal:.1f} m, path {len(P)} pts, heading off {math.degrees(err):+.0f} deg, {'W' if going else '-'}{' turn %+d px' % px if abs(px) > 5 else ''}", flush=True); last_log = tick
+            time.sleep(max(0.0, 0.1 - (time.time() - tick)))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        inp.release_all(); print("keys released", flush=True)
+
+
+if __name__ == "__main__":
+    main()
