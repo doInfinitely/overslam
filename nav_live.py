@@ -188,6 +188,7 @@ def main():
     ap.add_argument("--prefer-splat", action="store_true", help="use a keyframe's re-derived splat_depth.npz (splat_refine.py live, or splat_depth.py offline) instead of DepthAnything when it exists; with --tail, files that appear later replace the keyframe's depth in place")
     ap.add_argument("--scan-per-round", type=int, default=40, help="with --tail --prefer-splat: how many keyframes' re-derived files are checked per round")
     ap.add_argument("--points-res", type=float, default=0.2, help="with --state: also write the map's owned points pooled at this resolution (m) for the viewer (maps/<map>/nav_points.npz; 0: off)")
+    ap.add_argument("--start-snap", type=float, default=4.0, help="a start on a scrap not in the main piece is moved to the nearest main-piece cell within this distance (m)")
     ap.add_argument("--goal-snap", type=float, default=4.0, help="a goal off the ground is moved to the nearest frontier cell (else main-piece cell) within this distance (m)")
     ap.add_argument("--goal", default=None, help="east,north[,height]: plan to this after each rebuild (otherwise maps/<map>/nav_goal.json, which the page sets)")
     ap.add_argument("--voxel", type=float, default=0.25)
@@ -245,6 +246,8 @@ def main():
             return
         gp = md / "nav_goal.json"; state["goal_mtime"] = gp.stat().st_mtime if gp.exists() else None
         path = np.zeros((0, 3), np.float32); note = ""; goal = read_goal()
+        if state.get("goal_from") is not None:                                                # the driver's live pose: plan from there, not from the last keyframe
+            C = np.array(state["goal_from"], np.float64)
         if goal is not None and world.nodes is not None:
             s_ = world.ground_under(C[0], C[2], C[1]); g_ = world.nodes_at(goal[0], goal[1], goal[2] if len(goal) > 2 else goal_height(world, goal), tol=1.0 if len(goal) < 3 else 0.6)
             if not g_ and world.front is not None:
@@ -261,7 +264,7 @@ def main():
                 # the cell under the player is cut off (an island the wall inflation left): the nearest cell of the main piece
                 # within 2 m is the start instead
                 xyz = world.xyz(np.arange(world.nodes["n"])); d2 = (xyz[:, 0] - C[0]) ** 2 + (xyz[:, 2] - C[2]) ** 2; d2[~world.main] = 1e9; j = int(np.argmin(d2))
-                if d2[j] <= 4.0:
+                if d2[j] <= a.start_snap ** 2:
                     s_ = j
             if s_ is None:
                 note = "no ground under the player"
@@ -288,7 +291,8 @@ def main():
         if not gp.exists():
             return None
         try:
-            g = json.loads(gp.read_text()); return [float(g["east"]), float(g["north"])] + ([float(g["height"])] if g.get("height") is not None else [])
+            g = json.loads(gp.read_text()); state["goal_from"] = [float(g["from_east"]), float(g["from_y"]), float(g["from_north"])] if g.get("from_east") is not None else None
+            return [float(g["east"]), float(g["north"])] + ([float(g["height"])] if g.get("height") is not None else [])
         except Exception:
             return None
     def goal_height(world, goal):

@@ -401,7 +401,18 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 g = json.loads(body.decode() or "{}")
                 if g and "east" in g and "north" in g:
-                    tmp = gp.with_suffix(".tmp"); tmp.write_text(json.dumps(dict(east=float(g["east"]), north=float(g["north"]), height=(float(g["height"]) if g.get("height") is not None else None), t=time.time()))); tmp.replace(gp)
+                    rec = dict(east=float(g["east"]), north=float(g["north"]), height=(float(g["height"]) if g.get("height") is not None else None), t=time.time())
+                    for k in ("from_east", "from_north", "from_y"):
+                        if g.get(k) is not None:
+                            rec[k] = float(g[k])
+                    txt = json.dumps(rec); tmp = gp.with_suffix(".tmp")
+                    for attempt in range(6):                                                  # the planner may be reading the file this instant (Windows)
+                        try:
+                            tmp.write_text(txt); tmp.replace(gp); break
+                        except PermissionError:
+                            time.sleep(0.05)
+                    else:
+                        gp.write_text(txt)
                     return self._json(dict(ok=True, goal=g))
                 if gp.exists():
                     gp.unlink()

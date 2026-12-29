@@ -29,6 +29,7 @@ import ctypes
 import gzip
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -77,9 +78,13 @@ class Http:
             return json.loads(r.read().decode())
 
     def post_goal(self, goal):
+        """Never raises: a failed post is reported and retried at the next refresh."""
         data = json.dumps(goal if goal else {}).encode(); req = urllib.request.Request(self.base + "/api/nav/goal", data=data, method="POST")
-        with urllib.request.urlopen(req, timeout=2.0) as r:
-            return json.loads(r.read().decode())
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as r:
+                return json.loads(r.read().decode())
+        except Exception as e:
+            print(f"goal post failed: {e}", flush=True); return None
 
 
 class Inputs:
@@ -223,6 +228,8 @@ def main():
     ap.add_argument("--bumper-m", type=float, default=1.2, help="the bumper trips when the clearance straight ahead at body height, now or --horizon s ahead, is under this (0: no bumper)")
     ap.add_argument("--bumper-deg", type=float, default=18.0, help="half-width of the bumper's box about the view's centre"); ap.add_argument("--bumper-width", type=int, default=320, help="DepthAnything width for the bumper (speed)")
     ap.add_argument("--horizon", type=float, default=0.3, help="the bumper predicts the clearance this far ahead from the closing speed"); ap.add_argument("--ttc", type=float, default=0.5, help="the bumper trips under this time to collision (s)")
+    ap.add_argument("--goal-refresh", type=float, default=2.0, help="the goal is re-posted with her live pose this often (s), so the planner plans from where she is")
+    ap.add_argument("--tiny-start", type=int, default=50, help="a planner start that reaches fewer cells than this is a scrap: walk to the main piece instead")
     ap.add_argument("--off-map-m", type=float, default=1.5, help="the pose farther than this from any known cell of the main piece counts as off the map: head back to it")
     ap.add_argument("--slow-m", type=float, default=3.5, help="W is pulsed at half duty while anything is nearer than this ahead"); ap.add_argument("--rebuild-wait", type=float, default=4.0, help="after a bumper stop, wait this long for the planner to route around the wall")
     ap.add_argument("--deadband-deg", type=float, default=4.0, help="heading errors under this are left alone"); ap.add_argument("--turn-settle", type=float, default=0.7, help="seconds after a turn before the heading is judged again (the mapper's yaw lags the mouse)")
@@ -239,7 +246,7 @@ def main():
             print(f"calibration not read ({e}); using the default", flush=True)
     k_yaw = k_yaw or 0.00023271
     http = Http(a.server); inp = Inputs(a.dry); hints_on = not a.no_hints; bumper = Bumper(http, inp, (a.maps_dir.rstrip("\\/") + ("\\" if "\\" in a.maps_dir or ":" in a.maps_dir else "/") + a.map) if a.map else None, width=a.bumper_width, box_deg=a.bumper_deg, d_ref=a.bumper_m + 0.4, stop_m=a.bumper_m, horizon=a.horizon, ttc_s=a.ttc) if a.bumper_m > 0 else None; nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
-    last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; bumped = 0; trips = {}; n_ticks = 0; t_state = 0.0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
+    last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; bumped = 0; trips = {}; n_ticks = 0; t_state = 0.0; last_goal_post = 0.0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
     turn_sign = float(a.turn_sign) if a.turn_sign else 1.0
     if bumper is not None:
         bumper.hints = hints_on
@@ -314,6 +321,8 @@ def main():
                     print(f"waiting for the planner's first world ({n_kf} keyframes)", flush=True); last_log = tick
                 time.sleep(0.5); continue
             hdr = nav["hdr"]; note = hdr.get("note", ""); have_path = note.startswith("path") and len(nav["path"]) >= 2
+            if goal is not None and tick - last_goal_post > a.goal_refresh:                 # the planner plans from where she stands now
+                http.post_goal(dict(east=goal[0], north=goal[1], from_east=x, from_north=z, from_y=float(pose.get("y", 1.3)))); last_goal_post = tick
             # ---- off the map: the pose has drifted off the known ground (a wall took the odometry), the planner has no start.
             # Head straight for the nearest known cell of the main piece, bumper on, then ask for the plan again
             cells = nav["cells"]; main = (nav["flags"] & 1) > 0
@@ -321,7 +330,8 @@ def main():
                 dmain = np.hypot(cells[:, 0] - x, cells[:, 2] - z); dmain[~main] = 1e9; jn = int(np.argmin(dmain)); d_known = float(dmain[jn])
             else:
                 d_known = 1e9; jn = None
-            off_map = note.startswith("no ground under the player") or (d_known > a.off_map_m and d_known < 1e8)
+            m_reach = re.search(r"\((\d[\d,]*) cells reachable", note); tiny_start = m_reach is not None and int(m_reach.group(1).replace(",", "")) < a.tiny_start
+            off_map = note.startswith("no ground under the player") or (d_known > a.off_map_m and d_known < 1e8) or tiny_start
             if off_map and jn is not None and d_known < 20.0:
                 te, tn = float(cells[jn, 0]), float(cells[jn, 2]); want = math.atan2(te - x, tn - z); err = wrap(want - yaw); px = 0.0
                 if abs(err) > math.radians(a.deadband_deg) and tick >= turn_until:
@@ -340,10 +350,10 @@ def main():
                     elif ahead is not None and ahead < a.slow_m and going:
                         going = (ticks % 2 == 0)
                 inp.hold("w", going)
-                if d_known < 0.7 and goal is not None:
-                    http.post_goal(dict(east=goal[0], north=goal[1])); goal_set_t = tick                # back on the map: the plan again
+                if d_known < 0.7 and goal is not None and tick - last_goal_post > 1.0:
+                    http.post_goal(dict(east=goal[0], north=goal[1], from_east=x, from_north=z, from_y=float(pose.get("y", 1.3)))); goal_set_t = tick; last_goal_post = tick   # back on the map: the plan again
                 if tick - last_log > 1.0:
-                    print(f"off the map at ({x:.1f}, {z:.1f}): nearest known ground {d_known:.1f} m away, heading off {math.degrees(err):+.0f} deg, {'W' if going else '-'}, ahead {('%.1f m' % ahead) if ahead is not None else '?'}", flush=True); last_log = tick
+                    print(f"{'cut off' if tiny_start else 'off the map'} at ({x:.1f}, {z:.1f}): nearest main ground {d_known:.1f} m away, heading off {math.degrees(err):+.0f} deg, {'W' if going else '-'}, ahead {('%.1f m' % ahead) if ahead is not None else '?'}", flush=True); last_log = tick
                 ticks += 1; time.sleep(max(0.0, 0.1 - (time.time() - tick))); continue
             # ---- goals
             d_goal = math.hypot(goal[0] - x, goal[1] - z) if goal else None
@@ -372,7 +382,7 @@ def main():
                     i = int(np.random.default_rng().choice(cand)); best = (float(cells[i, 0]), float(cells[i, 2]), 0, float(d[i])); kind = "wander to"
                 else:
                     kind = f"frontier of {best[2]} cells at"
-                goal = (best[0], best[1]); goal_set_t = tick; http.post_goal(dict(east=goal[0], north=goal[1]))
+                goal = (best[0], best[1]); goal_set_t = tick; last_goal_post = tick; http.post_goal(dict(east=goal[0], north=goal[1], from_east=x, from_north=z, from_y=float(pose.get("y", 1.3))))
                 print(f"goal: {kind} ({goal[0]:.1f}, {goal[1]:.1f}), {best[3]:.1f} m away", flush=True); inp.release_all(); time.sleep(0.2); continue
             if not have_path:
                 inp.release_all()
