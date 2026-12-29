@@ -106,13 +106,13 @@ class Bumper:
     the floor line for metres, the near end of the depths in a central box (--bumper-deg each side of the view's centre,
     rows for 0.6-1.6 m above the floor at 0.5-3 m).  Runs in a thread; .clear is the clearance (m) and .t its time."""
 
-    def __init__(self, http, md, fov=103.0, width=640, box_deg=18.0, cam_h=1.32):
+    def __init__(self, http, md, fov=103.0, width=640, box_deg=18.0, cam_h=1.32, d_ref=1.6):
         import threading
         import carto_geom as G
         import stream_map as SM
         self.http = http; self.G = G; self.da = SM.DA(); self.W = width; self.H = int(round(width * 9 / 16)); self.K = G.intrinsics(G.focal_from_fov(fov, self.W), self.W, self.H); self.cam_h = cam_h
         masks = G.load_screen_masks(f"{md}/masks.npz" if md else None, (self.H, self.W)); self.mask = masks["any"] if masks is not None else np.zeros((self.H, self.W), bool)
-        half = int(round(math.tan(math.radians(box_deg)) * self.K[0, 0])); self.cols = (self.W // 2 - half, self.W // 2 + half)
+        half = int(round(math.tan(math.radians(box_deg)) * self.K[0, 0])); self.cols = (self.W // 2 - half, self.W // 2 + half); self.d_ref = d_ref
         self.clear = None; self.t = 0.0; self.pitch = 0.0; self.fit = None; self.n = 0; self.err = ""
         self.th = threading.Thread(target=self._run, daemon=True); self.th.start()
 
@@ -125,11 +125,11 @@ class Bumper:
         if self.fit is None:
             return None
         z = G.da_to_metric(raw, self.fit[0], self.fit[1], d_min=0.2, d_max=30.0)
-        # rows of the body band 0.6-1.6 m above the floor between 0.5 and 3 m, for this pitch: v = cy - f * tan(elevation)
+        # rows of the body band 0.6-1.6 m above the floor at the test distance, for this pitch: v = cy - f * tan(elevation).
+        # A nearer wall fills those rows too; the floor seen in them lies beyond 2.7 m and does not trip the bumper
         f = self.K[1, 1]; cy = self.K[1, 2]; rows = []
-        for d in (0.5, 3.0):
-            for y in (0.6, 1.6):
-                el = math.atan2(y - self.cam_h, d) + pitch; rows.append(cy - f * math.tan(el))
+        for y in (0.6, 1.6):
+            el = math.atan2(y - self.cam_h, self.d_ref) + pitch; rows.append(cy - f * math.tan(el))
         r0 = int(max(0, min(rows))); r1 = int(min(self.H - 1, max(rows))); c0, c1 = self.cols
         box = z[r0:r1 + 1, c0:c1 + 1]; m = np.isfinite(box) & ~self.mask[r0:r1 + 1, c0:c1 + 1]
         if m.sum() < 50:
@@ -182,7 +182,7 @@ def main():
         except Exception as e:
             print(f"calibration not read ({e}); using the default", flush=True)
     k_yaw = k_yaw or 0.00023271
-    http = Http(a.server); inp = Inputs(a.dry); bumper = Bumper(http, (a.maps_dir.rstrip("\\/") + ("\\" if "\\" in a.maps_dir or ":" in a.maps_dir else "/") + a.map) if a.map else None, box_deg=a.bumper_deg) if a.bumper_m > 0 else None; nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
+    http = Http(a.server); inp = Inputs(a.dry); bumper = Bumper(http, (a.maps_dir.rstrip("\\/") + ("\\" if "\\" in a.maps_dir or ":" in a.maps_dir else "/") + a.map) if a.map else None, box_deg=a.bumper_deg, d_ref=a.bumper_m + 0.3) if a.bumper_m > 0 else None; nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
     last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; bumped = 0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
     turn_sign = float(a.turn_sign) if a.turn_sign else 1.0
     print(f"nav_drive: {a.server}, {k_yaw * 1e3:.4f} mrad per mouse px, {'DRY RUN' if a.dry else 'live inputs'}; F8 stops", flush=True)
