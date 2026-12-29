@@ -14,9 +14,10 @@ must be the foreground window.
   following pure pursuit on the planner's path: the point --lookahead m ahead gives the heading; the whole heading
             error is turned in one go (closed loop on the mapper's yaw, judged again after --turn-settle s), W is held
             while the heading error is under --go-deg and released over --stop-deg;
-  bumper    DepthAnything on the mapper's newest stream frame several times a second: something nearer than
-            --bumper-m straight ahead at body height releases W before contact, and after half a second of it the goal
-            is given up (the ground model did not know that wall);
+  bumper    the screen grabbed at full rate, DepthAnything on it, the clearance straight ahead at body height and its
+            closing speed: W is released the instant the clearance now, or --horizon s ahead, falls under --bumper-m or
+            the time to collision under --ttc; W is pulsed at half duty within --slow-m; after a stop the goal is kept
+            through one rebuild (the new keyframes put the wall into the ground model) and given up at a second wall;
   stop      F8 (or Ctrl-C) releases every key and exits; --dry only prints the decisions.
 """
 from __future__ import annotations
@@ -102,54 +103,78 @@ class Inputs:
 
 
 class Bumper:
-    """What is straight ahead at body height, several times a second: DepthAnything on the mapper's newest stream frame,
-    the floor line for metres, the near end of the depths in a central box (--bumper-deg each side of the view's centre,
-    rows for 0.6-1.6 m above the floor at 0.5-3 m).  Runs in a thread; .clear is the clearance (m) and .t its time."""
+    """What is straight ahead at body height, as often as the GPU allows, and whether it is closing: the screen grabbed
+    directly (mss, like the mapper), DepthAnything at --bumper-width, the floor line for metres, the near end of the
+    depths in a central box (--bumper-deg each side, the rows of 0.6-1.6 m above the floor at the test distance).  The
+    clearance history gives the closing speed; the bumper trips on the clearance predicted --horizon s ahead or on the
+    time to collision, and releases W itself the moment it does.  .clear, .speed, .ttc, .t for the log."""
 
-    def __init__(self, http, md, fov=103.0, width=640, box_deg=18.0, cam_h=1.32, d_ref=1.6):
+    def __init__(self, http, inp, md, fov=103.0, width=320, box_deg=18.0, cam_h=1.32, d_ref=1.6, stop_m=1.2, horizon=0.3, ttc_s=0.5):
         import threading
         import carto_geom as G
         import stream_map as SM
-        self.http = http; self.G = G; self.da = SM.DA(); self.W = width; self.H = int(round(width * 9 / 16)); self.K = G.intrinsics(G.focal_from_fov(fov, self.W), self.W, self.H); self.cam_h = cam_h
+        self.http = http; self.inp = inp; self.G = G; self.da = SM.DA(); self.W = width; self.H = int(round(width * 9 / 16)); self.K = G.intrinsics(G.focal_from_fov(fov, self.W), self.W, self.H); self.cam_h = cam_h
         masks = G.load_screen_masks(f"{md}/masks.npz" if md else None, (self.H, self.W)); self.mask = masks["any"] if masks is not None else np.zeros((self.H, self.W), bool)
         half = int(round(math.tan(math.radians(box_deg)) * self.K[0, 0])); self.cols = (self.W // 2 - half, self.W // 2 + half); self.d_ref = d_ref
-        self.clear = None; self.t = 0.0; self.pitch = 0.0; self.fit = None; self.n = 0; self.err = ""
+        self.stop_m = stop_m; self.horizon = horizon; self.ttc_s = ttc_s
+        self.clear = None; self.speed = 0.0; self.ttc = None; self.t = 0.0; self.pitch = 0.0; self.fit = None; self.n = 0; self.err = ""; self.hist = []; self.tripped = False; self.armed = False; self.ms = 0.0
+        self.sct = None
+        try:
+            import mss
+            self.sct = (getattr(mss, "MSS", None) or mss.mss)(); self.mon = self.sct.monitors[1]
+        except Exception as e:
+            self.err = f"no screen grab ({e}); frames from the server"
         self.th = threading.Thread(target=self._run, daemon=True); self.th.start()
+
+    def grab(self):
+        import cv2
+        if self.sct is not None:
+            shot = self.sct.grab(self.mon); return cv2.cvtColor(np.asarray(shot), cv2.COLOR_BGRA2BGR)
+        with urllib.request.urlopen(self.http.base + "/api/frame.jpg", timeout=2.0) as r:
+            return cv2.imdecode(np.frombuffer(r.read(), np.uint8), cv2.IMREAD_COLOR)
 
     def clearance(self, bgr, pitch):
         import cv2
         G = self.G; frame = cv2.resize(bgr, (self.W, self.H), interpolation=cv2.INTER_AREA); raw = self.da.raw(frame)
-        fit = G.fit_floor_disparity(raw, self.K, cam_h=self.cam_h, step=2, pitch=pitch, min_pts=100)
+        fit = G.fit_floor_disparity(raw, self.K, cam_h=self.cam_h, step=1, pitch=pitch, min_pts=60)
         if fit is not None and fit["frac"] >= 0.3:
             self.fit = (fit["a"], fit["b"])
         if self.fit is None:
             return None
         z = G.da_to_metric(raw, self.fit[0], self.fit[1], d_min=0.2, d_max=30.0)
-        # rows of the body band 0.6-1.6 m above the floor at the test distance, for this pitch: v = cy - f * tan(elevation).
-        # A nearer wall fills those rows too; the floor seen in them lies beyond 2.7 m and does not trip the bumper
         f = self.K[1, 1]; cy = self.K[1, 2]; rows = []
         for y in (0.6, 1.6):
             el = math.atan2(y - self.cam_h, self.d_ref) + pitch; rows.append(cy - f * math.tan(el))
         r0 = int(max(0, min(rows))); r1 = int(min(self.H - 1, max(rows))); c0, c1 = self.cols
         box = z[r0:r1 + 1, c0:c1 + 1]; m = np.isfinite(box) & ~self.mask[r0:r1 + 1, c0:c1 + 1]
-        if m.sum() < 50:
+        if m.sum() < 30:
             return None
-        return float(np.percentile(box[m], 8))                                        # the near end, not the single nearest pixel
+        return float(np.percentile(box[m], 8))
 
     def _run(self):
-        import cv2
         while True:
             try:
-                with urllib.request.urlopen(self.http.base + "/api/frame.jpg", timeout=2.0) as r:
-                    buf = np.frombuffer(r.read(), np.uint8)
-                bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-                if bgr is not None:
-                    c = self.clearance(bgr, self.pitch); self.n += 1
-                    if c is not None:
-                        self.clear = c; self.t = time.time()
+                t0 = time.time(); bgr = self.grab()
+                if bgr is None:
+                    time.sleep(0.05); continue
+                c = self.clearance(bgr, self.pitch); t1 = time.time(); self.n += 1; self.ms = 0.8 * self.ms + 0.2 * (t1 - t0) * 1000 if self.ms else (t1 - t0) * 1000
+                if c is None:
+                    continue
+                self.hist.append((t1, c)); self.hist = [h for h in self.hist if t1 - h[0] <= 0.5]; self.clear = c; self.t = t1
+                # closing speed from the last half second (a line through the history), the clearance predicted --horizon
+                # ahead, the time to collision; trip on any of them while the driver is walking
+                if len(self.hist) >= 3:
+                    ts = np.array([h[0] for h in self.hist]); cs = np.array([h[1] for h in self.hist]); slope = np.polyfit(ts - ts[0], cs, 1)[0]; self.speed = -slope
+                else:
+                    self.speed = 0.0
+                self.ttc = (c / self.speed) if self.speed > 0.5 else None
+                pred = c - max(self.speed, 0.0) * self.horizon
+                if self.armed and (c < self.stop_m or pred < self.stop_m or (self.ttc is not None and self.ttc < self.ttc_s)):
+                    if not self.tripped:
+                        self.inp.hold("w", False)                                        # now, not at the next tick
+                    self.tripped = True
             except Exception as e:
-                self.err = str(e); time.sleep(0.5)
-            time.sleep(0.05)
+                self.err = str(e); time.sleep(0.3)
 
 
 def f8_pressed():
@@ -168,8 +193,10 @@ def main():
     ap.add_argument("--min-goal", type=float, default=4.0); ap.add_argument("--min-run", type=int, default=10, help="frontier runs smaller than this are not goals"); ap.add_argument("--wander-min", type=float, default=6.0); ap.add_argument("--wander-max", type=float, default=15.0); ap.add_argument("--reach", type=float, default=1.2); ap.add_argument("--retry-after", type=float, default=120.0)
     ap.add_argument("--no-path-after", type=float, default=20.0); ap.add_argument("--stuck-after", type=float, default=1.2, help="W held this long without --stuck-m of progress means blocked"); ap.add_argument("--stuck-m", type=float, default=0.5)
     ap.add_argument("--lookahead", type=float, default=1.2); ap.add_argument("--go-deg", type=float, default=35.0); ap.add_argument("--stop-deg", type=float, default=60.0)
-    ap.add_argument("--bumper-m", type=float, default=1.3, help="W is released when the frame shows something nearer than this straight ahead at body height (0: no bumper)")
-    ap.add_argument("--bumper-deg", type=float, default=18.0, help="half-width of the bumper's box about the view's centre")
+    ap.add_argument("--bumper-m", type=float, default=1.2, help="the bumper trips when the clearance straight ahead at body height, now or --horizon s ahead, is under this (0: no bumper)")
+    ap.add_argument("--bumper-deg", type=float, default=18.0, help="half-width of the bumper's box about the view's centre"); ap.add_argument("--bumper-width", type=int, default=320, help="DepthAnything width for the bumper (speed)")
+    ap.add_argument("--horizon", type=float, default=0.3, help="the bumper predicts the clearance this far ahead from the closing speed"); ap.add_argument("--ttc", type=float, default=0.5, help="the bumper trips under this time to collision (s)")
+    ap.add_argument("--slow-m", type=float, default=3.5, help="W is pulsed at half duty while anything is nearer than this ahead"); ap.add_argument("--rebuild-wait", type=float, default=4.0, help="after a bumper stop, wait this long for the planner to route around the wall")
     ap.add_argument("--deadband-deg", type=float, default=4.0, help="heading errors under this are left alone"); ap.add_argument("--turn-settle", type=float, default=0.7, help="seconds after a turn before the heading is judged again (the mapper's yaw lags the mouse)")
     ap.add_argument("--chunk-px", type=float, default=800.0, help="a turn is sent in mouse moves of at most this many pixels, back to back")
     ap.add_argument("--turn-sign", type=int, default=0, help="+1 or -1: the sense of the mapper's yaw against the mouse; 0 measures it during the wiggle")
@@ -182,8 +209,8 @@ def main():
         except Exception as e:
             print(f"calibration not read ({e}); using the default", flush=True)
     k_yaw = k_yaw or 0.00023271
-    http = Http(a.server); inp = Inputs(a.dry); bumper = Bumper(http, (a.maps_dir.rstrip("\\/") + ("\\" if "\\" in a.maps_dir or ":" in a.maps_dir else "/") + a.map) if a.map else None, box_deg=a.bumper_deg, d_ref=a.bumper_m + 0.3) if a.bumper_m > 0 else None; nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
-    last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; bumped = 0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
+    http = Http(a.server); inp = Inputs(a.dry); bumper = Bumper(http, inp, (a.maps_dir.rstrip("\\/") + ("\\" if "\\" in a.maps_dir or ":" in a.maps_dir else "/") + a.map) if a.map else None, width=a.bumper_width, box_deg=a.bumper_deg, d_ref=a.bumper_m + 0.4, stop_m=a.bumper_m, horizon=a.horizon, ttc_s=a.ttc) if a.bumper_m > 0 else None; nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
+    last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; bumped = 0; trips = {}; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
     turn_sign = float(a.turn_sign) if a.turn_sign else 1.0
     print(f"nav_drive: {a.server}, {k_yaw * 1e3:.4f} mrad per mouse px, {'DRY RUN' if a.dry else 'live inputs'}; F8 stops", flush=True)
     try:
@@ -311,16 +338,24 @@ def main():
                 going = False
             if tick < stuck_until:
                 going = False
-            if ahead is not None and ahead < a.bumper_m:                                     # something within reach straight ahead: W off before contact
-                going = False; bumped = bumped + 1 if bumped else 1
-            else:
-                bumped = 0
+            if bumper is not None:
+                bumper.armed = going
+                if bumper.tripped:
+                    # the bumper stopped her: a step back so the wall sits at a distance DepthAnything handles, then the goal is
+                    # kept through one rebuild (the keyframes just taken put that wall into the ground model); a second trip gives it up
+                    print(f"wall ahead: {bumper.clear:.1f} m closing at {bumper.speed:.1f} m/s; stopped", flush=True); bumper.tripped = False; bumper.armed = False
+                    if not a.dry:
+                        inp.hold("w", False); inp.hold("s", True); time.sleep(0.35); inp.hold("s", False)
+                    trips[tuple(goal)] = trips.get(tuple(goal), 0) + 1
+                    if trips[tuple(goal)] >= 2:
+                        print(f"second wall on the way to ({goal[0]:.1f}, {goal[1]:.1f}); giving it up", flush=True)
+                        if not a.dry:
+                            inp.look(turn_sign * math.radians(60) / k_yaw, 0); turn_until = time.time() + a.turn_settle
+                        tried[tuple(goal)] = tick; goal = None
+                    last_move = (None, 0.0); stuck_until = tick + a.rebuild_wait; continue
+                if ahead is not None and ahead < a.slow_m and going:
+                    going = (ticks % 2 == 0)                                                   # half speed near things: W pulsed at 5 Hz
             inp.hold("w", going)
-            if bumped >= 5:                                                                    # half a second of wall ahead: the planner did not know it; back off, another goal
-                print(f"wall ahead at {ahead:.1f} m; backing off and giving up ({goal[0]:.1f}, {goal[1]:.1f})", flush=True)
-                if not a.dry:
-                    inp.hold("s", True); time.sleep(0.5); inp.hold("s", False); inp.look(turn_sign * math.radians(60) / k_yaw, 0); turn_until = time.time() + a.turn_settle
-                tried[tuple(goal)] = tick; goal = None; last_move = (None, 0.0); stuck_until = tick + 1.0; bumped = 0; continue
             # ---- blocked: W held, no progress (a wall the ground model did not know): W off at once, a step back, a turn, another goal
             if going and tick >= turn_until:
                 if last_move[0] is None or math.hypot(x - last_move[0][0], z - last_move[0][1]) > a.stuck_m:
@@ -334,7 +369,7 @@ def main():
             elif not going:
                 last_move = (None, 0.0)
             if tick - last_log > 1.0:
-                print(f"at ({x:.1f}, {z:.1f}) yaw {math.degrees(yaw):.0f}, goal {d_goal:.1f} m, path {len(P)} pts, heading off {math.degrees(err):+.0f} deg, {'W' if going else '-'}{' turn %+d px' % px if abs(px) > 5 else ''}, ahead {('%.1f m' % ahead) if ahead is not None else '?'}{(' (' + bumper.err[:40] + ')') if bumper is not None and bumper.err and bumper.n == 0 else ''}; {ticks / max(1e-6, tick - t_ticks):.0f} ticks/s", flush=True); last_log = tick; ticks = 0; t_ticks = tick
+                print(f"at ({x:.1f}, {z:.1f}) yaw {math.degrees(yaw):.0f}, goal {d_goal:.1f} m, path {len(P)} pts, heading off {math.degrees(err):+.0f} deg, {'W' if going else '-'}{' turn %+d px' % px if abs(px) > 5 else ''}, ahead {('%.1f m' % ahead) if ahead is not None else '?'}{(' closing %.1f m/s' % bumper.speed) if bumper is not None and bumper.speed > 0.5 else ''}{(' bumper %.0f ms' % bumper.ms) if bumper is not None else ''}{(' (' + bumper.err[:50] + ')') if bumper is not None and bumper.err and bumper.n == 0 else ''}; {ticks / max(1e-6, tick - t_ticks):.0f} ticks/s", flush=True); last_log = tick; ticks = 0; t_ticks = tick
             ticks += 1; time.sleep(max(0.0, 0.1 - (time.time() - tick)))
     except KeyboardInterrupt:
         pass
