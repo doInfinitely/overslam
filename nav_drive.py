@@ -14,6 +14,9 @@ must be the foreground window.
   following pure pursuit on the planner's path: the point --lookahead m ahead gives the heading; the whole heading
             error is turned in one go (closed loop on the mapper's yaw, judged again after --turn-settle s), W is held
             while the heading error is under --go-deg and released over --stop-deg;
+  bumper    DepthAnything on the mapper's newest stream frame several times a second: something nearer than
+            --bumper-m straight ahead at body height releases W before contact, and after half a second of it the goal
+            is given up (the ground model did not know that wall);
   stop      F8 (or Ctrl-C) releases every key and exits; --dry only prints the decisions.
 """
 from __future__ import annotations
@@ -98,6 +101,57 @@ class Inputs:
             self.hold(k, False)
 
 
+class Bumper:
+    """What is straight ahead at body height, several times a second: DepthAnything on the mapper's newest stream frame,
+    the floor line for metres, the near end of the depths in a central box (--bumper-deg each side of the view's centre,
+    rows for 0.6-1.6 m above the floor at 0.5-3 m).  Runs in a thread; .clear is the clearance (m) and .t its time."""
+
+    def __init__(self, http, md, fov=103.0, width=640, box_deg=18.0, cam_h=1.32):
+        import threading
+        import carto_geom as G
+        import stream_map as SM
+        self.http = http; self.G = G; self.da = SM.DA(); self.W = width; self.H = int(round(width * 9 / 16)); self.K = G.intrinsics(G.focal_from_fov(fov, self.W), self.W, self.H); self.cam_h = cam_h
+        masks = G.load_screen_masks(f"{md}/masks.npz" if md else None, (self.H, self.W)); self.mask = masks["any"] if masks is not None else np.zeros((self.H, self.W), bool)
+        half = int(round(math.tan(math.radians(box_deg)) * self.K[0, 0])); self.cols = (self.W // 2 - half, self.W // 2 + half)
+        self.clear = None; self.t = 0.0; self.pitch = 0.0; self.fit = None; self.n = 0; self.err = ""
+        self.th = threading.Thread(target=self._run, daemon=True); self.th.start()
+
+    def clearance(self, bgr, pitch):
+        import cv2
+        G = self.G; frame = cv2.resize(bgr, (self.W, self.H), interpolation=cv2.INTER_AREA); raw = self.da.raw(frame)
+        fit = G.fit_floor_disparity(raw, self.K, cam_h=self.cam_h, step=2, pitch=pitch, min_pts=100)
+        if fit is not None and fit["frac"] >= 0.3:
+            self.fit = (fit["a"], fit["b"])
+        if self.fit is None:
+            return None
+        z = G.da_to_metric(raw, self.fit[0], self.fit[1], d_min=0.2, d_max=30.0)
+        # rows of the body band 0.6-1.6 m above the floor between 0.5 and 3 m, for this pitch: v = cy - f * tan(elevation)
+        f = self.K[1, 1]; cy = self.K[1, 2]; rows = []
+        for d in (0.5, 3.0):
+            for y in (0.6, 1.6):
+                el = math.atan2(y - self.cam_h, d) + pitch; rows.append(cy - f * math.tan(el))
+        r0 = int(max(0, min(rows))); r1 = int(min(self.H - 1, max(rows))); c0, c1 = self.cols
+        box = z[r0:r1 + 1, c0:c1 + 1]; m = np.isfinite(box) & ~self.mask[r0:r1 + 1, c0:c1 + 1]
+        if m.sum() < 50:
+            return None
+        return float(np.percentile(box[m], 8))                                        # the near end, not the single nearest pixel
+
+    def _run(self):
+        import cv2
+        while True:
+            try:
+                with urllib.request.urlopen(self.http.base + "/api/frame.jpg", timeout=2.0) as r:
+                    buf = np.frombuffer(r.read(), np.uint8)
+                bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+                if bgr is not None:
+                    c = self.clearance(bgr, self.pitch); self.n += 1
+                    if c is not None:
+                        self.clear = c; self.t = time.time()
+            except Exception as e:
+                self.err = str(e); time.sleep(0.5)
+            time.sleep(0.05)
+
+
 def f8_pressed():
     try:
         return bool(ctypes.windll.user32.GetAsyncKeyState(VK_F8) & 0x8000)
@@ -112,8 +166,10 @@ def main():
     ap.add_argument("--seed-burst", type=float, default=0.08, help="seconds of each A or D tap in the wiggle"); ap.add_argument("--wiggle-taps", type=int, default=16, help="taps in the wiggle (A D A D ...)")
     ap.add_argument("--wiggle-deg", type=float, default=16.0, help="the look each way during the wiggle (the mapper keyframes every 15 deg)")
     ap.add_argument("--min-goal", type=float, default=4.0); ap.add_argument("--min-run", type=int, default=10, help="frontier runs smaller than this are not goals"); ap.add_argument("--wander-min", type=float, default=6.0); ap.add_argument("--wander-max", type=float, default=15.0); ap.add_argument("--reach", type=float, default=1.2); ap.add_argument("--retry-after", type=float, default=120.0)
-    ap.add_argument("--no-path-after", type=float, default=20.0); ap.add_argument("--stuck-after", type=float, default=3.0); ap.add_argument("--stuck-m", type=float, default=0.3)
-    ap.add_argument("--lookahead", type=float, default=1.5); ap.add_argument("--go-deg", type=float, default=35.0); ap.add_argument("--stop-deg", type=float, default=60.0)
+    ap.add_argument("--no-path-after", type=float, default=20.0); ap.add_argument("--stuck-after", type=float, default=1.2, help="W held this long without --stuck-m of progress means blocked"); ap.add_argument("--stuck-m", type=float, default=0.5)
+    ap.add_argument("--lookahead", type=float, default=1.2); ap.add_argument("--go-deg", type=float, default=35.0); ap.add_argument("--stop-deg", type=float, default=60.0)
+    ap.add_argument("--bumper-m", type=float, default=1.3, help="W is released when the frame shows something nearer than this straight ahead at body height (0: no bumper)")
+    ap.add_argument("--bumper-deg", type=float, default=18.0, help="half-width of the bumper's box about the view's centre")
     ap.add_argument("--deadband-deg", type=float, default=4.0, help="heading errors under this are left alone"); ap.add_argument("--turn-settle", type=float, default=0.7, help="seconds after a turn before the heading is judged again (the mapper's yaw lags the mouse)")
     ap.add_argument("--chunk-px", type=float, default=800.0, help="a turn is sent in mouse moves of at most this many pixels, back to back")
     ap.add_argument("--turn-sign", type=int, default=0, help="+1 or -1: the sense of the mapper's yaw against the mouse; 0 measures it during the wiggle")
@@ -126,8 +182,8 @@ def main():
         except Exception as e:
             print(f"calibration not read ({e}); using the default", flush=True)
     k_yaw = k_yaw or 0.00023271
-    http = Http(a.server); inp = Inputs(a.dry); nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
-    last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
+    http = Http(a.server); inp = Inputs(a.dry); bumper = Bumper(http, (a.maps_dir.rstrip("\\/") + ("\\" if "\\" in a.maps_dir or ":" in a.maps_dir else "/") + a.map) if a.map else None, box_deg=a.bumper_deg) if a.bumper_m > 0 else None; nav = None; nav_ver = None; goal = None; goal_set_t = 0.0; tried = {}; seeded = False; seed_t0 = None; seed_phase = 0
+    last_move = (None, 0.0); stuck_until = 0.0; turn_until = 0.0; bumped = 0; t_start = time.time(); last_log = 0.0; last_nav_poll = 0.0; seeded_at = 0.0; wig_i = 0; ticks = 0; t_ticks = time.time()
     turn_sign = float(a.turn_sign) if a.turn_sign else 1.0
     print(f"nav_drive: {a.server}, {k_yaw * 1e3:.4f} mrad per mouse px, {'DRY RUN' if a.dry else 'live inputs'}; F8 stops", flush=True)
     try:
@@ -146,6 +202,9 @@ def main():
                     print(f"waiting for the capture ({status.get('state', pose.get('source'))})", flush=True); last_log = tick
                 time.sleep(0.5); continue
             x, z, yaw = float(pose["x"]), float(pose["z"]), float(pose["yaw"])
+            if bumper is not None:
+                bumper.pitch = float(pose.get("pitch", 0.0) or 0.0)
+            ahead = bumper.clear if (bumper is not None and time.time() - bumper.t < 0.8) else None
             # ---- the wiggle: one small step right, left and back with a look of --wiggle-deg each way (the mapper takes a
             # keyframe per 15 deg of turn), then navigation; again only if the planner still has nothing ten seconds later
             if not seeded:
@@ -252,21 +311,30 @@ def main():
                 going = False
             if tick < stuck_until:
                 going = False
+            if ahead is not None and ahead < a.bumper_m:                                     # something within reach straight ahead: W off before contact
+                going = False; bumped = bumped + 1 if bumped else 1
+            else:
+                bumped = 0
             inp.hold("w", going)
-            # ---- stuck: W held, no progress
-            if going:
+            if bumped >= 5:                                                                    # half a second of wall ahead: the planner did not know it; back off, another goal
+                print(f"wall ahead at {ahead:.1f} m; backing off and giving up ({goal[0]:.1f}, {goal[1]:.1f})", flush=True)
+                if not a.dry:
+                    inp.hold("s", True); time.sleep(0.5); inp.hold("s", False); inp.look(turn_sign * math.radians(60) / k_yaw, 0); turn_until = time.time() + a.turn_settle
+                tried[tuple(goal)] = tick; goal = None; last_move = (None, 0.0); stuck_until = tick + 1.0; bumped = 0; continue
+            # ---- blocked: W held, no progress (a wall the ground model did not know): W off at once, a step back, a turn, another goal
+            if going and tick >= turn_until:
                 if last_move[0] is None or math.hypot(x - last_move[0][0], z - last_move[0][1]) > a.stuck_m:
                     last_move = ((x, z), tick)
                 elif tick - last_move[1] > a.stuck_after:
-                    print(f"stuck at ({x:.1f}, {z:.1f}); backing off and giving up ({goal[0]:.1f}, {goal[1]:.1f})", flush=True)
+                    print(f"blocked at ({x:.1f}, {z:.1f}); backing off and giving up ({goal[0]:.1f}, {goal[1]:.1f})", flush=True)
                     inp.hold("w", False)
                     if not a.dry:
                         inp.hold("s", True); time.sleep(0.6); inp.hold("s", False); inp.look(turn_sign * math.radians(60) / k_yaw, 0); turn_until = time.time() + a.turn_settle
                     tried[tuple(goal)] = tick; goal = None; last_move = (None, 0.0); stuck_until = tick + 1.0; continue
-            else:
+            elif not going:
                 last_move = (None, 0.0)
             if tick - last_log > 1.0:
-                print(f"at ({x:.1f}, {z:.1f}) yaw {math.degrees(yaw):.0f}, goal {d_goal:.1f} m, path {len(P)} pts, heading off {math.degrees(err):+.0f} deg, {'W' if going else '-'}{' turn %+d px' % px if abs(px) > 5 else ''}; {ticks / max(1e-6, tick - t_ticks):.0f} ticks/s", flush=True); last_log = tick; ticks = 0; t_ticks = tick
+                print(f"at ({x:.1f}, {z:.1f}) yaw {math.degrees(yaw):.0f}, goal {d_goal:.1f} m, path {len(P)} pts, heading off {math.degrees(err):+.0f} deg, {'W' if going else '-'}{' turn %+d px' % px if abs(px) > 5 else ''}, ahead {('%.1f m' % ahead) if ahead is not None else '?'}{(' (' + bumper.err[:40] + ')') if bumper is not None and bumper.err and bumper.n == 0 else ''}; {ticks / max(1e-6, tick - t_ticks):.0f} ticks/s", flush=True); last_log = tick; ticks = 0; t_ticks = tick
             ticks += 1; time.sleep(max(0.0, 0.1 - (time.time() - tick)))
     except KeyboardInterrupt:
         pass

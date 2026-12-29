@@ -33,6 +33,7 @@ class NavParams:
     max_drop: float = 3.0
     stride: int = 2
     fill: float = 1.0          # empty columns within this radius take the nearest column's layers
+    body: float = 0.4          # the traveller's half-width: ground within it of a wall is not walkable (0.5 cost a third more cells on kr6)
     frontier_min: int = 6
 
 
@@ -98,6 +99,21 @@ class GroundWorld:
             src_col = iy[tr, tc].astype(np.int64) * ncx + ix[tr, tc]; lo_ = np.searchsorted(cs, src_col); hi_ = np.searchsorted(cs, src_col, side="right"); cnt = hi_ - lo_
             tot = int(cnt.sum()); rep_t = np.repeat(np.arange(len(tr)), cnt); within = np.arange(tot) - np.repeat(np.cumsum(cnt) - cnt, cnt); src = order[lo_[rep_t] + within]
             wc = np.concatenate([wc, tc[rep_t]]); wr = np.concatenate([wr, tr[rep_t]]); wz = np.concatenate([wz, wz[src]]); h = np.concatenate([h, h[src]])
+        # ---- the body: a cell with a solid voxel between 0.6 and 1.6 m above it in any column within --body is beside a
+        # wall, a fence, a post, and the traveller's centre cannot be there.  The band starts above what a stair rises
+        # across that radius (0.22 m a cell), so treads keep their neighbours; the walked ground is added afterwards
+        # and is exempt (the camera was there)
+        if a.body > 0 and len(wz):
+            rc = int(math.ceil(a.body / v)); keep = np.ones(len(wz), bool); nzz = Cn.shape[0]
+            zb = np.clip(np.floor((h + 0.6) / v).astype(np.int64) - self.vy0, 0, nzz - 1); zt = np.clip(np.floor((h + 1.6) / v).astype(np.int64) - self.vy0, 0, nzz - 1)
+            for dy in range(-rc, rc + 1):
+                for dx in range(-rc, rc + 1):
+                    if (dx * v) ** 2 + (dy * v) ** 2 > a.body ** 2 + 1e-6:
+                        continue
+                    r2 = np.clip(wr + dy, 0, ncz - 1); c2 = np.clip(wc + dx, 0, ncx - 1)
+                    for j in range(int(math.ceil(1.0 / v)) + 1):
+                        zq = np.minimum(zb + j, zt); keep &= Cn[zq, r2, c2] < a.solid
+            self.stats["beside_wall"] = int((~keep).sum()); wz, wr, wc, h = wz[keep], wr[keep], wc[keep], h[keep]
         nodes = dict(col=wc, row=wr, z=wz, h=h.astype(np.float32)); nodes["n"] = len(wc)
         # ---- walked ground: each camera's floor joins its column's nearest layer or becomes a node; consecutive ones link
         self.walk_links = None
@@ -244,7 +260,7 @@ class GroundWorld:
 
     def summary(self):
         s = self.stats if self.nodes is not None else {}
-        return (f"{self.n_points:,} points -> {s.get('ground', 0):,} ground slabs of {s.get('slabs', 0):,} ({s.get('walls', 0):,} walls, {s.get('covered', 0):,} covered, {s.get('sandwiched', 0):,} sandwiched, {s.get('unseen', 0):,} not seen from above); "
+        return (f"{self.n_points:,} points -> {s.get('ground', 0):,} ground slabs of {s.get('slabs', 0):,} ({s.get('walls', 0):,} walls, {s.get('covered', 0):,} covered, {s.get('sandwiched', 0):,} sandwiched, {s.get('unseen', 0):,} not seen from above), {s.get('beside_wall', 0):,} cells beside walls; "
                 f"{self.nodes['n'] if self.nodes else 0:,} cells, {getattr(self, 'n_edges', 0):,} steps, main piece {100 * float(self.main.mean()) if self.main is not None and len(self.main) else 0:.0f}%, frontier {int(self.front.sum()) if self.front is not None else 0:,} cells in {len(self.runs)} runs")
 
 
@@ -318,7 +334,7 @@ class GlobalWorld(GroundWorld):
         if not self.tiles:
             self.nodes = None; return
         vox = np.concatenate([t_["vox"] for t_ in self.tiles.values()]); h = np.concatenate([t_["h"] for t_ in self.tiles.values()])
-        self.n_points = sum(t_["n_points"] for t_ in self.tiles.values()); self.stats = {k: sum(t_["stats"].get(k, 0) for t_ in self.tiles.values()) for k in ("slabs", "walls", "covered", "sandwiched", "unseen", "ground")}
+        self.n_points = sum(t_["n_points"] for t_ in self.tiles.values()); self.stats = {k: sum(t_["stats"].get(k, 0) for t_ in self.tiles.values()) for k in ("slabs", "walls", "covered", "sandwiched", "unseen", "ground", "beside_wall")}
         col = vox[:, 0] - self.cx0; row = vox[:, 1] - self.cz0; z = vox[:, 2] - self.vy0; ncx, ncz, nz = self.ncx, self.ncz, self.nz
         nodes = dict(col=col, row=row, z=z, h=h.astype(np.float32)); nodes["n"] = len(col)
         self.walk_links = None
