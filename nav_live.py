@@ -27,7 +27,7 @@ import torch
 from scipy.sparse.csgraph import dijkstra
 
 import carto_geom as G
-from nav_core import GroundWorld, NavParams
+from nav_core import GlobalWorld, GroundWorld, NavParams
 from stereo_points import rot_world_to_cam
 
 
@@ -80,6 +80,19 @@ class KeyframeStore:
             self.best[j] = torch.where(seen_k & (dk < bj), dk, bj).half()                                       # k sees j's points, closer
         self.best.append(best.half()); return k, len(near)
 
+    def replace(self, k, depth_np):
+        """A keyframe's depth re-derived later (the refiner, an offline splat pass): its record is rebuilt against the
+        neighbours and the neighbours take its new points into theirs.  (Points its old depth had taken from a neighbour
+        stay with that neighbour's record until the next full pass; a hole at worst, never a duplicate.)"""
+        self.depth[k] = torch.tensor(depth_np, dtype=torch.float16, device=self.dev); Xw, dist, fin = self._points(k); self.n_px[k] = int(fin.sum()); best = dist.clone(); nk = self._normals(k)
+        dcam = torch.stack(self.cams).sub(self.cams[k]).norm(dim=1); dcam[k] = 1e9; near = torch.nonzero(dcam < self.reach).flatten()
+        if len(near) > self.max_neighbours:
+            near = near[torch.argsort(dcam[near])[:self.max_neighbours]]
+        for j in near.tolist():
+            nj = self._normals(j); seen, dj = self._seen_by(j, Xw, nj); best = torch.where(seen & (dj < best), dj, best)
+            Xj, dist_j, _ = self._points(j); seen_k, dk = self._seen_by(k, Xj, nk); bj = self.best[j].float(); self.best[j] = torch.where(seen_k & (dk < bj), dk, bj).half()
+        self.best[k] = best.half(); return len(near)
+
     def owned(self, k):
         Xw, dist, fin = self._points(k); return fin & (self.best[k].float() >= (1.0 - self.margin) * dist), Xw
 
@@ -103,11 +116,15 @@ class KeyframeStore:
         uk, inv = torch.unique(keys, return_inverse=True); acc = torch.zeros((len(uk), 7), device=self.dev).index_add_(0, inv, sums)
         n_ = acc[:, 6:7]; pos = (acc[:, :3] / n_).cpu().numpy().astype(np.float32); col = (acc[:, 3:6] / n_).clamp(0, 255).cpu().numpy().astype(np.uint8); return pos, col
 
-    def owned_points(self, ks):
-        """Owned points of these keyframes as numpy (N,3) east/up/north, with the owner's height above each, and the keyframe index."""
+    def owned_points(self, ks, box=None):
+        """Owned points of these keyframes as numpy (N,3) east/up/north, with the owner's height above each, and the keyframe
+        index; box = (e0, e1, n0, n1) keeps only the points inside it."""
         P = []; dh = []; kf = []
         for k in ks:
-            own, Xw = self.owned(k); pts = Xw[own]; P.append(pts.cpu().numpy()); dh.append((self.cams[k][1] - pts[:, 1]).cpu().numpy()); kf.append(np.full(len(pts), k, np.int32))
+            own, Xw = self.owned(k); pts = Xw[own]
+            if box is not None:
+                inb = (pts[:, 0] >= box[0]) & (pts[:, 0] <= box[1]) & (pts[:, 2] >= box[2]) & (pts[:, 2] <= box[3]); pts = pts[inb]
+            P.append(pts.cpu().numpy()); dh.append((self.cams[k][1] - pts[:, 1]).cpu().numpy()); kf.append(np.full(len(pts), k, np.int32))
         if not P:
             return np.zeros((0, 3), np.float32), np.zeros(0, np.float32), np.zeros(0, np.int32)
         return np.concatenate(P), np.concatenate(dh), np.concatenate(kf)
@@ -150,7 +167,8 @@ def main():
     ap.add_argument("--reach", type=float, default=20.0, help="cameras within this distance compete for ownership (m)")
     ap.add_argument("--owner-margin", type=float, default=0.01)
     ap.add_argument("--max-neighbours", type=int, default=48, help="at most this many of the nearest cameras compete for a new keyframe's pixels (ownership cost is linear in it)")
-    ap.add_argument("--window", type=float, default=20.0, help="half-size of the planning window around the player (m)")
+    ap.add_argument("--tile", type=float, default=16.0, help="the world is rebuilt in tiles of this size (m); a new keyframe dirties the tiles within --d-max of it")
+    ap.add_argument("--points-every", type=int, default=2, help="write the viewer's pooled points every this many rebuilds (the whole map each time)")
     ap.add_argument("--rebuild-every", type=int, default=10, help="rebuild the ground world every this many keyframes")
     ap.add_argument("--max-kf", type=int, default=None); ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--replay", action="store_true", help="run the map's keyframes in order at full speed")
@@ -160,8 +178,9 @@ def main():
     ap.add_argument("--route", default=None, help="east,north,height:east,north,height to plan at the end")
     ap.add_argument("--dump-ply", default=None, help="write every owned point (with kf) as a .ply slice_view can open")
     ap.add_argument("--state", default=None, help="write the window's ground, frontier and path here (.npz) after each rebuild (default with --tail: maps/<map>/nav_state.npz, where map_server serves it as /api/nav)")
-    ap.add_argument("--prefer-splat", action="store_true", help="use a keyframe's refined splat_depth.npz (from splat_refine.py) instead of DepthAnything when it exists")
-    ap.add_argument("--points-res", type=float, default=0.12, help="with --state: also write the window's owned points pooled at this resolution (m) for the viewer (maps/<map>/nav_points.npz; 0: off)")
+    ap.add_argument("--prefer-splat", action="store_true", help="use a keyframe's re-derived splat_depth.npz (splat_refine.py live, or splat_depth.py offline) instead of DepthAnything when it exists; with --tail, files that appear later replace the keyframe's depth in place")
+    ap.add_argument("--scan-per-round", type=int, default=40, help="with --tail --prefer-splat: how many keyframes' re-derived files are checked per round")
+    ap.add_argument("--points-res", type=float, default=0.2, help="with --state: also write the map's owned points pooled at this resolution (m) for the viewer (maps/<map>/nav_points.npz; 0: off)")
     ap.add_argument("--goal", default=None, help="east,north[,height]: plan to this after each rebuild (otherwise maps/<map>/nav_goal.json, which the page sets)")
     ap.add_argument("--voxel", type=float, default=0.25)
     a = ap.parse_args()
@@ -175,16 +194,24 @@ def main():
     cal = md / "calibration.json"
     if cal.exists():
         fit_cache["global"] = (float(json.loads(cal.read_text()).get("da_scale", 1.0)), 0.0)
-    cams_world = []; t_ingest = []; t_own = []; t_build = []; srcs = {}; state = dict(world=None, last_build=0.0, since_build=0, done=set())
+    cams_world = []; t_ingest = []; t_own = []; t_build = []; srcs = {}; state = dict(world=None, last_build=0.0, since_build=0, done=set(), dirty=set())
+    kf_burst = []; ingested_at = []; replaced_at = {}
+    gw = GlobalWorld(params, tile=a.tile)
     def ingest(b, pose):
         t0 = time.time(); C = np.array([pose[0], cam_h + pose[1], pose[2]]); R = rot_world_to_cam(float(pose[3]), float(pose[4]))
         dep, src = metric_depth(md, b, K, W, H, cam_h, pose, mask, a.d_max, fit_cache, prefer_splat=a.prefer_splat); srcs[src] = srcs.get(src, 0) + 1
         img = cv2.imread(str(md / "frames" / f"burst_{b:04d}" / "f00.jpg")); colour = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)[..., ::-1].copy() if img is not None else None; t1 = time.time()
-        k, nn = store.add(dep, C, R, colour); cams_world.append(C); t_ingest.append(t1 - t0); t_own.append(time.time() - t1); state["since_build"] += 1; state["done"].add(b); return k, nn, C
+        k, nn = store.add(dep, C, R, colour); cams_world.append(C); t_ingest.append(t1 - t0); t_own.append(time.time() - t1); state["since_build"] += 1; state["done"].add(b); kf_burst.append(b); ingested_at.append(time.time())
+        state["dirty"] |= gw.tiles_in_disc(float(C[0]), float(C[2]), a.d_max + 0.5)                 # its points, and the points it may have taken, lie within d_max of it
+        return k, nn, C
+    def points_in_box(e0, e1, n0, n1):
+        cw = np.array(cams_world); ce, cn = (e0 + e1) / 2, (n0 + n1) / 2; half = math.hypot(e1 - e0, n1 - n0) / 2 + a.d_max
+        ks = [j for j in range(len(cw)) if math.hypot(cw[j][0] - ce, cw[j][2] - cn) < half]
+        pts, dh, kf = store.owned_points(ks, box=(e0, e1, n0, n1)); return pts, dh
     def rebuild(k, nn, C):
-        t3 = time.time(); cw = np.array(cams_world); near = [j for j in range(len(cw)) if np.linalg.norm(cw[j] - C) < a.window + min(a.d_max, 10.0)]     # cameras that can land points in the window
-        pts, dh, kf = store.owned_points(near); box = (np.abs(pts[:, 0] - C[0]) <= a.window) & (np.abs(pts[:, 2] - C[2]) <= a.window)
-        world = GroundWorld(pts[box], dh[box], params, walked=cw); t_build.append(time.time() - t3); state.update(world=world, last_build=time.time(), since_build=0)
+        t3 = time.time(); cw = np.array(cams_world); dirty = set(state["dirty"]); state["dirty"] = set()
+        gw.rebuild_tiles(dirty, points_in_box); t_tiles = time.time() - t3; gw.finalize(walked=cw); world = gw; t_build.append(time.time() - t3); state.update(world=world, last_build=time.time(), since_build=0)
+        near = range(len(cw)); state["build_note"] = f"{len(dirty)} tiles in {t_tiles:.1f}s, graph {time.time() - t3 - t_tiles:.1f}s"
         path = np.zeros((0, 3), np.float32); note = ""; goal = read_goal()
         if goal is not None and world.nodes is not None:
             s_ = world.ground_under(C[0], C[2], C[1]); g_ = world.nodes_at(goal[0], goal[1], goal[2] if len(goal) > 2 else goal_height(world, goal), tol=1.0 if len(goal) < 3 else 0.6)
@@ -200,9 +227,9 @@ def main():
                     path = res.astype(np.float32); dz = np.diff(path[:, 1]); note = f"path {info:.1f} m, climbs {dz[dz > 0].sum():.1f} m"
             print(f"     goal ({goal[0]:.1f}, {goal[1]:.1f}): {note}", flush=True)
         state["path"] = path; state["note"] = note
-        print(f"  kf {k:4d}: ingest {1000 * np.mean(t_ingest[-a.rebuild_every:]):.0f} ms, ownership {1000 * np.mean(t_own[-a.rebuild_every:]):.0f} ms ({nn} neighbours); window of {len(near)} keyframes: {world.summary()}; built in {t_build[-1]:.1f}s", flush=True)
-        if a.state and a.points_res > 0:
-            t4 = time.time(); pos, col = store.pooled_points(near, res=a.points_res, box=(float(C[0]), float(C[2]), a.window)); ptmp = str(Path(a.state).with_name("nav_points.tmp.npz")); pfin = str(Path(a.state).with_name("nav_points.npz"))
+        print(f"  kf {k:4d}: ingest {1000 * np.mean(t_ingest[-a.rebuild_every:]):.0f} ms, ownership {1000 * np.mean(t_own[-a.rebuild_every:]):.0f} ms ({nn} neighbours); world of {len(gw.tiles)} tiles: {world.summary()}; rebuilt in {t_build[-1]:.1f}s ({state['build_note']})", flush=True)
+        if a.state and a.points_res > 0 and (len(t_build) % a.points_every == 0):
+            t4 = time.time(); pos, col = store.pooled_points(near, res=a.points_res); ptmp = str(Path(a.state).with_name("nav_points.tmp.npz")); pfin = str(Path(a.state).with_name("nav_points.npz"))
             np.savez(ptmp, pos=pos, col=col, cam=C.astype(np.float32), n_kf=len(cams_world)); Path(ptmp).replace(pfin); print(f"     points: {len(pos):,} cells of {a.points_res:.2f} m for the viewer in {time.time() - t4:.1f}s", flush=True)
         if a.state and world.nodes is not None:
             nd = world.nodes; xyz = world.xyz(np.arange(nd["n"])); tmp = a.state + ".tmp.npz"
@@ -224,6 +251,22 @@ def main():
     def goal_height(world, goal):
         """A goal given without a height: the highest ground layer at that spot (or the player's own height when none)."""
         c = world.nodes_at(goal[0], goal[1], 1e9, tol=1e9); return float(world.nodes["h"][c[0]]) if c else 0.0
+    def scan_refined():
+        """Re-derived depths arriving for keyframes already in: a few files checked per call, newest keyframes first."""
+        if not (a.prefer_splat and len(store.depth)):
+            return
+        checked = 0; kk = state.get("scan_at", len(store.depth) - 1)
+        while checked < a.scan_per_round and len(store.depth):
+            kk = kk - 1 if kk > 0 else len(store.depth) - 1; checked += 1; b = kf_burst[kk]; sp = md / "frames" / f"burst_{b:04d}" / "splat_depth.npz"
+            if sp.exists() and sp.stat().st_mtime > replaced_at.get(kk, ingested_at[kk]):
+                try:
+                    dep, src = metric_depth(md, b, K, W, H, cam_h, P[b], mask, a.d_max, fit_cache, prefer_splat=True)
+                    if src == "splat":
+                        nn_ = store.replace(kk, dep); replaced_at[kk] = time.time(); Ck = np.array(cams_world[kk]); state["dirty"] |= gw.tiles_in_disc(float(Ck[0]), float(Ck[2]), a.d_max + 0.5); state["since_build"] += 1
+                        print(f"     kf {kk}: depth replaced by the re-derived one ({nn_} neighbours)", flush=True)
+                except Exception as e:
+                    print(f"     kf {kk}: replace failed: {e}", flush=True)
+        state["scan_at"] = kk
     if a.tail:
         # beside the live mapper: whatever keyframes exist are taken in order as they appear; the world is rebuilt when
         # enough arrived or enough time passed since the last one
@@ -239,8 +282,11 @@ def main():
                     last = ingest(b, P[b])
                 except Exception as e:                                                        # a half-written depth file: next round
                     print(f"  burst {b}: {e}", flush=True); state["done"].discard(b); break
+                if len(store.depth) % 10 == 0:
+                    scan_refined()
                 if state["since_build"] >= a.rebuild_every or time.time() - state["last_build"] >= a.rebuild_secs:
                     rebuild(*last)
+            scan_refined()
             if state["since_build"] > 0 and last is not None and time.time() - state["last_build"] >= a.rebuild_secs:
                 rebuild(*last)
             if not new:
@@ -262,7 +308,7 @@ def main():
         cw = np.array(cams_world); json.dump(dict(mirrored_x=True, first=0, pos=[[round(float(-c[0]), 3), round(float(c[1]), 3), round(float(c[2]), 3)] for c in cw], fwd=[[0, 0, 1]] * len(cw)), open(str(out).replace(".ply", ".cams.json"), "w"), separators=(",", ":"))
         print(f"-> {out} ({len(pts):,} points)", flush=True)
     if a.test:
-        t3 = time.time(); pts, dh, kf = store.owned_points(range(len(store.depth))); full = GroundWorld(pts, dh, params, walked=np.array(cams_world)); print(f"whole map: {full.summary()}; built in {time.time() - t3:.1f}s", flush=True)
+        full = state["world"]; print(f"whole map: {full.summary()}", flush=True)
         rng = np.random.default_rng(1); nd = full.nodes; low = np.flatnonzero(full.main & (nd["h"] < np.percentile(nd["h"][full.main], 60))); fails = 0; exc = []
         for _ in range(40):
             i0, i1 = rng.choice(low, 2); dist, pred = dijkstra(full.graph, directed=True, indices=int(i0), return_predecessors=True)
